@@ -64,7 +64,15 @@ namespace mme {
 // h737 — the operand element type the generator presents to its views. Kept a
 // narrow enum (not the vendored MmeCommon::EMmeDataType) so the vendored
 // headers stay out of this header.
-enum class desc_dtype { fp16, bf16 };
+//
+// h1401 — fp8_143 is the Gaudi2 fp8 format (E4M3, bias 7, exponent field 15
+// reserved as inf/NaN, max finite code 0x77 = 240). Both inputs A and B are
+// fp8_143; the output C arm is part of the name so the fp16 default stays the
+// pre-h1401 byte-identical shape:
+//   fp8_143         -> A/B fp8_143, C fp16  (dataTypeOut 0x8)
+//   fp8_143_c_bf16  -> A/B fp8_143, C bf16  (dataTypeOut 0x9; test-only arm)
+//   fp8_143_c_fp32  -> A/B fp8_143, C fp32  (dataTypeOut 0xa; test-only arm)
+enum class desc_dtype { fp16, bf16, fp8_143, fp8_143_c_bf16, fp8_143_c_fp32 };
 
 struct desc_shape {
     uint32_t m = 0;  // tokens

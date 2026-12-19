@@ -32,13 +32,18 @@
 
 #include "gaudi-mme-desc.h"
 #include "gaudi-ecb-list.h"  // h596: ecb::md5_hex for the seam's descriptor identity
+#include "gaudi-mme-fp8.h"   // h1401: strict knob parser + fp8_143 host codec/comparator
 
 #include <gtest/gtest.h>
 
 #include <array>
+#include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
+#include <random>
 #include <string>
 #include <vector>
 
@@ -1387,6 +1392,931 @@ TEST(GaudiMmeDesc, PlanFp16AbPairMatchesGenerator) {
         EXPECT_TRUE(fits_one_activation(shape, desc_dtype::fp16, /*w_transposed=*/true));
     }
 }
+
+// ---------------------------------------------------------------------------
+// h1401 Item 0 — the fp8_143 emitter gate (card-free).
+//
+// The vendored Gaudi2 generator emits a descriptor with both inputs on
+// e_type_fp8_143 (dataTypeIn = 0xc) and the fp8 bias fields pinned by
+// setDescFp8Bias. This sweep runs the seven 27B GEMM shapes (m = 512 tokens,
+// the golden suite's m) in both senses, on both engines, for the fp16-C default
+// arm and — only if the generator accepts them — the bf16-C and fp32-C test
+// arms. Every emitted descriptor is decoded from its own dwords:
+//   header byte 3 = dwords[header0] >> 24: low nibble dataTypeIn, high nibble
+//   dataTypeOut (vendor mme.h:115-116);
+//   fp8Bias word = dwords[fp8_bias0]: a[3:0] b[7:4] out[12:8] (mme.h:426-437).
+// Pins: for every emitted shape/sense dataTypeIn == 0xc, dataTypeOut matches
+// the arm, fp8Bias.a == fp8Bias.b == 7 (and out == 7, the inert struct default
+// C is not fp8). fits_one_activation must agree with the engine-0 emit.
+// ---------------------------------------------------------------------------
+TEST(GaudiMmeDesc, Fp8DescriptorSweep) {
+    using namespace ggml::gaudi::mme;
+    const desc_layout L = get_desc_layout();
+    ASSERT_EQ(L.len, desc_dwords);
+
+    struct cell { uint32_t n, k; };
+    const cell cells[] = {
+        { 1024, 5120 }, { 5120, 6144 }, { 5120, 17408 }, { 6144, 5120 },
+        { 10240, 5120 }, { 12288, 5120 }, { 17408, 5120 },
+    };
+    const uint32_t m = 512;  // the golden suite's token count (desc_27b_*)
+    struct dt_case { desc_dtype dt; const char * name; uint32_t out_dt; };
+    const dt_case dts[] = {
+        { desc_dtype::fp8_143,        "fp8_143",        0x8u },
+        { desc_dtype::fp8_143_c_bf16, "fp8_143_c_bf16", 0x9u },
+        { desc_dtype::fp8_143_c_fp32, "fp8_143_c_fp32", 0xau },
+    };
+
+    size_t emitted = 0, refused = 0;
+    size_t emitted_by_dt[3] = { 0, 0, 0 };
+    for (const cell & c : cells) {
+        for (size_t di = 0; di < 3; ++di) {
+            const dt_case & dc = dts[di];
+            for (int sense_i = 0; sense_i < 2; ++sense_i) {
+                const bool abt = sense_i == 0;
+                const char * sense = abt ? "abt" : "ab";
+                const desc_shape shape = { m, c.n, c.k };
+                const bool fits = fits_one_activation(shape, dc.dt, /*w_transposed=*/abt);
+                bool e0_ok = false;
+                for (uint32_t engine = 0; engine < engine_nr; ++engine) {
+                    uint32_t words[desc_dwords] = {};
+                    std::string err;
+                    const bool ok = abt ? generate_fp16_abt(shape, engine, words, &err, dc.dt)
+                                        : generate_fp16_ab(shape, engine, words, &err, dc.dt);
+                    if (engine == 0) {
+                        e0_ok = ok;
+                        std::printf("[fp8-fit] m=%u n=%u k=%u sense=%s dt=%s fits=%d\n",
+                                    m, c.n, c.k, sense, dc.name, fits ? 1 : 0);
+                        EXPECT_EQ(fits, ok)
+                            << "fits_one_activation disagrees with the engine-0 emitter at m=" << m
+                            << " n=" << c.n << " k=" << c.k << " sense=" << sense << " dt=" << dc.name;
+                    }
+                    if (!ok) {
+                        ++refused;
+                        std::printf("[fp8-sweep] m=%u n=%u k=%u sense=%s dt=%s engine=%u EMIT ok=0 err=%s\n",
+                                    m, c.n, c.k, sense, dc.name, engine,
+                                    err.empty() ? "(no diagnostic)" : err.c_str());
+                        continue;
+                    }
+                    ++emitted;
+                    ++emitted_by_dt[di];
+                    const uint32_t hdr = words[L.header0];
+                    const uint32_t b3 = (hdr >> 24) & 0xFFu;
+                    const uint32_t dt_in = b3 & 0xFu;
+                    const uint32_t dt_out = (b3 >> 4) & 0xFu;
+                    const uint32_t bias_word = words[L.fp8_bias0];
+                    const uint32_t bias_a = bias_word & 0xFu;
+                    const uint32_t bias_b = (bias_word >> 4) & 0xFu;
+                    const uint32_t bias_out = (bias_word >> 8) & 0x1Fu;
+                    std::printf("[fp8-sweep] m=%u n=%u k=%u sense=%s dt=%s engine=%u EMIT ok=1 "
+                                "hdr_word=0x%08x hdr_b3=0x%02x dt_in=0x%x dt_out=0x%x "
+                                "fp8_bias=0x%08x a=%u b=%u out=%u\n",
+                                m, c.n, c.k, sense, dc.name, engine, hdr, b3, dt_in, dt_out,
+                                bias_word, bias_a, bias_b, bias_out);
+                    EXPECT_EQ(dt_in, 0xcu) << "m=" << m << " n=" << c.n << " k=" << c.k
+                                           << " sense=" << sense << " dt=" << dc.name << " e" << engine;
+                    EXPECT_EQ(dt_out, dc.out_dt) << "m=" << m << " n=" << c.n << " k=" << c.k
+                                                 << " sense=" << sense << " dt=" << dc.name << " e" << engine;
+                    // header dword low byte: 0x01 = transA (ab), 0x03 = transA|transB (abt).
+                    EXPECT_EQ(hdr & 0xFFu, abt ? 0x03u : 0x01u)
+                        << "m=" << m << " n=" << c.n << " k=" << c.k << " sense=" << sense
+                        << " dt=" << dc.name << " e" << engine;
+                    EXPECT_EQ(bias_a, 7u) << "m=" << m << " n=" << c.n << " k=" << c.k
+                                           << " sense=" << sense << " dt=" << dc.name << " e" << engine;
+                    EXPECT_EQ(bias_b, 7u) << "m=" << m << " n=" << c.n << " k=" << c.k
+                                           << " sense=" << sense << " dt=" << dc.name << " e" << engine;
+                    EXPECT_EQ(bias_out, 7u) << "m=" << m << " n=" << c.n << " k=" << c.k
+                                            << " sense=" << sense << " dt=" << dc.name << " e" << engine;
+                }
+                (void) e0_ok;
+            }
+        }
+    }
+    std::printf("[fp8-sweep] total emitted=%zu refused=%zu (by dt: fp8_143=%zu c_bf16=%zu c_fp32=%zu)\n",
+                emitted, refused, emitted_by_dt[0], emitted_by_dt[1], emitted_by_dt[2]);
+    // Pinned outcome of the h1401 sweep: all 7 shapes x 2 senses x 2 engines
+    // emit for all three C arms; nothing is refused by the fp8 geometry rules.
+    EXPECT_EQ(refused, 0u);
+    EXPECT_EQ(emitted_by_dt[0], 28u);
+    EXPECT_EQ(emitted_by_dt[1], 28u);
+    EXPECT_EQ(emitted_by_dt[2], 28u);
+}
+
+// ---------------------------------------------------------------------------
+// h1401 Item 1 — the two fp8 encodings, test-only host reference.
+//
+// ggml's OCP E4M3 (ggml_f8_e4m3_to_fp32, ggml-impl.h:612-668) and the Gaudi2
+// fp8_143 format (E4M3, bias 7, exponent field 15 reserved: e=15,m=0 -> inf,
+// e=15,m>0 -> NaN, max finite 0x77 = 240; semantics per GaudiInfer's
+// numeric.hpp, reimplemented here, no code copied) agree on every code with
+// e < 15 and differ on the 16 codes with e = 15. The decoders below are
+// test-only references; the OCP arm mirrors ggml_f8_e4m3_to_fp32's formula
+// because this test target links no ggml headers/libraries.
+// ---------------------------------------------------------------------------
+namespace {
+
+float decode_gaudi2_fp8_143(uint8_t code) {
+    const int sign = code >> 7;
+    const int e = (code >> 3) & 0xF;
+    const int m = code & 0x7;
+    float x;
+    if (e == 15) {
+        x = m != 0 ? std::numeric_limits<float>::quiet_NaN() : std::numeric_limits<float>::infinity();
+    } else if (e == 0) {
+        x = std::ldexp(static_cast<float>(m) / 8.0f, 1 - 7);  // m * 2^-9
+    } else {
+        x = std::ldexp(1.0f + static_cast<float>(m) / 8.0f, e - 7);
+    }
+    return sign ? -x : x;
+}
+
+float decode_ocp_e4m3(uint8_t code) {
+    const uint8_t mag = code & 0x7Fu;
+    if (mag == 0x7Fu) {
+        return std::numeric_limits<float>::quiet_NaN();  // OCP 0x7F / 0xFF
+    }
+    const int e = (mag >> 3) & 0xF;
+    const int m = mag & 0x7;
+    // exp 0: subnormal m * 2^-9; exp 1..15 (15 with m<=6 finite): (1+m/8)*2^(e-7).
+    const float x = e == 0 ? static_cast<float>(m) * (1.0f / 512.0f)
+                           : std::ldexp(1.0f + static_cast<float>(m) / 8.0f, e - 7);
+    return (code & 0x80u) ? -x : x;
+}
+
+// Saturating round-to-nearest-even encoder for Gaudi2 fp8_143 (max 0x77 = 240).
+// Search over the 120 finite magnitudes keeps the tie rule explicit: an exact
+// tie picks the code with an even LSB (even mantissa).
+uint8_t encode_gaudi2_fp8_143(float x) {
+    if (std::isnan(x)) {
+        return 0x7F;
+    }
+    const uint8_t sign = std::signbit(x) ? 0x80u : 0u;
+    const float a = std::fabs(x);
+    int best = 0;
+    float best_err = std::numeric_limits<float>::infinity();
+    for (int c = 0; c <= 0x77; ++c) {
+        const float err = std::fabs(decode_gaudi2_fp8_143(static_cast<uint8_t>(c)) - a);
+        if (err < best_err || (err == best_err && (c & 1) == 0)) {
+            best_err = err;
+            best = c;
+        }
+    }
+    return static_cast<uint8_t>(sign | best);
+}
+
+// Saturating round-to-nearest-even OCP E4M3 encoder (max 0x7E = 448).
+uint8_t encode_ocp_e4m3(float x) {
+    if (std::isnan(x)) {
+        return 0x7F;
+    }
+    const uint8_t sign = std::signbit(x) ? 0x80u : 0u;
+    const float a = std::fabs(x);
+    int best = 0;
+    float best_err = std::numeric_limits<float>::infinity();
+    for (int c = 0; c <= 0x7E; ++c) {
+        const float err = std::fabs(decode_ocp_e4m3(static_cast<uint8_t>(c)) - a);
+        if (err < best_err || (err == best_err && (c & 1) == 0)) {
+            best_err = err;
+            best = c;
+        }
+    }
+    return static_cast<uint8_t>(sign | best);
+}
+
+// Candidate A: per-row scale' = scale * 2, so each code's value is halved and
+// re-encoded in fp8_143. For a normal with exponent field e >= 2 this is the
+// exact exponent decrement (magnitude field - 8); OCP e=15 finite codes
+// 0x78..0x7E map to 0x70..0x76. The e=0/e=1 boundary codes land in the fp8_143
+// subnormal range and round to nearest even.
+uint8_t map_rule_a(uint8_t ocp_code) {
+    return encode_gaudi2_fp8_143(decode_ocp_e4m3(ocp_code) * 0.5f);
+}
+
+struct fp8_err_stats {
+    size_t n = 0;
+    size_t exact = 0;
+    double max_abs = 0.0;        // in the units of the row scale s
+    double max_rel = 0.0;        // over nonzero original elements
+    double max_abs_norm = 0.0;   // |err| / row amax
+};
+
+void add_err(fp8_err_stats & st, double orig, double got, double row_amax) {
+    const double err = got - orig;
+    const double ae = std::fabs(err);
+    ++st.n;
+    if (err == 0.0) {
+        ++st.exact;
+    }
+    if (ae > st.max_abs) {
+        st.max_abs = ae;
+    }
+    if (orig != 0.0) {
+        const double re = ae / std::fabs(orig);
+        if (re > st.max_rel) {
+            st.max_rel = re;
+        }
+    }
+    if (row_amax > 0.0) {
+        const double an = ae / row_amax;
+        if (an > st.max_abs_norm) {
+            st.max_abs_norm = an;
+        }
+    }
+}
+
+}  // namespace
+
+// Pins the code table split: every code with exponent field < 15 (240 codes,
+// both signs, subnormals included) decodes identically; the 16 codes with
+// e = 15 are all unequal under IEEE float comparison. Per the Gaudi2 fp8_143
+// semantics (numeric.hpp:29: e=15,m=0 -> inf, e=15,m>0 -> NaN):
+//   0x78 / 0xF8 (m=0)  Gaudi2 +/-inf vs OCP +/-256 (finite)      2 codes
+//   0x79..0x7E / 0xF9..0xFE (m=1..6) Gaudi2 NaN vs OCP finite   12 codes
+//   0x7F / 0xFF (m=7)  NaN in both                               2 codes
+// In particular OCP 0x7E (448) is NaN on Gaudi2 at fp8_143 bias 7 (only m=0
+// codes 0x78/0xF8 are inf), and the largest finite Gaudi2 code is 0x77 = 240.
+TEST(GaudiMmeDesc, Fp8CodeTableSplit) {
+    size_t equal_lt15 = 0, e15_total = 0, e15_inf_on_gaudi2 = 0, e15_nan_vs_finite = 0, e15_nan_both = 0;
+    for (int ci = 0; ci < 256; ++ci) {
+        const uint8_t code = static_cast<uint8_t>(ci);
+        const int e = (code >> 3) & 0xF;
+        const int m = code & 0x7;
+        const float g = decode_gaudi2_fp8_143(code);
+        const float o = decode_ocp_e4m3(code);
+        if (e < 15) {
+            EXPECT_EQ(std::memcmp(&g, &o, sizeof(float)), 0)
+                << "code 0x" << std::hex << ci << " decodes differently";
+            ++equal_lt15;
+        } else {
+            ++e15_total;
+            // Not equal as floats for every e=15 code (NaN != NaN included).
+            EXPECT_NE(g, o) << "e=15 code 0x" << std::hex << ci << " unexpectedly equal";
+            if (m == 0) {
+                EXPECT_TRUE(std::isinf(g)) << "Gaudi2 0x" << std::hex << ci << " should be inf";
+                EXPECT_TRUE(std::isfinite(o)) << "OCP 0x" << std::hex << ci << " should be finite";
+                ++e15_inf_on_gaudi2;
+            } else if (m == 7) {
+                EXPECT_TRUE(std::isnan(g)) << "Gaudi2 0x" << std::hex << ci << " should be NaN";
+                EXPECT_TRUE(std::isnan(o)) << "OCP 0x" << std::hex << ci << " should be NaN";
+                ++e15_nan_both;
+            } else {
+                EXPECT_TRUE(std::isnan(g)) << "Gaudi2 0x" << std::hex << ci << " should be NaN";
+                EXPECT_TRUE(std::isfinite(o)) << "OCP 0x" << std::hex << ci << " should be finite";
+                ++e15_nan_vs_finite;
+            }
+        }
+    }
+    std::printf("[fp8-code] e_lt_15_equal=%zu e15_total=%zu gaudi_inf_vs_ocp_finite=%zu "
+                "gaudi_nan_vs_ocp_finite=%zu nan_both=%zu\n",
+                equal_lt15, e15_total, e15_inf_on_gaudi2, e15_nan_vs_finite, e15_nan_both);
+    EXPECT_EQ(equal_lt15, 240u);
+    EXPECT_EQ(e15_total, 16u);
+    EXPECT_EQ(e15_inf_on_gaudi2, 2u);
+    EXPECT_EQ(e15_nan_vs_finite, 12u);
+    EXPECT_EQ(e15_nan_both, 2u);
+
+    // OCP 0x7E is 448; Gaudi2 reads it as NaN (e=15, m=6). 0x78/0xF8 are the
+    // +/-inf codes, and 0x77/0xF7 are the largest finite +/-240.
+    EXPECT_EQ(decode_ocp_e4m3(0x7E), 448.0f);
+    EXPECT_EQ(decode_ocp_e4m3(0xFE), -448.0f);
+    EXPECT_TRUE(std::isnan(decode_gaudi2_fp8_143(0x7E)));
+    EXPECT_TRUE(std::isnan(decode_gaudi2_fp8_143(0xFE)));
+    EXPECT_TRUE(std::isinf(decode_gaudi2_fp8_143(0x78)));
+    EXPECT_GT(decode_gaudi2_fp8_143(0x78), 0.0f);
+    EXPECT_TRUE(std::isinf(decode_gaudi2_fp8_143(0xF8)));
+    EXPECT_LT(decode_gaudi2_fp8_143(0xF8), 0.0f);
+    EXPECT_EQ(decode_gaudi2_fp8_143(0x77), 240.0f);
+    EXPECT_EQ(decode_gaudi2_fp8_143(0xF7), -240.0f);
+    EXPECT_TRUE(std::isnan(decode_gaudi2_fp8_143(0x7F)));
+    EXPECT_TRUE(std::isnan(decode_gaudi2_fp8_143(0xFF)));
+}
+
+// Candidate A across the full code table: exponent decrement is exact for
+// every code with e >= 2 (including OCP e=15 finite 0x78..0x7E -> 0x70..0x76);
+// only the 16 e=0/e=1 odd-mantissa codes round (subnormal boundary).
+TEST(GaudiMmeDesc, Fp8MappingRuleACodeTable) {
+    size_t exact_finite = 0, rounded_finite = 0, normals = 0, nan_codes = 0;
+    double max_abs = 0.0, max_rel = 0.0;
+    for (int ci = 0; ci < 256; ++ci) {
+        const uint8_t code = static_cast<uint8_t>(ci);
+        const uint8_t mag = code & 0x7Fu;
+        const int e = (mag >> 3) & 0xF;
+        if (mag == 0x7Fu) {
+            const uint8_t m = map_rule_a(code);
+            EXPECT_TRUE(std::isnan(decode_gaudi2_fp8_143(m))) << "NaN code 0x" << std::hex << ci;
+            ++nan_codes;
+            continue;
+        }
+        const uint8_t mapped = map_rule_a(code);
+        if (e >= 2) {
+            // exact exponent decrement, sign preserved
+            EXPECT_EQ(mapped, static_cast<uint8_t>((code & 0x80u) | (mag - 8u)))
+                << "code 0x" << std::hex << ci << " mapped to 0x" << (int) mapped;
+            ++normals;
+        }
+        const double orig = static_cast<double>(decode_ocp_e4m3(code));
+        const double got = 2.0 * static_cast<double>(decode_gaudi2_fp8_143(mapped));
+        const double ae = std::fabs(got - orig);
+        if (ae == 0.0) {
+            ++exact_finite;
+        } else {
+            ++rounded_finite;
+            if (orig != 0.0) {
+                const double re = ae / std::fabs(orig);
+                if (re > max_rel) {
+                    max_rel = re;
+                }
+            }
+        }
+        if (ae > max_abs) {
+            max_abs = ae;
+        }
+    }
+    std::printf("[fp8-mapA-codes] finite_exact=%zu finite_rounded=%zu normals_e_ge_2=%zu "
+                "nan=%zu max_abs(scale units)=%.12g max_rel=%.6f\n",
+                exact_finite, rounded_finite, normals, nan_codes, max_abs, max_rel);
+    EXPECT_EQ(normals, 222u);
+    EXPECT_EQ(exact_finite, 238u);
+    EXPECT_EQ(rounded_finite, 16u);
+    EXPECT_EQ(nan_codes, 2u);
+    // 0x78..0x7E -> 0x70..0x76, and both signs.
+    for (int m = 0; m <= 6; ++m) {
+        EXPECT_EQ(map_rule_a(static_cast<uint8_t>(0x78 + m)), static_cast<uint8_t>(0x70 + m));
+        EXPECT_EQ(map_rule_a(static_cast<uint8_t>(0xF8 + m)), static_cast<uint8_t>(0xF0 + m));
+    }
+    // The only nonzero error is half a subnormal code step in the *new* scale:
+    // 1*2^-9 in the original scale (1/512); max relative error 100% at 0x01/0x81.
+    EXPECT_DOUBLE_EQ(max_abs, std::ldexp(1.0, -9));
+    EXPECT_DOUBLE_EQ(max_rel, 1.0);
+}
+
+// Error measurement of the two mapping rules on deterministic random rows:
+// (a) Gaussian rows quantized to OCP with scale = amax/448 (realistic code
+// histogram: mostly normals, few subnormals); (b) uniform OCP codes drawn from
+// 0x00..0x7E with a forced 0x7E per row (stresses the e=15 codes 0x78..0x7E).
+// Prints max abs error (in row-scale units and normalized by row amax), max
+// relative error and exact counts for both rules.
+TEST(GaudiMmeDesc, Fp8MappingRuleErrors) {
+    constexpr uint32_t rows = 64;
+    constexpr uint32_t cols = 256;
+
+    struct dist_result {
+        fp8_err_stats a;
+        fp8_err_stats b;
+        size_t normals = 0, normals_exact_a = 0;
+        size_t boundary = 0, boundary_exact_a = 0;
+    };
+    auto run = [&](const char * dist_name, const std::vector<std::vector<uint8_t>> & codes,
+                   const std::vector<float> & scales) {
+        dist_result res;
+        for (uint32_t r = 0; r < rows; ++r) {
+            const float s = scales[r];
+            double amax = 0.0;
+            for (uint32_t c = 0; c < cols; ++c) {
+                const float v = s * decode_ocp_e4m3(codes[r][c]);
+                amax = std::max(amax, std::fabs(static_cast<double>(v)));
+            }
+            const double new_scale_b = amax > 0.0 ? amax / 240.0 : 0.0;
+            for (uint32_t c = 0; c < cols; ++c) {
+                const uint8_t code = codes[r][c];
+                const float orig = s * decode_ocp_e4m3(code);
+                const int e = (code & 0x7Fu) >> 3;
+                // Rule A: per-row scale' = 2*scale, code value halved.
+                const uint8_t a_code = map_rule_a(code);
+                const float a_val = (2.0f * s) * decode_gaudi2_fp8_143(a_code);
+                add_err(res.a, orig, a_val, amax);
+                // Rule B: requantize the row to amax/240.
+                const uint8_t b_code = new_scale_b > 0.0
+                    ? encode_gaudi2_fp8_143(static_cast<float>(orig / new_scale_b))
+                    : 0;
+                const float b_val = static_cast<float>(new_scale_b) * decode_gaudi2_fp8_143(b_code);
+                add_err(res.b, orig, b_val, amax);
+                if (e >= 2) {
+                    ++res.normals;
+                    if (a_val == orig) {
+                        ++res.normals_exact_a;
+                    }
+                } else {
+                    ++res.boundary;
+                    if (a_val == orig) {
+                        ++res.boundary_exact_a;
+                    }
+                }
+            }
+        }
+        std::printf("[fp8-map] dist=%s elems=%zu ruleA exact=%zu max_abs=%.6g max_abs/amax=%.6g max_rel=%.6f "
+                    "(normals_e>=2 %zu/%zu exact, e<2 %zu/%zu exact)\n",
+                    dist_name, res.a.n, res.a.exact, res.a.max_abs, res.a.max_abs_norm, res.a.max_rel,
+                    res.normals_exact_a, res.normals, res.boundary_exact_a, res.boundary);
+        std::printf("[fp8-map] dist=%s elems=%zu ruleB exact=%zu max_abs=%.6g max_abs/amax=%.6g max_rel=%.6f\n",
+                    dist_name, res.b.n, res.b.exact, res.b.max_abs, res.b.max_abs_norm, res.b.max_rel);
+        return res;
+    };
+
+    std::vector<std::vector<uint8_t>> g_codes(rows, std::vector<uint8_t>(cols));
+    std::vector<float> g_scales(rows);
+    std::vector<std::vector<uint8_t>> u_codes(rows, std::vector<uint8_t>(cols));
+    std::vector<float> u_scales(rows, 1.0f);
+
+    std::mt19937 rng(0x1401u);
+    std::normal_distribution<float> normal(0.0f, 1.0f);
+    std::uniform_int_distribution<int> mag_u(0x00, 0x7E);
+    std::uniform_int_distribution<int> sign_u(0, 1);
+    for (uint32_t r = 0; r < rows; ++r) {
+        // (a) Gaussian row -> OCP codes with per-row scale = amax/448
+        std::vector<float> x(cols);
+        float amax = 0.0f;
+        for (uint32_t c = 0; c < cols; ++c) {
+            x[c] = normal(rng);
+            amax = std::max(amax, std::fabs(x[c]));
+        }
+        const float scale = amax > 0.0f ? amax / 448.0f : 0.0f;
+        g_scales[r] = scale;
+        for (uint32_t c = 0; c < cols; ++c) {
+            g_codes[r][c] = scale > 0.0f ? encode_ocp_e4m3(x[c] / scale) : 0;
+        }
+        // (b) uniform OCP codes, forced 0x7E at element 0
+        for (uint32_t c = 0; c < cols; ++c) {
+            const uint8_t mag = static_cast<uint8_t>(mag_u(rng));
+            const uint8_t sign = static_cast<uint8_t>(sign_u(rng) ? 0x80 : 0x00);
+            u_codes[r][c] = static_cast<uint8_t>(sign | mag);
+        }
+        u_codes[r][0] = 0x7E;
+    }
+
+    const dist_result g = run("gaussian_ocp_amax448", g_codes, g_scales);
+    const dist_result u = run("uniform_ocp_codes", u_codes, u_scales);
+
+    // Rule A is exact for EVERY normal element (exponent field >= 2, which
+    // includes the OCP e=15 finite codes 0x78..0x7E) in both row sets.
+    EXPECT_EQ(g.a.n, (size_t) rows * cols);
+    EXPECT_EQ(u.a.n, (size_t) rows * cols);
+    EXPECT_EQ(g.normals_exact_a, g.normals) << "rule A lost a normal in the gaussian rows";
+    EXPECT_EQ(u.normals_exact_a, u.normals) << "rule A lost a normal in the uniform rows";
+    // The forced 0x7E rows exercise the e=15 remap; rule A is exact on them.
+    EXPECT_GT(u.normals, 0u);
+    // The uniform row set also hits the e<2 boundary codes, where rule A rounds
+    // on odd mantissas; the error is bounded by 1*2^-9 of the row scale.
+    EXPECT_GT(u.a.max_abs, 0.0);
+    EXPECT_LE(u.a.max_abs, std::ldexp(1.0, -9) + 1e-12);
+    EXPECT_GT(u.b.n, 0u);
+    EXPECT_EQ(g.b.n, (size_t) rows * cols);
+}
+
+// ---------------------------------------------------------------------------
+// h1401 Item 2 — strict knob parsing, fp8_143 host codec, and the rung's
+// sim twin (card-free). The header under test is tests/gaudi-mme-fp8.h.
+// ---------------------------------------------------------------------------
+namespace mfp8 = ggml::gaudi::mme::fp8;
+
+TEST(GaudiMmeDesc, MmeDtSelectStrictParse) {
+    // nullptr / empty -> fp16 (8), the pre-h1401 default.
+    {
+        const auto r = mfp8::parse_mme_dt(nullptr);
+        ASSERT_TRUE(r.ok);
+        EXPECT_EQ(r.dt, mfp8::mme_dt::fp16);
+        EXPECT_EQ((uint32_t) r.dt, 8u);
+        EXPECT_TRUE(r.error.empty());
+    }
+    struct ok_case {
+        const char *  text;
+        mfp8::mme_dt  want;
+        uint32_t      bits;
+    };
+    const ok_case ok_cases[] = {
+        { "",     mfp8::mme_dt::fp16,    8u  },
+        { "8",    mfp8::mme_dt::fp16,    8u  },
+        { "0x8",  mfp8::mme_dt::fp16,    8u  },
+        { "0X8",  mfp8::mme_dt::fp16,    8u  },
+        { "9",    mfp8::mme_dt::bf16,    9u  },
+        { "0x9",  mfp8::mme_dt::bf16,    9u  },
+        { "0X9",  mfp8::mme_dt::bf16,    9u  },
+        { "12",   mfp8::mme_dt::fp8_143, 12u },
+        { "0xc",  mfp8::mme_dt::fp8_143, 12u },
+        { "0xC",  mfp8::mme_dt::fp8_143, 12u },
+        { "0XC",  mfp8::mme_dt::fp8_143, 12u },
+        { "0Xc",  mfp8::mme_dt::fp8_143, 12u },
+    };
+    for (const ok_case & c : ok_cases) {
+        const auto r = mfp8::parse_mme_dt(c.text);
+        EXPECT_TRUE(r.ok) << "accepted token rejected: '" << c.text << "'";
+        EXPECT_EQ(r.dt, c.want) << c.text;
+        EXPECT_EQ((uint32_t) r.dt, c.bits) << c.text;
+        EXPECT_TRUE(r.error.empty()) << c.text;
+    }
+
+    const char * bad[] = {
+        "0xd", "13", "10", "0xa", "0xb", "0xe", "11", "7", "8 ", " 8", "8x",
+        "08", "0x08", "0x0c", "fp16", "bf16", "fp8_143", "12.0", "+12", "-8",
+        "0", "012", "0xC ", "0X0C", "0x", "0X", "fp8", "word",
+    };
+    for (const char * in : bad) {
+        const auto r = mfp8::parse_mme_dt(in);
+        EXPECT_FALSE(r.ok) << "invalid token accepted: '" << in << "'";
+        const std::string want = std::string("GAUDI_MME_DT=\"") + in +
+                                 "\" unsupported (valid: 8/0x8 fp16, 9/0x9 bf16, 12/0xc fp8_143)";
+        EXPECT_EQ(r.error, want) << in;
+    }
+    // Pin the exact named refusal once, verbatim.
+    const auto named = mfp8::parse_mme_dt("0xd");
+    EXPECT_EQ(named.error,
+              "GAUDI_MME_DT=\"0xd\" unsupported (valid: 8/0x8 fp16, 9/0x9 bf16, 12/0xc fp8_143)");
+    std::printf("[fp8-parse] accepted=%zu rejected=%zu + nullptr accepted\n",
+                sizeof(ok_cases) / sizeof(ok_cases[0]) + 1u, sizeof(bad) / sizeof(bad[0]));
+}
+
+TEST(GaudiMmeDesc, Fp8CKnobStrictParse) {
+    {
+        const auto r = mfp8::parse_fp8_c(nullptr);
+        ASSERT_TRUE(r.ok);
+        EXPECT_EQ(r.c, mfp8::c_dtype::fp16);
+    }
+    struct ok_case {
+        const char *  text;
+        mfp8::c_dtype want;
+    };
+    const ok_case ok_cases[] = {
+        { "",     mfp8::c_dtype::fp16 },
+        { "fp16", mfp8::c_dtype::fp16 },
+        { "FP16", mfp8::c_dtype::fp16 },
+        { "8",    mfp8::c_dtype::fp16 },
+        { "0x8",  mfp8::c_dtype::fp16 },
+        { "bf16", mfp8::c_dtype::bf16 },
+        { "BF16", mfp8::c_dtype::bf16 },
+        { "9",    mfp8::c_dtype::bf16 },
+        { "0x9",  mfp8::c_dtype::bf16 },
+        { "fp32", mfp8::c_dtype::fp32 },
+        { "FP32", mfp8::c_dtype::fp32 },
+        { "10",   mfp8::c_dtype::fp32 },
+        { "0xa",  mfp8::c_dtype::fp32 },
+        { "0XA",  mfp8::c_dtype::fp32 },
+    };
+    for (const ok_case & c : ok_cases) {
+        const auto r = mfp8::parse_fp8_c(c.text);
+        EXPECT_TRUE(r.ok) << "accepted token rejected: '" << c.text << "'";
+        EXPECT_EQ(r.c, c.want) << c.text;
+    }
+    const char * bad[] = { "fp8", "16", "f16", "bf32", "f32", "fp64", "0xb", "11", "12",
+                           "fp16 ", " 8", "4", "0", "0x0a", "0X0A", "FP16x", "word" };
+    for (const char * in : bad) {
+        const auto r = mfp8::parse_fp8_c(in);
+        EXPECT_FALSE(r.ok) << "invalid token accepted: '" << in << "'";
+        const std::string want =
+            std::string("GAUDI_MMEMAT_FP8_C=\"") + in + "\" unsupported (valid: fp16, bf16, fp32)";
+        EXPECT_EQ(r.error, want) << in;
+    }
+}
+
+TEST(GaudiMmeDesc, Fp8CCodecBytesAndSentinels) {
+    using mfp8::c_dtype;
+    using mfp8::mme_dt;
+    EXPECT_EQ(mfp8::ab_elem_bytes(mme_dt::fp16), 2u);
+    EXPECT_EQ(mfp8::ab_elem_bytes(mme_dt::bf16), 2u);
+    EXPECT_EQ(mfp8::ab_elem_bytes(mme_dt::fp8_143), 1u);
+    EXPECT_EQ(mfp8::c_elem_bytes(c_dtype::fp16), 2u);
+    EXPECT_EQ(mfp8::c_elem_bytes(c_dtype::bf16), 2u);
+    EXPECT_EQ(mfp8::c_elem_bytes(c_dtype::fp32), 4u);
+    EXPECT_EQ(mfp8::c_sentinel_bits(c_dtype::fp16), 0x7E00ull);
+    EXPECT_EQ(mfp8::c_sentinel_bits(c_dtype::bf16), 0x7FC0ull);
+    EXPECT_EQ(mfp8::c_sentinel_bits(c_dtype::fp32), 0x7FC00000ull);
+
+    // desc_dtype mapping: fp8 arms carry the C choice in the enum value.
+    using ggml::gaudi::mme::desc_dtype;
+    EXPECT_TRUE(mfp8::desc_dtype_for(mme_dt::fp16, c_dtype::fp16) == desc_dtype::fp16);
+    EXPECT_TRUE(mfp8::desc_dtype_for(mme_dt::fp16, c_dtype::fp32) == desc_dtype::fp16);
+    EXPECT_TRUE(mfp8::desc_dtype_for(mme_dt::bf16, c_dtype::bf16) == desc_dtype::bf16);
+    EXPECT_TRUE(mfp8::desc_dtype_for(mme_dt::fp8_143, c_dtype::fp16) == desc_dtype::fp8_143);
+    EXPECT_TRUE(mfp8::desc_dtype_for(mme_dt::fp8_143, c_dtype::bf16) == desc_dtype::fp8_143_c_bf16);
+    EXPECT_TRUE(mfp8::desc_dtype_for(mme_dt::fp8_143, c_dtype::fp32) == desc_dtype::fp8_143_c_fp32);
+
+    // C sentinel is a quiet NaN per arm and fills c_elem_bytes bytes each.
+    for (const c_dtype c : { c_dtype::fp16, c_dtype::bf16, c_dtype::fp32 }) {
+        const uint32_t sb = (uint32_t) mfp8::c_sentinel_bits(c);
+        EXPECT_TRUE(std::isnan(mfp8::c_decode_bits(sb, c)));
+        std::vector<uint8_t> buf;
+        mfp8::c_fill_sentinel(buf, c, 3);
+        ASSERT_EQ(buf.size(), 3u * mfp8::c_elem_bytes(c));
+        for (size_t i = 0; i < 3; ++i) {
+            uint32_t w = 0;
+            std::memcpy(&w, buf.data() + i * mfp8::c_elem_bytes(c), mfp8::c_elem_bytes(c));
+            EXPECT_EQ((uint64_t) w, mfp8::c_sentinel_bits(c)) << "C arm " << (int) c << " elem " << i;
+            EXPECT_TRUE(std::isnan(mfp8::c_decode(c, buf.data() + i * mfp8::c_elem_bytes(c))));
+        }
+    }
+
+    // f16 / bf16 bit identities (the ggml compute conversions).
+    EXPECT_EQ(mfp8::encode_f16(1.0f), 0x3C00u);
+    EXPECT_EQ(mfp8::encode_f16(-2.0f), 0xC000u);
+    EXPECT_EQ(mfp8::encode_f16(0.5f), 0x3800u);
+    EXPECT_EQ(mfp8::encode_f16(65504.0f), 0x7BFFu);
+    EXPECT_EQ(mfp8::encode_f16(0.1f), 0x2E66u);
+    EXPECT_EQ(mfp8::decode_f16(0x3C00u), 1.0f);
+    EXPECT_EQ(mfp8::decode_f16(0xC000u), -2.0f);
+    EXPECT_TRUE(std::isnan(mfp8::decode_f16(0x7E00u)));
+    EXPECT_EQ(mfp8::encode_bf16(1.0f), 0x3F80u);
+    EXPECT_EQ(mfp8::encode_bf16(-2.0f), 0xC000u);
+    EXPECT_EQ(mfp8::encode_bf16(0.5f), 0x3F00u);
+    EXPECT_EQ(mfp8::encode_bf16(0.1f), 0x3DCDu);
+    EXPECT_EQ(mfp8::decode_bf16(0x3F80u), 1.0f);
+    EXPECT_TRUE(std::isnan(mfp8::decode_bf16(0x7FC0u)));
+
+    // Encode/decode roundtrip across the C arms and the A/B staging codecs.
+    const float vals[] = { 0.0f, 1.0f, -1.0f, 0.5f, -2.25f, 8.0f, 240.0f };
+    for (const c_dtype c : { c_dtype::fp16, c_dtype::bf16, c_dtype::fp32 }) {
+        for (const float v : vals) {
+            const uint32_t bits = mfp8::c_encode_bits(v, c);
+            EXPECT_EQ(mfp8::c_decode_bits(bits, c), v) << "C arm " << (int) c << " v=" << v;
+            uint8_t raw[4] = {};
+            mfp8::c_encode(v, c, raw);
+            EXPECT_EQ(mfp8::c_decode(c, raw), v);
+        }
+    }
+    for (const mme_dt dt : { mme_dt::fp16, mme_dt::bf16, mme_dt::fp8_143 }) {
+        for (const float v : vals) {
+            uint8_t raw[2] = {};
+            mfp8::ab_encode(v, dt, raw);
+            EXPECT_EQ(mfp8::ab_decode(dt, raw), v) << "AB dt " << (int) dt << " v=" << v;
+        }
+    }
+}
+
+TEST(GaudiMmeDesc, Fp8FastEncoderMatchesBruteForce) {
+    // The fast bit-level encoder must equal a brute-force nearest search over
+    // codes 0..0x77 (tie -> even code) on a dense float grid, saturate to
+    // +/-240, and canonicalize NaN to 0x7F.
+    float table[0x78];
+    for (int c = 0; c <= 0x77; ++c) {
+        table[c] = mfp8::decode_fp8_143((uint8_t) c);
+    }
+    // Header decoder == the Item-1 reference decoder for all 256 codes.
+    for (int c = 0; c < 256; ++c) {
+        const float a = decode_gaudi2_fp8_143((uint8_t) c);
+        const float b = mfp8::decode_fp8_143((uint8_t) c);
+        if (std::isnan(a)) {
+            EXPECT_TRUE(std::isnan(b)) << "code 0x" << std::hex << c;
+        } else {
+            EXPECT_EQ(std::memcmp(&a, &b, sizeof(float)), 0) << "code 0x" << std::hex << c;
+        }
+    }
+    auto brute = [&](float x) -> uint8_t {
+        if (std::isnan(x)) {
+            return 0x7Fu;
+        }
+        const uint8_t sign = std::signbit(x) ? 0x80u : 0u;
+        const float   a    = std::fabs(x);
+        if (std::isinf(a)) {
+            return (uint8_t) (sign | 0x77u);
+        }
+        // Above the 224/240 midpoint (232) the nearest code in 0..0x77 is
+        // always 240 (0x77), and beyond 240 the encoder saturates there. The
+        // shortcut also keeps the error comparison from collapsing to ties at
+        // huge float magnitudes (240 - 1e30 == 224 - 1e30 in float).
+        if (a > 232.0f) {
+            return (uint8_t) (sign | 0x77u);
+        }
+        int    best     = 0;
+        double best_err = std::numeric_limits<double>::infinity();
+        for (int c = 0; c <= 0x77; ++c) {
+            const double err = std::fabs((double) table[c] - (double) a);
+            if (err < best_err || (err == best_err && (c & 1) == 0)) {
+                best_err = err;
+                best     = c;
+            }
+        }
+        return (uint8_t) (sign | (uint8_t) best);
+    };
+    size_t n = 0, bad = 0;
+    auto   check = [&](float x) {
+        ++n;
+        const uint8_t got  = mfp8::encode_fp8_143(x);
+        const uint8_t want = brute(x);
+        if (got != want) {
+            if (bad < 16) {
+                std::printf("[fp8-fast] x=%.9g bits=0x%08x got=0x%02x want=0x%02x\n", (double) x,
+                            mfp8::f32_to_bits(x), got, want);
+            }
+            ++bad;
+        }
+    };
+
+    // Every finite binary16 value (dense around every fp8 boundary).
+    for (uint32_t h = 0; h < 0x10000u; ++h) {
+        const float x = mfp8::decode_f16((uint16_t) h);
+        if (!std::isfinite(x)) {
+            continue;
+        }
+        check(x);
+    }
+    // Deterministic random finite float32 bit patterns (covers subnormals and
+    // the saturation region).
+    uint32_t seed = 0x1401u;
+    for (int i = 0; i < 8192; ++i) {
+        seed            = seed * 1664525u + 1013904223u;
+        const float x   = mfp8::bits_to_f32(seed);
+        if (!std::isfinite(x)) {
+            continue;
+        }
+        check(x);
+    }
+    const float extra[] = {
+        0.0f, -0.0f, 1.0f, 232.0f, 240.0f, -240.0f, 244.0f, 248.0f, 256.0f, 300.0f,
+        1e9f, -1e9f, std::ldexp(1.0f, -9), std::ldexp(1.0f, -10), std::ldexp(1.5f, -9),
+        std::ldexp(7.5f, -9),
+    };
+    for (float x : extra) {
+        check(x);
+    }
+    std::printf("[fp8-fast] compared=%zu mismatches=%zu\n", n, bad);
+    EXPECT_EQ(bad, 0u);
+
+    // Saturation to +/-240 (max finite 0x77 / 0xF7) and NaN -> 0x7F.
+    EXPECT_EQ(mfp8::encode_fp8_143(241.0f), 0x77u);
+    EXPECT_EQ(mfp8::encode_fp8_143(-241.0f), 0xF7u);
+    EXPECT_EQ(mfp8::encode_fp8_143(1e9f), 0x77u);
+    EXPECT_EQ(mfp8::encode_fp8_143(-1e9f), 0xF7u);
+    EXPECT_EQ(mfp8::encode_fp8_143(std::numeric_limits<float>::infinity()), 0x77u);
+    EXPECT_EQ(mfp8::encode_fp8_143(-std::numeric_limits<float>::infinity()), 0xF7u);
+    EXPECT_EQ(mfp8::decode_fp8_143(0x77), 240.0f);
+    EXPECT_EQ(mfp8::decode_fp8_143(0xF7), -240.0f);
+    EXPECT_EQ(mfp8::encode_fp8_143(std::numeric_limits<float>::quiet_NaN()), 0x7Fu);
+    EXPECT_EQ(mfp8::encode_fp8_143(-std::numeric_limits<float>::quiet_NaN()), 0x7Fu);
+    EXPECT_TRUE(std::isnan(mfp8::decode_fp8_143(mfp8::encode_fp8_143(std::numeric_limits<float>::quiet_NaN()))));
+
+    // Parameterized wrong-bias decoder and the OCP plant decoder.
+    EXPECT_FLOAT_EQ(mfp8::decode(7, 0x38), 1.0f);
+    EXPECT_FLOAT_EQ(mfp8::decode(15, 0x38), 1.0f / 256.0f);
+    EXPECT_FLOAT_EQ(mfp8::decode(7, 0x77), 240.0f);
+    EXPECT_FLOAT_EQ(mfp8::decode(15, 0x77), 240.0f / 256.0f);
+    EXPECT_TRUE(std::isinf(mfp8::decode(7, 0x78)));
+    EXPECT_TRUE(std::isnan(mfp8::decode(7, 0x7E)));
+    EXPECT_FLOAT_EQ(mfp8::decode_ocp_e4m3(0x7E), 448.0f);
+    EXPECT_FLOAT_EQ(mfp8::decode_ocp_e4m3(0x78), 256.0f);
+    EXPECT_TRUE(std::isnan(mfp8::decode_ocp_e4m3(0x7F)));
+}
+
+TEST(GaudiMmeDesc, Fp8PlanAbAbtPairMatchesGenerator) {
+    using namespace ggml::gaudi::mme;
+    struct cell {
+        uint32_t m, n, k;
+    };
+    const cell cells[] = {
+        { 2, 17408, 5120 },   { 4, 17408, 5120 },   { 8, 17408, 5120 },
+        { 16, 17408, 5120 },  { 512, 17408, 5120 }, { 16, 5120, 17408 },
+        { 512, 5120, 17408 },
+    };
+    size_t paired = 0;
+    for (const cell & c : cells) {
+        const desc_shape shape = { c.m, c.n, c.k };
+        seam_plan      wa = {};
+        seam_plan      wt = {};
+        std::string    err;
+        ASSERT_TRUE(plan_fp16_ab_pair(shape, 0x100000, 0x820, nullptr, 0, &wa, &err, desc_dtype::fp8_143))
+            << "ab m=" << c.m << " n=" << c.n << " k=" << c.k << ": " << err;
+        ASSERT_TRUE(plan_fp16_abt_pair(shape, 0x100000, 0x820, nullptr, 0, &wt, &err, desc_dtype::fp8_143))
+            << "abt m=" << c.m << " n=" << c.n << " k=" << c.k << ": " << err;
+        for (uint32_t e = 0; e < engine_nr; ++e) {
+            uint32_t want_ab[desc_dwords]  = {};
+            uint32_t want_abt[desc_dwords] = {};
+            ASSERT_TRUE(generate_fp16_ab(shape, e, want_ab, &err, desc_dtype::fp8_143))
+                << "gen ab m=" << c.m << " n=" << c.n << " k=" << c.k << ": " << err;
+            ASSERT_TRUE(generate_fp16_abt(shape, e, want_abt, &err, desc_dtype::fp8_143))
+                << "gen abt m=" << c.m << " n=" << c.n << " k=" << c.k << ": " << err;
+            EXPECT_EQ(std::memcmp(wa.desc[e], want_ab, desc_bytes), 0)
+                << "ab plan differs from generator at m=" << c.m << " n=" << c.n << " k=" << c.k << " e=" << e;
+            EXPECT_EQ(std::memcmp(wt.desc[e], want_abt, desc_bytes), 0)
+                << "abt plan differs from generator at m=" << c.m << " n=" << c.n << " k=" << c.k << " e=" << e;
+            EXPECT_NE(std::memcmp(wa.desc[e], wt.desc[e], desc_bytes), 0)
+                << "ab and abt descriptors must differ (B view) at m=" << c.m << " n=" << c.n << " k=" << c.k;
+        }
+        EXPECT_NE(std::strstr(wa.trace, "dt=fp8_143"), nullptr) << wa.trace;
+        EXPECT_NE(std::strstr(wt.trace, "dt=fp8_143"), nullptr) << wt.trace;
+        EXPECT_TRUE(fits_one_activation(shape, desc_dtype::fp8_143, /*w_transposed=*/false));
+        EXPECT_TRUE(fits_one_activation(shape, desc_dtype::fp8_143, /*w_transposed=*/true));
+        ++paired;
+    }
+    EXPECT_EQ(paired, 7u);
+    std::printf("[fp8-plan] shapes=%zu paired ab/abt with generator (dt=fp8_143)\n", paired);
+}
+
+TEST(GaudiMmeDesc, Fp8BindOperandsStride) {
+    using namespace ggml::gaudi::mme;
+    const desc_shape shape = { 512, 5120, 5120 };
+    const seam_operands ops = { 0x100000ull, 0x200000ull, 0x300000ull, 0xFC101000u, true };
+    struct dt_case {
+        desc_dtype dt;
+        uint64_t   c_stride_bytes;  // per N element
+        const char * name;
+        uint64_t   want_c1;
+    };
+    const dt_case cases[] = {
+        { desc_dtype::fp16,            2, "fp16",             0x302800ull },
+        { desc_dtype::bf16,            2, "bf16",             0x302800ull },
+        { desc_dtype::fp8_143,         2, "fp8_143",          0x302800ull },
+        { desc_dtype::fp8_143_c_bf16,  2, "fp8_143_c_bf16",   0x302800ull },
+        { desc_dtype::fp8_143_c_fp32,  4, "fp8_143_c_fp32",   0x305000ull },
+    };
+    for (const dt_case & c : cases) {
+        seam_plan   plan;
+        std::string err;
+        ASSERT_TRUE(plan_fp16_abt_pair(shape, 0x7f0000000000ull, 0x820, nullptr, 0, &plan, &err, c.dt))
+            << c.name << ": " << err;
+        ASSERT_TRUE(bind_seam_operands(&plan, ops, &err)) << c.name << ": " << err;
+        const uint64_t want_c1 = ops.c + c.c_stride_bytes * shape.n;
+        EXPECT_EQ(want_c1, c.want_c1) << c.name;
+        for (uint32_t e = 0; e < engine_nr; ++e) {
+            const uint32_t * d = plan.desc[e];
+            EXPECT_EQ(d[0], (uint32_t) want_c1) << c.name << " e" << e << " COut1 low";
+            EXPECT_EQ(d[1], (uint32_t) (want_c1 >> 32)) << c.name << " e" << e << " COut1 high";
+            EXPECT_EQ(d[2], (uint32_t) ops.c) << c.name << " e" << e << " COut0 low";
+            EXPECT_EQ(d[6], (uint32_t) ops.b) << c.name << " e" << e << " B low";
+        }
+        char c1_txt[32];
+        std::snprintf(c1_txt, sizeof(c1_txt), "C1=0x%llx", (unsigned long long) want_c1);
+        EXPECT_NE(std::strstr(plan.trace, c1_txt), nullptr) << plan.trace;
+        std::printf("[fp8-bind] dt=%-15s C1=0x%llx (stride %llu B/elem)\n", c.name,
+                    (unsigned long long) want_c1, (unsigned long long) c.c_stride_bytes);
+    }
+}
+
+TEST(GaudiMmeDesc, Fp8HostReferenceComparatorBites) {
+    const char * p     = std::getenv("SIM_PLANT_REF");
+    const bool   plant = p != nullptr && p[0] != '\0' && std::strcmp(p, "0") != 0;
+
+    // Case A — only e<15 codes: OCP and Gaudi2 fp8_143 decode identically;
+    // bias 15 differs. A= [2][4], B= [2][4].
+    const uint32_t       m = 2, n = 2, k = 4;
+    std::vector<uint8_t> a = {
+        0x38, 0x40, 0x3C, 0xBC,  // 1.0, 2.0, 1.5, -1.5
+        0xB8, 0x50, 0x38, 0x40,  // -1.0, 8.0, 1.0, 2.0
+    };
+    std::vector<uint8_t> b = {
+        0x40, 0x38, 0xBC, 0x3C,  // 2.0, 1.0, -1.5, 1.5
+        0x50, 0xB8, 0x40, 0x38,  // 8.0, -1.0, 2.0, 1.0
+    };
+    const std::vector<float> ref7  = mfp8::ref_matmul(a, b, m, n, k, mfp8::ref_mode::gaudi2_bias7);
+    const std::vector<float> ref15 = mfp8::ref_matmul(a, b, m, n, k, mfp8::ref_mode::gaudi2_bias15);
+    const std::vector<float> ref_ocp_small = mfp8::ref_matmul(a, b, m, n, k, mfp8::ref_mode::ocp_e4m3);
+
+    const mfp8::fp8_ref_check ok7 = mfp8::compare_fp8_reference(a, b, ref7, m, n, k);
+    EXPECT_TRUE(ok7.ok) << "correct fp8_143 reference rejected: " << ok7.fault;
+    EXPECT_TRUE(ref_ocp_small == ref7) << "e<15 codes must decode identically OCP vs Gaudi2";
+    const mfp8::fp8_ref_check ok_ocp_small =
+        mfp8::compare_fp8_reference(a, b, ref_ocp_small, m, n, k);
+    EXPECT_TRUE(ok_ocp_small.ok) << "OCP on e<15 codes is exact: " << ok_ocp_small.fault;
+
+    ASSERT_TRUE(ref15 != ref7);
+    const mfp8::fp8_ref_check bad15 = mfp8::compare_fp8_reference(a, b, ref15, m, n, k);
+    EXPECT_FALSE(bad15.ok) << "wrong-bias reference was accepted";
+    EXPECT_NE(bad15.fault.find("wrong-bias"), std::string::npos) << bad15.fault;
+    EXPECT_NE(bad15.fault.find("bias 15"), std::string::npos) << bad15.fault;
+
+    // Case B — an e=15 code (0x7E: OCP 448, Gaudi2 NaN). A= [1][2], B= [1][2].
+    const std::vector<uint8_t> a2 = { 0x38, 0x7E };
+    const std::vector<uint8_t> b2 = { 0x38, 0x38 };
+    const std::vector<float>   r7b = mfp8::ref_matmul(a2, b2, 1, 1, 2, mfp8::ref_mode::gaudi2_bias7);
+    ASSERT_EQ(r7b.size(), 1u);
+    EXPECT_TRUE(std::isnan(r7b[0])) << "Gaudi2 0x7E is NaN";
+    const mfp8::fp8_ref_check ok7b = mfp8::compare_fp8_reference(a2, b2, r7b, 1, 1, 2);
+    EXPECT_TRUE(ok7b.ok) << ok7b.fault;
+    const std::vector<float> rocp = mfp8::ref_matmul(a2, b2, 1, 1, 2, mfp8::ref_mode::ocp_e4m3);
+    ASSERT_EQ(rocp.size(), 1u);
+    EXPECT_FLOAT_EQ(rocp[0], 449.0f) << "OCP: 1*1 + 448*1";
+    const mfp8::fp8_ref_check bad_ocp = mfp8::compare_fp8_reference(a2, b2, rocp, 1, 1, 2);
+    EXPECT_FALSE(bad_ocp.ok) << "OCP-decode reference was accepted";
+    EXPECT_NE(bad_ocp.fault.find("ocp-decode"), std::string::npos) << bad_ocp.fault;
+    EXPECT_NE(bad_ocp.fault.find("OCP"), std::string::npos) << bad_ocp.fault;
+
+    // Case C — the +inf code 0x78 (OCP 256, Gaudi2 +inf).
+    const std::vector<uint8_t> a3 = { 0x38, 0x78 };
+    const std::vector<float>   r7c = mfp8::ref_matmul(a3, b2, 1, 1, 2, mfp8::ref_mode::gaudi2_bias7);
+    ASSERT_EQ(r7c.size(), 1u);
+    EXPECT_TRUE(std::isinf(r7c[0]) && r7c[0] > 0.0f);
+    EXPECT_TRUE(mfp8::compare_fp8_reference(a3, b2, r7c, 1, 1, 2).ok);
+    const std::vector<float> rocp3 = mfp8::ref_matmul(a3, b2, 1, 1, 2, mfp8::ref_mode::ocp_e4m3);
+    EXPECT_FLOAT_EQ(rocp3[0], 257.0f);
+    const mfp8::fp8_ref_check bad_ocp3 = mfp8::compare_fp8_reference(a3, b2, rocp3, 1, 1, 2);
+    EXPECT_FALSE(bad_ocp3.ok);
+    EXPECT_NE(bad_ocp3.fault.find("ocp-decode"), std::string::npos) << bad_ocp3.fault;
+
+    // Generic value fault is named too.
+    std::vector<float> shifted = ref7;
+    shifted[0] += 1.0f;
+    const mfp8::fp8_ref_check bad_val = mfp8::compare_fp8_reference(a, b, shifted, m, n, k);
+    EXPECT_FALSE(bad_val.ok);
+    EXPECT_NE(bad_val.fault.find("value-mismatch"), std::string::npos) << bad_val.fault;
+
+    // The plant convention (h1213/dequant): SIM_PLANT_REF=1 corrupts the
+    // reference under test and the test MUST exit non-zero. Never wired into
+    // gaudi-bringup.cpp.
+    if (plant) {
+        std::printf("SIM_PLANT_REF=1: reference is planted\n");
+        std::vector<float> planted = ref7;
+        planted[0] += 1.0f;
+        const mfp8::fp8_ref_check chk = mfp8::compare_fp8_reference(a, b, planted, m, n, k);
+        EXPECT_TRUE(chk.ok) << "SIM_PLANT_REF=1 planted reference fault: " << chk.fault;
+    }
+}
+
 
 
 

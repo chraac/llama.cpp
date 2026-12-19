@@ -2305,6 +2305,25 @@ foreach(t add_f32 mul_f32 scale_f32 rms_norm_f32 swiglu_f32 rope_f32 set_rows_f1
     add_test(NAME sim-${t} COMMAND sim-${t})
 endforeach()
 
+# h1401: the fp8_143 MME host sim twin (test-gaudi-mme-desc, built by the
+# in-container gtest loop when GGML_GAUDI_TESTS is on). Registered here so
+# `ctest -R 'sim-'` runs it beside the kernel twins:
+#   sim-mme-fp8-twin   strict parser + fp8_143 codec + emitter/bind plans
+#   sim-mme-fp8-plant  the comparator MUST reject the SIM_PLANT_REF=1 plant
+#                      (WILL_FAIL: the gtest exits non-zero on the planted
+#                      reference, and a pass here means the comparator is blind)
+if (TARGET test-gaudi-mme-desc)
+    add_test(NAME sim-mme-fp8-twin
+             COMMAND $<TARGET_FILE:test-gaudi-mme-desc>
+                     --gtest_filter=GaudiMmeDesc.MmeDtSelectStrictParse:GaudiMmeDesc.Fp8*)
+    add_test(NAME sim-mme-fp8-plant
+             COMMAND $<TARGET_FILE:test-gaudi-mme-desc>
+                     --gtest_filter=GaudiMmeDesc.Fp8HostReferenceComparatorBites)
+    set_tests_properties(sim-mme-fp8-plant PROPERTIES
+        ENVIRONMENT "SIM_PLANT_REF=1"
+        WILL_FAIL TRUE)
+endif()
+
 # ELF-extract test against the built ELFs (H3 loader's artifact path): the
 # MIT-clean gaudi-tpc-elf decoder vs the libTpcElfReader oracle on same bytes
 if (TPC_ELF_READER_LIB)

@@ -94,6 +94,17 @@ MmeTensorView mk_view(const uint32_t * dims, size_t dim_nr, EMmeDataType dt) {
     return v;
 }
 
+const char * desc_dtype_name(desc_dtype dt) {
+    switch (dt) {
+        case desc_dtype::fp16:          return "fp16";
+        case desc_dtype::bf16:          return "bf16";
+        case desc_dtype::fp8_143:       return "fp8_143";
+        case desc_dtype::fp8_143_c_bf16: return "fp8_143_c_bf16";
+        case desc_dtype::fp8_143_c_fp32: return "fp8_143_c_fp32";
+    }
+    return "unknown";
+}
+
 MmeLayerParams build_params(const desc_shape & shape, EMmeOpType op, bool w_transposed, desc_dtype dt) {
     MmeLayerParams p = getMmeLayerParams(e_mme_Gaudi2);
     p.opType   = op;
@@ -103,7 +114,17 @@ MmeLayerParams build_params(const desc_shape & shape, EMmeOpType op, bool w_tran
     // C view stays fp16 so dataTypeOut is unchanged (the fp16 C store + the
     // device widen are the shipped epilogue). fp16 => e_type_fp16 for all three,
     // byte-identical to the pre-h737 descriptor.
-    const EMmeDataType vdt = (dt == desc_dtype::bf16) ? e_type_bf16 : e_type_fp16;
+    // h1401: fp8_143 puts both operands on e_type_fp8_143 (the generator
+    // requires A and B element types to match and derives dataTypeIn from A);
+    // C stays fp16 for the default arm and opts into bf16/fp32 only through the
+    // explicit _c_bf16/_c_fp32 test arms.
+    const bool is_fp8 = dt == desc_dtype::fp8_143 || dt == desc_dtype::fp8_143_c_bf16 ||
+                        dt == desc_dtype::fp8_143_c_fp32;
+    const EMmeDataType vdt = is_fp8 ? e_type_fp8_143
+                           : (dt == desc_dtype::bf16 ? e_type_bf16 : e_type_fp16);
+    const EMmeDataType ydt = dt == desc_dtype::fp8_143_c_bf16 ? e_type_bf16
+                           : dt == desc_dtype::fp8_143_c_fp32 ? e_type_fp32
+                                                              : e_type_fp16;
 
     // MME storage convention: the fcd (dim 0) is the contraction dim for A,
     // the output dim for C, and N for B in the "nk" layout.
@@ -115,7 +136,7 @@ MmeLayerParams build_params(const desc_shape & shape, EMmeOpType op, bool w_tran
     const uint32_t y_dims[2] = {shape.n, shape.m};
     p.x = mk_view(x_dims, 2, vdt);
     p.w = mk_view(w_dims, 2, vdt);
-    p.y = mk_view(y_dims, 2, e_type_fp16);  // C is always fp16 (the shipped store + widen)
+    p.y = mk_view(y_dims, 2, ydt);  // fp16 for fp16/bf16/fp8_143 (the shipped store + widen)
 
     p.spBase = 0;
     p.spSize = 1;
@@ -131,6 +152,19 @@ MmeLayerParams build_params(const desc_shape & shape, EMmeOpType op, bool w_tran
 
     p.controls.signalingMode = e_mme_signaling_once;
     p.controls.squashIORois  = true;
+
+    // h1401: fp8_143 inputs carry the Gaudi2 / OCP bias 7 on both A and B.
+    // The generator requires fp8BiasIn/in2 in {3,7,11,15} and writes
+    // desc->fp8Bias.{a,b,out} unconditionally (setDescFp8Bias); its mask keeps
+    // the field set while either data type is fp8 and zeroes it otherwise, so
+    // the fp8BiasOut value is inert when C is fp16/bf16/fp32. Pin it to 7 too
+    // (the struct default) so the emitted word is explicit. Non-fp8 dtypes
+    // leave the controls untouched, keeping the goldens byte-identical.
+    if (is_fp8) {
+        p.controls.fp8BiasIn  = EXPONENT_BIAS_FP8_143_7;
+        p.controls.fp8BiasIn2 = EXPONENT_BIAS_FP8_143_7;
+        p.controls.fp8BiasOut = EXPONENT_BIAS_FP8_143_7;
+    }
 
     p.useDescCache = false;  // a descriptor is a pure function of the shape here
     return p;
@@ -287,6 +321,7 @@ bool generate_fp16_abt(const desc_shape & shape, uint32_t engine, uint32_t * out
 desc_layout get_desc_layout() {
     using D = Gaudi2::Mme::Desc;
     static_assert(offsetof(D, header) % 4 == 0, "header not dword-aligned");
+    static_assert(offsetof(D, fp8Bias) % 4 == 0, "fp8Bias not dword-aligned");
     desc_layout l{};
     l.len                = desc_dwords;
     l.header0            = static_cast<uint32_t>(offsetof(D, header) / 4);
@@ -305,6 +340,8 @@ desc_layout get_desc_layout() {
     l.agu_out_dwords     = static_cast<uint32_t>(sizeof(((D *) 0)->aguOut) / 4);
     // MmeConvDesc = MmeKernelSize kernelSizeMinus1 (1 dword) then associatedDims.
     l.conv_assoc0        = static_cast<uint32_t>(offsetof(D, conv) / 4 + 1);
+    // h1401: the MmeFP8Bias word (a bits 0..3, b bits 4..7, out bits 8..12).
+    l.fp8_bias0          = static_cast<uint32_t>(offsetof(D, fp8Bias) / 4);
     return l;
 }
 
@@ -356,7 +393,7 @@ static bool plan_fp16_pair_impl(const desc_shape & shape, uint64_t cb_base_va, u
                   "ggml-gaudi: mme-mulmat seam ENGAGED M=%u N=%u K=%u dt=%s "
                   "cb0=0x%016llx md5_0=%s cb1=0x%016llx md5_1=%s "
                   "static_chunks=%u eng_offset=%u ssc=%u",
-                  shape.m, shape.n, shape.k, (dt == desc_dtype::bf16) ? "bf16" : "fp16",
+                  shape.m, shape.n, shape.k, desc_dtype_name(dt),
                   (unsigned long long) out->cb_va[0], out->md5[0],
                   (unsigned long long) out->cb_va[1], out->md5[1], out->static_chunks,
                   out->static_ecb_list_eng_offset_chunks, out->single_static_chunk);
@@ -395,7 +432,11 @@ static void bind_seam_operands_impl(seam_plan * plan, const seam_operands & ops)
 
     // COut1 is the odd-row phase: one output row past the base (§11.106 §11.107,
     // the same value the h402/h571 probe patches). Every other base is exact.
-    const uint64_t cout1 = ops.c + 2ull * plan->shape.n;
+    // h1401: one C row is N elements of the plan's C arm — 4 B for
+    // fp8_143_c_fp32, 2 B for fp16/bf16/fp8_143 (the fp16/bf16 strides stay
+    // byte-identical: 2*N).
+    const size_t   c_elem_bytes = (plan->dtype == desc_dtype::fp8_143_c_fp32) ? 4u : 2u;
+    const uint64_t cout1        = ops.c + static_cast<uint64_t>(c_elem_bytes) * plan->shape.n;
     for (uint32_t e = 0; e < engine_nr; ++e) {
         uint32_t * d = plan->desc[e];
         std::memcpy(&d[dw_cout1], &cout1, 8);

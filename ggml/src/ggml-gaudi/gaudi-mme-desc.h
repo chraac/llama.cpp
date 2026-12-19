@@ -75,6 +75,11 @@ constexpr uint32_t engine_nr = 2;
 // dataTypeOut from C's (:510). fp16 is the shipped default and is byte-for-byte
 // unchanged: both types are 2 B, so a same-shape fp16/bf16 plan differs only in
 // the type field the generator sets.
+//
+// h1401: fp8_143 (and its C-dtype test arms fp8_143_c_bf16 / fp8_143_c_fp32)
+// presents A and B both as e_type_fp8_143 with fp8BiasIn/in2 = 7; C stays fp16
+// for the default fp8_143 arm. Nothing in the shipped claim selects these
+// values yet (h1401 is the offline gate).
 
 // Emit the descriptor for an fp16 A[m x k] * fp16 B[n x k]^T -> fp16 C[m x n]
 // GEMM (op `ab`, B in "nk" layout) on `engine` (0 or 1), at the geometry the
@@ -114,6 +119,7 @@ struct desc_layout {
     uint32_t agu_out0;        // aguOut[c_mme_wb_nr][MME_CORE_PAIR_SIZE]
     uint32_t agu_out_dwords;
     uint32_t conv_assoc0;     // MmeConvDesc.associatedDims[0] (dimA/dimB/dimOut per loop)
+    uint32_t fp8_bias0;       // h1401: MmeFP8Bias word (a[3:0] b[7:4] out[12:8])
 };
 desc_layout get_desc_layout();
 
