@@ -578,6 +578,20 @@ TEST(GaudiPassFold, ContentDependentMulMatIdRefusesStoreAndReplay) {
                   (int) pass_cache_refused_moe_ids);
     }
 
+    // h1407: ADD_ID is host-grouped too (its gather table depends on the ids
+    // values), so a dispatched ADD_ID is content-dependent as well.
+    {
+        ggml_tensor * add_id = g.make(GGML_OP_ADD_ID, GGML_TYPE_F32, 10);
+        add_id->src[0]       = g.make(GGML_OP_NONE, GGML_TYPE_F32, 11);
+        add_id->src[1]       = g.make(GGML_OP_NONE, GGML_TYPE_F32, 12);
+        add_id->src[2]       = ids;
+        std::vector<ggml_tensor *> nodes = { mat, add_id, add };
+        EXPECT_TRUE(gaudi_pass_graph_content_dependent(nodes.data(), (int) nodes.size()));
+        ggml_tensor * nocompute_add = g.make(GGML_OP_ADD_ID, GGML_TYPE_F32, 13, /*compute=*/false);
+        std::vector<ggml_tensor *> dense = { mat, nocompute_add, add };
+        EXPECT_FALSE(gaudi_pass_graph_content_dependent(dense.data(), (int) dense.size()));
+    }
+
     // The same graph with skipped/absent MUL_MAT_ID nodes is dense:
     // a no-COMPUTE node, an empty node, or a metadata VIEW is not dispatched
     // and must not trigger the rule.

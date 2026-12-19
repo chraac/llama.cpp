@@ -147,6 +147,14 @@ struct gaudi_tensor_extra {
     repack_entry fp8plane;
     bool         has_fp8plane      = false;
     uint32_t     fp8_remapped_rows = 0;
+    // h1407: geometry of the cached fp8 plane (n rows per expert slice, k
+    // contraction, n_as expert slices). A 3-D plane built for an m_v view
+    // stores the op view's geometry (not plane_spec_of's), so the cache
+    // accessor reads it from here; 0 means a dense 2-D entry derived from the
+    // tensor metadata.
+    uint32_t     fp8_plane_n    = 0;
+    uint32_t     fp8_plane_k    = 0;
+    uint32_t     fp8_plane_n_as = 0;
 };
 
 // Gaudi2 rounds EVERY hlthunk_device_memory_alloc up to the DRAM page size

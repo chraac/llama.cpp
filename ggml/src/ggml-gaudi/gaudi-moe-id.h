@@ -347,6 +347,59 @@ inline group_status group_rows(const void * ids, int64_t n_used, int64_t n_tok, 
 }
 
 // ---------------------------------------------------------------------------
+// Column helpers (h1407 dispatch)
+// ---------------------------------------------------------------------------
+// b is a dense [K, b_rows, n_tok] f32 tensor whose memory is a [K, b_rows*n_tok]
+// column table (element k of column j at k + K*j). The column a bucket row
+// reads from b is its (b_row, token) pair; the column it writes in the dense
+// [N, n_used, n_tok] destination is slot + n_used*token (the set_rows row
+// index).
+inline int64_t gather_column(const row_ref & r, int64_t b_rows) {
+    return static_cast<int64_t>(r.b_row) + b_rows * static_cast<int64_t>(r.token);
+}
+
+inline int64_t scatter_row(const row_ref & r, int64_t n_used) {
+    return static_cast<int64_t>(r.slot) + n_used * static_cast<int64_t>(r.token);
+}
+
+// ADD_ID gathers b[:, i] (i = ids[slot, token]) and adds it to a[:, slot,
+// token]; an id of -1 adds a zero column, placed in the table's extra column
+// n_expert (the caller zeroes it), so the gather index for a slot is:
+inline int32_t add_id_gather_index(int32_t id, int64_t n_expert) {
+    return id < 0 ? static_cast<int32_t>(n_expert) : id;
+}
+
+// Chunk planner (h1407 dispatch): split a bucket of `remaining` columns so
+// each chunk runs on the multi-column (MME) route when `fits(c)` says so,
+// else one column on the single-column route. Greedy largest-first; a single
+// column always terminates the loop, so a bucket where no multi-column chunk
+// fits degrades to one column per chunk instead of refusing the op.
+template <typename FitsFn>
+inline std::vector<uint32_t> plan_chunks(uint32_t remaining, FitsFn && fits) {
+    std::vector<uint32_t> out;
+    while (remaining > 0) {
+        uint32_t c = 1;
+        for (uint32_t t = remaining; t >= 2; --t) {
+            if (fits(t)) {
+                c = t;
+                break;
+            }
+        }
+        out.push_back(c);
+        remaining -= c;
+    }
+    return out;
+}
+
+// F8_E4M3 expert weight chunking: the shared MME one-activation predicate
+// (fp8_143_c_bf16, `abt` sense, the same dtype the dense F8 claim asks for).
+inline std::vector<uint32_t> plan_chunks_f8(uint32_t remaining, uint32_t n, uint32_t k) {
+    return plan_chunks(remaining, [n, k](uint32_t c) {
+        return mme::fits_one_activation({ c, n, k }, mme::desc_dtype::fp8_143_c_bf16, /*w_transposed=*/true);
+    });
+}
+
+// ---------------------------------------------------------------------------
 // Acceptance predicates (Item 1; shared by supports_op and the host gate)
 // ---------------------------------------------------------------------------
 // Backend state the header-only predicate cannot see. supports_op fills it in

@@ -101,6 +101,7 @@ const char * desc_dtype_name(desc_dtype dt) {
         case desc_dtype::fp8_143:       return "fp8_143";
         case desc_dtype::fp8_143_c_bf16: return "fp8_143_c_bf16";
         case desc_dtype::fp8_143_c_fp32: return "fp8_143_c_fp32";
+        case desc_dtype::bf16_c_bf16:    return "bf16_c_bf16";
     }
     return "unknown";
 }
@@ -121,8 +122,8 @@ MmeLayerParams build_params(const desc_shape & shape, EMmeOpType op, bool w_tran
     const bool is_fp8 = dt == desc_dtype::fp8_143 || dt == desc_dtype::fp8_143_c_bf16 ||
                         dt == desc_dtype::fp8_143_c_fp32;
     const EMmeDataType vdt = is_fp8 ? e_type_fp8_143
-                           : (dt == desc_dtype::bf16 ? e_type_bf16 : e_type_fp16);
-    const EMmeDataType ydt = dt == desc_dtype::fp8_143_c_bf16 ? e_type_bf16
+                           : (dt == desc_dtype::bf16 || dt == desc_dtype::bf16_c_bf16 ? e_type_bf16 : e_type_fp16);
+    const EMmeDataType ydt = dt == desc_dtype::fp8_143_c_bf16 || dt == desc_dtype::bf16_c_bf16 ? e_type_bf16
                            : dt == desc_dtype::fp8_143_c_fp32 ? e_type_fp32
                                                               : e_type_fp16;
 

@@ -264,12 +264,13 @@ inline uint64_t gaudi_pass_words_fast(const ggml_tensor * const * nodes, int n_n
 // replay nor store a prepared pass; dense graphs keep their current
 // store/hit behaviour, and a dense graph's word list/key is untouched.
 //
-// ADD_ID is not in the predicate: a device body that reads ids on device has
-// a content-independent launch list. If h1407 implements ADD_ID with a host
-// grouping of ids, the op must be added here.
+// ADD_ID is in the predicate too since h1407: the dispatch reads ids on the
+// host (candidate A grouping) to build its gather table, so its launch list
+// also depends on the ids values.
 // ---------------------------------------------------------------------------
 inline bool gaudi_pass_node_content_dependent(const ggml_tensor * node) {
-    return node != nullptr && node->op == GGML_OP_MUL_MAT_ID && gaudi_pass_node_fast(node);
+    return node != nullptr && (node->op == GGML_OP_MUL_MAT_ID || node->op == GGML_OP_ADD_ID) &&
+           gaudi_pass_node_fast(node);
 }
 
 inline bool gaudi_pass_graph_content_dependent(const ggml_tensor * const * nodes, int n_nodes) {

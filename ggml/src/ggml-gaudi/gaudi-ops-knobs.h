@@ -33,6 +33,7 @@
 #include "gaudi-kxn-strip.h"       // kxn_mode, kKxnAutoMinTok
 #include "gaudi-ops.h"             // knob_getenv
 #include "gaudi-fp8.h"             // h1403: GGML_GAUDI_FP8 parse
+#include "gaudi-moe-id.h"          // h1407: GGML_GAUDI_MUL_MAT_ID parse (same strict rule)
 
 #include "../ggml-impl.h"  // GGML_LOG_WARN (ggml.h declares the function, not the macro)
 
@@ -152,6 +153,10 @@ class ops_knobs {
     // opt-in parsed once: unset/empty/exactly "0" are OFF, exactly "1" is ON,
     // anything else is invalid -> OFF with one warning. Default OFF on landing.
     bool             fp8() const { return fp8_; }
+    // h1407: GGML_GAUDI_MUL_MAT_ID, the MoE MUL_MAT_ID / ADD_ID dispatch gate.
+    // Parsed once in the constructor with the same strict 0/1 rule as
+    // backend_knobs (default OFF on landing).
+    bool             mul_mat_id() const { return mul_mat_id_; }
     // h1392: the Q4_0 multi-token KxN on-the-fly strip route, three-state and
     // DEFAULT AUTO: unset, empty or exactly "auto" is auto_ (strips only when
     // n_tok >= kKxnAutoMinTok = 256, the h1397e card crossing where the
@@ -370,6 +375,15 @@ class ops_knobs {
                               "native FP8 is off\n", v);
             }
         }
+        {
+            const char * v = str("GGML_GAUDI_MUL_MAT_ID");
+            const moe::knob_parse_result r = moe::knob_parse(v);
+            mul_mat_id_ = r.enabled;
+            if (!r.ok) {
+                GGML_LOG_WARN("ggml-gaudi: ignoring GGML_GAUDI_MUL_MAT_ID=\"%s\" (want \"0\" or \"1\"); "
+                              "MoE MUL_MAT_ID/ADD_ID is off\n", v);
+            }
+        }
         // h1392: Q4_KXN: three-state, default AUTO. Unset, empty or exactly
         // "auto" is auto_ (strips only from kKxnAutoMinTok = 256 tokens);
         // exactly "0" is off; any other non-empty text is force (strips for
@@ -537,6 +551,7 @@ class ops_knobs {
     bool             mme_mul_mat_          = true;
     bool             mme_in_pass_          = true;
     bool             fp8_                  = false;
+    bool             mul_mat_id_           = false;
     kxn_mode         q4_kxn_mode_         = kxn_mode::auto_;
     uint32_t         q4_kxn_strip_rows_   = 0u;
     const char *     gemv_sp_kernel_       = nullptr;

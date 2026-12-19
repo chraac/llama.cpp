@@ -72,7 +72,10 @@ namespace mme {
 //   fp8_143         -> A/B fp8_143, C fp16  (dataTypeOut 0x8)
 //   fp8_143_c_bf16  -> A/B fp8_143, C bf16  (dataTypeOut 0x9; test-only arm)
 //   fp8_143_c_fp32  -> A/B fp8_143, C fp32  (dataTypeOut 0xa; test-only arm)
-enum class desc_dtype { fp16, bf16, fp8_143, fp8_143_c_bf16, fp8_143_c_fp32 };
+//   bf16_c_bf16     -> A/B bf16,    C bf16  (h1407: MUL_MAT_ID's BF16 chunk arm,
+//                     so a large-magnitude result keeps the bf16 range instead
+//                     of overflowing the shipped seam's fp16 C store)
+enum class desc_dtype { fp16, bf16, fp8_143, fp8_143_c_bf16, fp8_143_c_fp32, bf16_c_bf16 };
 
 struct desc_shape {
     uint32_t m = 0;  // tokens

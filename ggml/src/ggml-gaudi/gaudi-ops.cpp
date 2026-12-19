@@ -35,6 +35,7 @@
 #include "gaudi-host-map.h"
 #include "gaudi-kxn-strip.h"  // h1392: the Q4_0 KxN strip decomposition + guard order
 #include "gaudi-mme-desc.h"   // h596: the `abt` emitter + the claim seam's plan
+#include "gaudi-moe-id.h"     // h1407: MoE grouping / scale descriptors / chunk planner
 #include "gaudi-ops-knobs.h"  // h1327: every knob read once, in one constructor
 #include "gaudi-q6-kernel-name.h"
 #include "gaudi-q8-kernel-name.h"
@@ -4300,77 +4301,68 @@ static ggml::gaudi::gaudi_tensor_view fp8_tensor_view(uint64_t va, uint32_t d0, 
     return v;
 }
 
-bool mme_mul_mat_fp8_claim(ggml::gaudi::launcher & l,
-                           const ggml_tensor *     w,
-                           ggml_tensor *           dst,
-                           uint32_t                n,
-                           uint32_t                k,
-                           uint32_t                n_tok) {
+namespace {
+// h1407: the operands of one FP8 MUL_MAT claim step (a dense MUL_MAT or one
+// MUL_MAT_ID expert chunk). Everything shape/plane/scale-specific is explicit
+// so the dense claim and the MoE chunk dispatch share the exact descriptor
+// sequence and numerics.
+struct fp8_claim_operands {
+    const char * name         = "";
+    uint32_t     n            = 0;
+    uint32_t     k            = 0;
+    uint32_t     n_tok        = 0;
+    uint64_t     x_va         = 0;
+    uint64_t     dst_va       = 0;
+    uint64_t     plane_va     = 0;
+    uint64_t     row_mult_va  = 0;
+    uint64_t     tpc_plane_va = 0;
+    uint64_t     ws_va        = 0;
+    uint64_t     xs_tensor_va = 0;  // static input scale (0 when dyn)
+    uint32_t     remapped_rows = 0;
+    bool         ws_scalar    = false;
+    bool         dyn          = false;
+    bool         moe          = false;  // trace tag only
+};
+}  // namespace
+
+// The FP8 MUL_MAT sequence shared by the dense claim and the MoE expert
+// chunks. Same scratch slots, descriptors, merge/fence handling and numerics.
+static bool fp8_mul_mat_core(ggml::gaudi::launcher & l, const fp8_claim_operands & o) {
     using namespace ggml::gaudi;
     const bool trace = ops_knobs::instance().claim_trace();
     if (!ops_knobs::instance().fp8()) {
         return false;
     }
-    if (w == nullptr || w->type != GGML_TYPE_F8_E4M3) {
-        return false;
-    }
-    // Contract: the same predicate supports_op uses (scale forms, dense 2-D
-    // weight/activation/dst, the MME generator's fits_one_activation).
-    const char * refusal = fp8::mul_mat_refusal(dst);
-    if (refusal != nullptr) {
-        if (trace) {
-            GGML_LOG_INFO("ggml-gaudi: mme-mulmat seam: fp8 claim refused %s (%s)\n",
-                          dst != nullptr && dst->name != nullptr ? dst->name : "(unnamed)", refusal);
-        }
-        return false;
-    }
-    if (!l.real_device()) {
-        return false;
-    }
-    const int fd = l.device_fd();
+    const int      fd    = l.device_fd();
+    const uint32_t n     = o.n;
+    const uint32_t k     = o.k;
+    const uint32_t n_tok = o.n_tok;
     if (fd < 0 || n == 0 || k == 0 || n_tok == 0) {
         return false;
     }
-    const ggml_tensor * x = dst->src[1];
-    // Weight: device-resident with its rule-A plane installed at set_tensor.
-    if (w->buffer == nullptr || ggml_backend_buffer_is_host(w->buffer) || w->data == nullptr) {
+    const uint64_t x_va         = o.x_va;
+    const uint64_t dst_va       = o.dst_va;
+    const uint64_t plane_va     = o.plane_va;
+    const uint64_t row_mult_va  = o.row_mult_va;
+    const uint64_t tpc_plane_va = o.tpc_plane_va;
+    const uint64_t ws_va        = o.ws_va;
+    const uint64_t xs_tensor_va = o.xs_tensor_va;
+    const bool     sa_scalar    = o.ws_scalar;
+    const bool     dyn          = o.dyn;
+    const char *   name         = o.name;
+    if (x_va == 0 || dst_va == 0 || ws_va == 0 || (!dyn && xs_tensor_va == 0) || plane_va == 0 ||
+        row_mult_va == 0) {
         if (trace) {
-            GGML_LOG_INFO("ggml-gaudi: mme-mulmat seam: fp8 claim refused %s (weight is not on a device "
-                          "buffer)\n", dst->name);
-        }
-        return false;
-    }
-    fp8::plane_view pv;
-    if (!fp8_plane_cached(w, &pv) || pv.n != n || pv.k != k) {
-        if (trace) {
-            GGML_LOG_INFO("ggml-gaudi: mme-mulmat seam: fp8 claim refused %s (no fp8_143 weight plane "
-                          "for %s)\n", dst->name, w->name != nullptr ? w->name : "(unnamed)");
-        }
-        return false;
-    }
-    const ggml_tensor * sa = ggml_get_src_scale(dst, 0);
-    const ggml_tensor * sb = ggml_get_src_scale(dst, 1);
-    const bool          sa_scalar = ggml_is_scalar(sa);
-    const bool          dyn       = (sb == nullptr);
-    const uint64_t      x_va      = gaudi_tensor_addr(x, fd);
-    const uint64_t      dst_va    = gaudi_tensor_addr(dst, fd);
-    const uint64_t      ws_va     = gaudi_tensor_addr(sa, fd);
-    uint64_t            xs_tensor_va = 0;
-    if (!dyn) {
-        xs_tensor_va = gaudi_tensor_addr(sb, fd);
-    }
-    if (x_va == 0 || dst_va == 0 || ws_va == 0 || (!dyn && xs_tensor_va == 0)) {
-        if (trace) {
-            GGML_LOG_INFO("ggml-gaudi: mme-mulmat seam: fp8 claim refused %s (an operand has no device "
-                          "address)\n", dst->name);
+            GGML_LOG_INFO("ggml-gaudi: mme-mulmat seam: fp8 %sclaim refused %s (an operand has no device "
+                          "address)\n", o.moe ? "MOE chunk " : "", name);
         }
         return false;
     }
     const uint64_t total = (uint64_t) k * (uint64_t) n_tok;
     if (dyn && total >= (1ull << 30)) {
         if (trace) {
-            GGML_LOG_INFO("ggml-gaudi: mme-mulmat seam: fp8 claim refused %s (activation too large for "
-                          "the amax index range)\n", dst->name);
+            GGML_LOG_INFO("ggml-gaudi: mme-mulmat seam: fp8 %sclaim refused %s (activation too large for "
+                          "the amax index range)\n", o.moe ? "MOE chunk " : "", name);
         }
         return false;
     }
@@ -4378,7 +4370,7 @@ bool mme_mul_mat_fp8_claim(ggml::gaudi::launcher & l,
     // -- all pure guards passed: scratch slots are the first side effect -----
     // h1404: n_tok == 1 with a TPC plane takes the TPC fp8 GEMV body (no MME C
     // plane, no epilogue); every other case keeps the h1403 MME path.
-    const bool tpc_gemv   = (n_tok == 1) && (pv.tpc_plane_va != 0);
+    const bool tpc_gemv   = (n_tok == 1) && (tpc_plane_va != 0);
     const size_t a_bytes  = (size_t) k * (size_t) n_tok;  // 1 B/element fp8_143
     const size_t c_bytes  = tpc_gemv ? 0u : (size_t) (((n + 127u) / 128u) * 128u) * (size_t) n_tok * 2u;
     const size_t p_bytes  = (size_t) fp8::kAmaxPartials * sizeof(float);
@@ -4466,7 +4458,7 @@ bool mme_mul_mat_fp8_claim(ggml::gaudi::launcher & l,
         d.items_are_streams = true;
         d.tensors[0]        = fp8_tensor_view(c_va, n, n_tok, 2);
         d.tensors[1]        = fp8_tensor_view(ws_va, sa_scalar ? 1u : n, 0, 4);
-        d.tensors[2]        = fp8_tensor_view(pv.row_mult_va, n, 0, 4);
+        d.tensors[2]        = fp8_tensor_view(row_mult_va, n, 0, 4);
         d.tensors[3]        = fp8_tensor_view(dyn ? xs_va : xs_tensor_va, 1, 0, 4);
         d.tensors[4]        = fp8_tensor_view(dst_va, n, n_tok, 4);
         return d;
@@ -4513,9 +4505,9 @@ bool mme_mul_mat_fp8_claim(ggml::gaudi::launcher & l,
             d.n_inputs           = 5;
             d.n_outputs          = 1;
             d.tensors[0]         = fp8_tensor_view(a_va, k, 1, 1);
-            d.tensors[1]         = fp8_tensor_view(pv.tpc_plane_va, np, k, 1);
+            d.tensors[1]         = fp8_tensor_view(tpc_plane_va, np, k, 1);
             d.tensors[2]         = fp8_tensor_view(ws_va, sa_scalar ? 1u : n, 0, 4);
-            d.tensors[3]         = fp8_tensor_view(pv.row_mult_va, n, 0, 4);
+            d.tensors[3]         = fp8_tensor_view(row_mult_va, n, 0, 4);
             d.tensors[4]         = fp8_tensor_view(dyn ? xs_va : xs_tensor_va, 1, 0, 4);
             d.tensors[5]         = fp8_tensor_view(dst_va, n, 1, 4);
             if (l.launch(d) != 0) {
@@ -4528,11 +4520,19 @@ bool mme_mul_mat_fp8_claim(ggml::gaudi::launcher & l,
             return false;
         }
         if (trace) {
-            GGML_LOG_INFO("ggml-gaudi: mme-mulmat seam: fp8 GEMV ENGAGED %s (N=%u K=%u n_tok=1, "
-                          "A 0x%llx B 0x%llx, scale %s/%s, %u/%u rows remapped)\n",
-                          dst->name, n, k, (unsigned long long) a_va,
-                          (unsigned long long) pv.tpc_plane_va, sa_scalar ? "scalar" : "per-channel",
-                          dyn ? "dynamic amax/240" : "input_scale", pv.remapped_rows, n);
+            if (o.moe) {
+                GGML_LOG_INFO("ggml-gaudi: mme-mulmat seam: fp8 MOE GEMV ENGAGED %s (N=%u K=%u n_tok=1, "
+                              "A 0x%llx B 0x%llx, scale %s/%s, %u/%u rows remapped)\n",
+                              name, n, k, (unsigned long long) a_va, (unsigned long long) tpc_plane_va,
+                              sa_scalar ? "scalar" : "per-channel", dyn ? "dynamic amax/240" : "input_scale",
+                              o.remapped_rows, n);
+            } else {
+                GGML_LOG_INFO("ggml-gaudi: mme-mulmat seam: fp8 GEMV ENGAGED %s (N=%u K=%u n_tok=1, "
+                              "A 0x%llx B 0x%llx, scale %s/%s, %u/%u rows remapped)\n",
+                              name, n, k, (unsigned long long) a_va, (unsigned long long) tpc_plane_va,
+                              sa_scalar ? "scalar" : "per-channel", dyn ? "dynamic amax/240" : "input_scale",
+                              o.remapped_rows, n);
+            }
         }
         return true;
     }
@@ -4572,7 +4572,7 @@ bool mme_mul_mat_fp8_claim(ggml::gaudi::launcher & l,
         }
         {
             const mme::desc_shape  shape = { n_tok, n, k };
-            const mme::seam_operands ops = { a_va, pv.plane_va, c_va, mme_sob32, /*bind_sob=*/true };
+            const mme::seam_operands ops = { a_va, plane_va, c_va, mme_sob32, /*bind_sob=*/true };
             gaudi_raw_dispatch       raw{};
             std::string              err;
             if (!mme_prepare_fp16_abt(l, shape, ops, &raw, mme::desc_dtype::fp8_143_c_bf16, &err,
@@ -4633,7 +4633,7 @@ bool mme_mul_mat_fp8_claim(ggml::gaudi::launcher & l,
         }
         {
             const mme::desc_shape  shape = { n_tok, n, k };
-            const mme::seam_operands ops = { a_va, pv.plane_va, c_va, mme_sob32, /*bind_sob=*/true };
+            const mme::seam_operands ops = { a_va, plane_va, c_va, mme_sob32, /*bind_sob=*/true };
             uint64_t               wall = 0;
             std::string            err;
             if (!mme_submit_fp16_abt(l, shape, ops, &wall, &err, mme::desc_dtype::fp8_143_c_bf16,
@@ -4656,13 +4656,99 @@ bool mme_mul_mat_fp8_claim(ggml::gaudi::launcher & l,
         }
     }
     if (trace) {
-        GGML_LOG_INFO("ggml-gaudi: mme-mulmat seam: fp8 ENGAGED %s (N=%u K=%u n_tok=%u, A 0x%llx B 0x%llx "
-                      "C 0x%llx, scale %s/%s, %u/%u rows remapped)\n",
-                      dst->name, n, k, n_tok, (unsigned long long) a_va, (unsigned long long) pv.plane_va,
-                      (unsigned long long) c_va, sa_scalar ? "scalar" : "per-channel",
-                      dyn ? "dynamic amax/240" : "input_scale", pv.remapped_rows, n);
+        if (o.moe) {
+            GGML_LOG_INFO("ggml-gaudi: mme-mulmat seam: fp8 MOE ENGAGED %s (N=%u K=%u n_tok=%u, A 0x%llx B "
+                          "0x%llx C 0x%llx, scale %s/%s, %u/%u rows remapped)\n",
+                          name, n, k, n_tok, (unsigned long long) a_va, (unsigned long long) plane_va,
+                          (unsigned long long) c_va, sa_scalar ? "scalar" : "per-channel",
+                          dyn ? "dynamic amax/240" : "input_scale", o.remapped_rows, n);
+        } else {
+            GGML_LOG_INFO("ggml-gaudi: mme-mulmat seam: fp8 ENGAGED %s (N=%u K=%u n_tok=%u, A 0x%llx B "
+                          "0x%llx C 0x%llx, scale %s/%s, %u/%u rows remapped)\n",
+                          name, n, k, n_tok, (unsigned long long) a_va, (unsigned long long) plane_va,
+                          (unsigned long long) c_va, sa_scalar ? "scalar" : "per-channel",
+                          dyn ? "dynamic amax/240" : "input_scale", o.remapped_rows, n);
+        }
     }
     return true;
+}
+
+// The dense FP8 MUL_MAT claim: the h1403 contract guards, then the shared
+// core with the tensor's own plane / scale operands.
+bool mme_mul_mat_fp8_claim(ggml::gaudi::launcher & l,
+                           const ggml_tensor *     w,
+                           ggml_tensor *           dst,
+                           uint32_t                n,
+                           uint32_t                k,
+                           uint32_t                n_tok) {
+    using namespace ggml::gaudi;
+    const bool trace = ops_knobs::instance().claim_trace();
+    if (!ops_knobs::instance().fp8()) {
+        return false;
+    }
+    if (w == nullptr || w->type != GGML_TYPE_F8_E4M3) {
+        return false;
+    }
+    // Contract: the same predicate supports_op uses (scale forms, dense 2-D
+    // weight/activation/dst, the MME generator's fits_one_activation).
+    const char * refusal = fp8::mul_mat_refusal(dst);
+    if (refusal != nullptr) {
+        if (trace) {
+            GGML_LOG_INFO("ggml-gaudi: mme-mulmat seam: fp8 claim refused %s (%s)\n",
+                          dst != nullptr && dst->name != nullptr ? dst->name : "(unnamed)", refusal);
+        }
+        return false;
+    }
+    if (!l.real_device()) {
+        return false;
+    }
+    const int fd = l.device_fd();
+    if (fd < 0 || n == 0 || k == 0 || n_tok == 0) {
+        return false;
+    }
+    const ggml_tensor * x = dst->src[1];
+    // Weight: device-resident with its rule-A plane installed at set_tensor.
+    if (w->buffer == nullptr || ggml_backend_buffer_is_host(w->buffer) || w->data == nullptr) {
+        if (trace) {
+            GGML_LOG_INFO("ggml-gaudi: mme-mulmat seam: fp8 claim refused %s (weight is not on a device "
+                          "buffer)\n", dst->name);
+        }
+        return false;
+    }
+    fp8::plane_view pv;
+    if (!fp8_plane_cached(w, &pv) || pv.n != n || pv.k != k || pv.n_as != 1) {
+        if (trace) {
+            GGML_LOG_INFO("ggml-gaudi: mme-mulmat seam: fp8 claim refused %s (no fp8_143 weight plane "
+                          "for %s)\n", dst->name, w->name != nullptr ? w->name : "(unnamed)");
+        }
+        return false;
+    }
+    const ggml_tensor * sa = ggml_get_src_scale(dst, 0);
+    const ggml_tensor * sb = ggml_get_src_scale(dst, 1);
+    fp8_claim_operands  o;
+    o.name          = dst->name[0] != '\0' ? dst->name : "(unnamed)";
+    o.n            = n;
+    o.k            = k;
+    o.n_tok        = n_tok;
+    o.x_va         = gaudi_tensor_addr(x, fd);
+    o.dst_va       = gaudi_tensor_addr(dst, fd);
+    o.plane_va     = pv.plane_va;
+    o.row_mult_va  = pv.row_mult_va;
+    o.tpc_plane_va = pv.tpc_plane_va;
+    o.ws_va        = gaudi_tensor_addr(sa, fd);
+    o.ws_scalar    = ggml_is_scalar(sa);
+    o.dyn          = (sb == nullptr);
+    o.xs_tensor_va = o.dyn ? 0 : gaudi_tensor_addr(sb, fd);
+    o.remapped_rows = pv.remapped_rows;
+    o.moe          = false;
+    if (o.x_va == 0 || o.dst_va == 0 || o.ws_va == 0 || (!o.dyn && o.xs_tensor_va == 0)) {
+        if (trace) {
+            GGML_LOG_INFO("ggml-gaudi: mme-mulmat seam: fp8 claim refused %s (an operand has no device "
+                          "address)\n", dst->name);
+        }
+        return false;
+    }
+    return fp8_mul_mat_core(l, o);
 }
 
 // The MUL_MAT dispatch, moved out of ggml_gaudi_compute_forward's switch so
@@ -6004,6 +6090,1006 @@ static bool gaudi_compute_mul_mat(ggml::gaudi::launcher &             l,
     return l.launch(d) == 0;
 }
 
+// ---------------------------------------------------------------------------
+// h1407 — MoE MUL_MAT_ID / ADD_ID dispatch (candidate A: host-grouped
+// per-expert dispatch through the existing dense routes).
+//
+// MUL_MAT_ID (ggml_mul_mat_id_ext): the ids tensor is read to the host (a host
+// ids tensor directly; a device ids tensor after synchronize + read-back),
+// bucketed by moe::group_rows, and every active expert's columns run through
+// an existing dense route on a gathered activation [K, m_e]; each expert's
+// [N, m_e] result is scattered into dst[:, slot, token] by the shipped
+// set_rows body. The gather is the shipped get_rows body over b viewed as a
+// [K, b_rows*n_tok] column table. Skipped slots (id == -1) are zeroed after the
+// device work has drained. F8_E4M3 weights ride fp8_mul_mat_core per expert
+// (3-D expert plane slice + per-expert weight/input scales + rule-A
+// row_mult; the activation quant is per chunk, dynamic amax/240 when scale_b
+// is absent -- the h1403 activation rule).
+//
+// ADD_ID (F32): b is copied into a gather table with one extra zero column
+// for id == -1, get_rows gathers [ne0, n_used*n_tok], and the flat f32 ADD
+// produces dst = a + gathered (a bit-exact copy of a where id == -1).
+//
+// Candidate A trade: one synchronize at entry (drains whatever is in flight
+// before the host ids read and keeps host-written scratch from racing an
+// earlier pending pass) and one at exit (drains this op's launches so the
+// shared scratch slots are free for the next op). Item 3 prices the ids
+// readback share against the candidate-B (> 30 %) falsifier.
+// ---------------------------------------------------------------------------
+namespace {
+
+constexpr uint32_t kMoeScratchTag = 0x70u;
+
+size_t moe_align4k(size_t v) {
+    return (v + 4095u) & ~static_cast<size_t>(4095u);
+}
+
+// Host-memory / device-memory read of one span. Host-buffer tensors are read
+// directly; device tensors go through the launcher's read_bytes (a
+// copy_d2h_direct) with the session copy as the stub/mock fallback.
+bool moe_read_bytes(ggml::gaudi::launcher & l, int fd, bool host, const void * host_ptr, uint64_t va, void * dst,
+                    size_t bytes) {
+    if (bytes == 0) {
+        return true;
+    }
+    if (host) {
+        std::memcpy(dst, host_ptr, bytes);
+        return true;
+    }
+    if (l.read_bytes(va, dst, bytes)) {
+        return true;
+    }
+    return ggml::gaudi::gaudi_session_copy_d2h(fd, dst, va, bytes);
+}
+
+struct moe_chunk {
+    uint32_t expert   = 0;
+    uint32_t start    = 0;  // first row_ref inside group::by_expert[expert]
+    uint32_t c        = 0;
+    size_t   x_off    = 0;
+    size_t   y_off    = 0;
+    size_t   idxg_off = 0;
+    size_t   idxs_off = 0;
+    size_t   ws_off   = 0;
+    bool     stage_ws = false;
+    bool     bf16_mme = false;
+};
+
+}  // namespace
+
+// h1407: one BF16 weight MoE chunk through the bf16/bf16 -> bf16 MME arm.
+// The shipped bf16 seam stores C in fp16 (range 65504), so the battery's
+// wide-range BF16 cases overflow to inf; this arm keeps C in bf16 (the full
+// bf16 range) and widens with the existing fp8 epilogue at scale 1 (bf16 C ->
+// f32; w_scale 1, x_scale 1, row_mult ones). Same merged/fan-out fence
+// protocol as the h1403 FP8 claim (a multi-partition epilogue under a
+// single-credit fence deadlocks).
+static bool moe_bf16_mme_chunk(ggml::gaudi::launcher &              l,
+                               ggml::gaudi::gaudi_dispatch_state &  state,
+                               uint32_t                             n,
+                               uint32_t                             k,
+                               uint32_t                             n_tok,
+                               uint64_t                             x_va,
+                               uint64_t                             w_va,
+                               uint64_t                             y_va,
+                               uint64_t                             ones_va,
+                               const char *                         name) {
+    using namespace ggml::gaudi;
+    const bool trace = ops_knobs::instance().claim_trace();
+    if (!ops_knobs::instance().mme_mul_mat() || !l.real_device()) {
+        return false;
+    }
+    const int fd = l.device_fd();
+    if (fd < 0 || n == 0 || k == 0 || n_tok == 0 || x_va == 0 || w_va == 0 || y_va == 0 || ones_va == 0) {
+        return false;
+    }
+    if (!mme::fits_one_activation({ n_tok, n, k }, mme::desc_dtype::bf16_c_bf16, /*w_transposed=*/true)) {
+        return false;
+    }
+    const uint64_t one_va = gaudi_scalar_f32(state, fd, 1.0f);
+    if (one_va == 0) {
+        return false;
+    }
+    const uint32_t cast_sob32 =
+        (uint32_t) (smsync::sob_addr(0u, gaudi_mme_sob_cast(0)) & 0xFFFFFFFFull);
+    const uint32_t mme_sob32 =
+        (uint32_t) (smsync::sob_addr(gaudi2_qid_dcore(GAUDI2_QID_DCORE0_MME_0_0), gaudi_mme_sob_mme(0)) &
+                    0xFFFFFFFFull);
+    const bool     merged = ops_knobs::instance().mme_in_pass() && gaudi_launcher_mme_in_pass_ready(l);
+    const uint64_t a_va   = l.scratch_slot(fp8::kScratchASlot, (size_t) k * (size_t) n_tok * 2u);
+    const uint64_t c_va   = l.scratch_slot(
+        fp8::kScratchCSlot, (size_t) (((n + 127u) / 128u) * 128u) * (size_t) n_tok * 2u);
+    if (a_va == 0 || c_va == 0) {
+        GGML_LOG_ERROR("ggml-gaudi: moe-id: bf16 mme chunk scratch unavailable\n");
+        return false;
+    }
+    auto build_cast = [&]() {
+        gaudi_launch_desc d = {};
+        d.kernel_name       = "ggml_cast_f32_to_bf16";
+        d.index_space[0]    = (k + 127u) / 128u;
+        d.index_space[1]    = n_tok;
+        d.n_tok             = n_tok;
+        d.tensors[0]        = { x_va, { k, n_tok, 0, 0, 0 }, 4, {} };
+        d.tensors[1]        = { a_va, { k, n_tok, 0, 0, 0 }, 2, {} };
+        d.n_inputs          = 1;
+        d.n_outputs         = 1;
+        return d;
+    };
+    auto build_epilogue = [&](bool declared) {
+        gaudi_launch_desc d = {};
+        d.kernel_name       = "ggml_fp8_epilogue_f32";
+        d.index_space[0]    = (n + fp8::kEpilogueChannelBlock - 1u) / fp8::kEpilogueChannelBlock;
+        d.index_space[1]    = 1;
+        d.n_inputs          = 4;
+        d.n_outputs         = 1;
+        d.parts_hint        = fp8::kClaimParts;
+        d.n_tok             = n_tok;
+        d.deps_declared     = declared;
+        d.items_are_streams = true;
+        d.tensors[0]        = { c_va, { n, n_tok, 0, 0, 0 }, 2, {} };
+        d.tensors[1]        = { one_va, { 1, 0, 0, 0, 0 }, 4, {} };
+        d.tensors[2]        = { ones_va, { n, 0, 0, 0, 0 }, 4, {} };
+        d.tensors[3]        = { one_va, { 1, 0, 0, 0, 0 }, 4, {} };
+        d.tensors[4]        = { y_va, { n, n_tok, 0, 0, 0 }, 4, {} };
+        return d;
+    };
+    if (merged) {
+        if (l.flush_pass() != 0) {
+            GGML_LOG_ERROR("ggml-gaudi: moe-id: bf16 mme chunk: pass flush before failed\n");
+            return false;
+        }
+        const uint64_t need = (uint64_t) l.batch_arena_op_bytes(fp8::kClaimParts) * 2u;
+        if (l.ensure_batch_arena(need) != 0) {
+            GGML_LOG_ERROR("ggml-gaudi: moe-id: bf16 mme chunk: arena reservation failed (need %llu B)\n",
+                           (unsigned long long) need);
+            return false;
+        }
+        if (!gaudi_launcher_mme_cast_signal(l, cast_sob32)) {
+            GGML_LOG_ERROR("ggml-gaudi: moe-id: bf16 mme chunk: cast signal not armed\n");
+            return false;
+        }
+        {
+            gaudi_launch_desc d = build_cast();
+            if (l.launch(d) != 0) {
+                GGML_LOG_ERROR("ggml-gaudi: moe-id: bf16 mme chunk: cast launch failed\n");
+                return false;
+            }
+        }
+        {
+            const mme::desc_shape   shape = { n_tok, n, k };
+            const mme::seam_operands ops  = { a_va, w_va, c_va, mme_sob32, /*bind_sob=*/true };
+            gaudi_raw_dispatch      raw{};
+            std::string             err;
+            if (!mme_prepare_fp16_abt(l, shape, ops, &raw, mme::desc_dtype::bf16_c_bf16, &err,
+                                      gaudi_launcher_mme_buffers_fenced(l), trace)) {
+                gaudi_launcher_clear_pending_mme(l);
+                GGML_LOG_ERROR("ggml-gaudi: moe-id: bf16 mme chunk: prepare: %s\n",
+                               err.empty() ? "(no reason)" : err.c_str());
+                return false;
+            }
+            if (!gaudi_launcher_queue_mme(l, raw)) {
+                gaudi_launcher_clear_pending_mme(l);
+                GGML_LOG_ERROR("ggml-gaudi: moe-id: bf16 mme chunk: queue-in-pass refused\n");
+                return false;
+            }
+        }
+        if (!gaudi_launcher_mme_fence_widen_fanout(l)) {
+            gaudi_launcher_clear_pending_mme(l);
+            GGML_LOG_ERROR("ggml-gaudi: moe-id: bf16 mme chunk: epilogue fence not armed\n");
+            return false;
+        }
+        {
+            gaudi_launch_desc d = build_epilogue(/*declared=*/true);
+            if (l.launch(d) != 0) {
+                gaudi_launcher_clear_pending_mme(l);
+                GGML_LOG_ERROR("ggml-gaudi: moe-id: bf16 mme chunk: epilogue launch failed\n");
+                return false;
+            }
+        }
+        if (l.flush_pass() != 0) {
+            gaudi_launcher_clear_pending_mme(l);
+            GGML_LOG_ERROR("ggml-gaudi: moe-id: bf16 mme chunk: pass flush after failed\n");
+            return false;
+        }
+    } else {
+        {
+            gaudi_launch_desc d = build_cast();
+            if (l.launch(d) != 0) {
+                GGML_LOG_ERROR("ggml-gaudi: moe-id: bf16 mme chunk: cast launch failed\n");
+                return false;
+            }
+        }
+        if (l.drain_claim_cast() != 0) {
+            GGML_LOG_ERROR("ggml-gaudi: moe-id: bf16 mme chunk: cast did not drain\n");
+            return false;
+        }
+        {
+            const mme::desc_shape   shape = { n_tok, n, k };
+            const mme::seam_operands ops  = { a_va, w_va, c_va, mme_sob32, /*bind_sob=*/true };
+            uint64_t                wall  = 0;
+            std::string             err;
+            if (!mme_submit_fp16_abt(l, shape, ops, &wall, &err, mme::desc_dtype::bf16_c_bf16,
+                                     /*skip_sob_wait=*/false, trace)) {
+                GGML_LOG_ERROR("ggml-gaudi: moe-id: bf16 mme chunk: submit: %s\n",
+                               err.empty() ? "(no reason)" : err.c_str());
+                return false;
+            }
+        }
+        {
+            gaudi_launch_desc d = build_epilogue(/*declared=*/false);
+            if (l.launch(d) != 0) {
+                GGML_LOG_ERROR("ggml-gaudi: moe-id: bf16 mme chunk: epilogue launch failed\n");
+                return false;
+            }
+        }
+        if (l.flush_pass() != 0) {
+            GGML_LOG_ERROR("ggml-gaudi: moe-id: bf16 mme chunk: pass flush failed\n");
+            return false;
+        }
+    }
+    if (trace) {
+        GGML_LOG_INFO("ggml-gaudi: mme-mulmat seam: bf16 MOE chunk ENGAGED %s (N=%u K=%u n_tok=%u, A 0x%llx B "
+                      "0x%llx C bf16 0x%llx)\n",
+                      name, n, k, n_tok, (unsigned long long) a_va, (unsigned long long) w_va,
+                      (unsigned long long) c_va);
+    }
+    return true;
+}
+
+static bool gaudi_compute_mul_mat_id(ggml::gaudi::launcher &             l,
+                                     ggml_tensor *                       dst,
+                                     ggml::gaudi::gaudi_dispatch_state & state) {
+    using namespace ggml::gaudi;
+    const ops_knobs & ok    = ops_knobs::instance();
+    const bool        trace = ok.claim_trace();
+    if (!ok.mul_mat_id()) {
+        return false;
+    }
+    const int fd = l.device_fd();
+    if (fd < 0) {
+        return false;
+    }
+    const ggml_tensor * as  = dst->src[0];
+    const ggml_tensor * b   = dst->src[1];
+    const ggml_tensor * ids = dst->src[2];
+    if (as == nullptr || b == nullptr || ids == nullptr) {
+        return false;
+    }
+    const int64_t K      = as->ne[0];
+    const int64_t N      = as->ne[1];
+    const int64_t n_as   = as->ne[2];
+    const int64_t b_rows = b->ne[1];
+    const int64_t n_tok  = b->ne[2];
+    const int64_t n_used = ids->ne[0];
+    if (K <= 0 || N <= 0 || n_as <= 0 || b_rows <= 0 || n_tok <= 0 || n_used <= 0 || n_tok > 0x7FFFFFFF ||
+        n_used > 0x7FFFFFFF) {
+        return false;
+    }
+    const bool is_f8 = as->type == GGML_TYPE_F8_E4M3;
+    if (!(is_f8 || as->type == GGML_TYPE_F32 || as->type == GGML_TYPE_F16 || as->type == GGML_TYPE_BF16)) {
+        return false;
+    }
+    if (as->ne[3] != 1 || b->ne[3] != 1 || b->ne[0] != K || ids->ne[1] != n_tok || ids->ne[2] != 1 ||
+        ids->ne[3] != 1) {
+        return false;
+    }
+    if (dst->ne[0] != N || dst->ne[1] != n_used || dst->ne[2] != n_tok || dst->ne[3] != 1) {
+        return false;
+    }
+    if (b->type != GGML_TYPE_F32 || !ggml_is_contiguous(b) || ids->type != GGML_TYPE_I32 ||
+        dst->type != GGML_TYPE_F32 || !ggml_is_contiguous(dst)) {
+        return false;
+    }
+
+    // -- entry synchronize: nothing in flight before the host ids read --------
+    {
+        scoped_timing meas(timing::get().moe_ids_sync);
+        if (l.synchronize() != 0) {
+            return false;
+        }
+    }
+
+    // -- ids to host and the per-expert buckets ------------------------------
+    moe::group           grp;
+    std::vector<uint8_t> ids_raw;
+    {
+        scoped_timing meas(timing::get().moe_ids_read);
+        const bool    ids_host = ids->buffer != nullptr && ggml_backend_buffer_is_host(ids->buffer);
+        const size_t  span     = static_cast<size_t>(n_tok - 1) * ids->nb[1] +
+                             static_cast<size_t>(n_used - 1) * ids->nb[0] + sizeof(int32_t);
+        const void * src = nullptr;
+        if (ids_host) {
+            src = ids->data;
+        } else {
+            try {
+                ids_raw.resize(span);
+            } catch (const std::exception &) {
+                return false;
+            }
+            if (!moe_read_bytes(l, fd, false, nullptr, reinterpret_cast<uint64_t>(ids->data), ids_raw.data(), span)) {
+                GGML_LOG_ERROR("ggml-gaudi: moe-id: ids read-back failed (%zu B)\n", span);
+                return false;
+            }
+            src = ids_raw.data();
+        }
+        const moe::group_status gs =
+            moe::group_rows(src, n_used, n_tok, ids->nb[0], ids->nb[1], b_rows, n_as, &grp);
+        if (gs != moe::group_status::ok) {
+            GGML_LOG_ERROR("ggml-gaudi: moe-id: ids grouping failed (status %d, n_used %lld n_tok %lld b_rows %lld "
+                           "n_as %lld)\n", (int) gs, (long long) n_used, (long long) n_tok, (long long) b_rows,
+                           (long long) n_as);
+            return false;
+        }
+    }
+
+    // -- F8 weight: plane (+ lazy build for an m_v view) and scale forms ------
+    fp8::plane_view     pv;
+    const ggml_tensor * sa = ggml_get_src_scale(dst, 0);
+    const ggml_tensor * sb = ggml_get_src_scale(dst, 1);
+    moe::scale_desc     d_sa{};
+    moe::scale_desc     d_sb{};
+    uint64_t            sa_va = 0;
+    uint64_t            sb_va = 0;
+    if (!is_f8) {
+        if (sa != nullptr || sb != nullptr) {
+            GGML_LOG_ERROR("ggml-gaudi: moe-id: scale-carrying non-F8 weights are not dispatched\n");
+            return false;
+        }
+    } else {
+        if (!ok.fp8() || !l.real_device()) {
+            return false;
+        }
+        if (as->buffer == nullptr || ggml_backend_buffer_is_host(as->buffer) || as->data == nullptr) {
+            GGML_LOG_ERROR("ggml-gaudi: moe-id: F8 weight is not device-resident\n");
+            return false;
+        }
+        const char * why = moe::scale_as_desc(sa, /*required=*/true, N, n_as, &d_sa);
+        if (why != nullptr) {
+            GGML_LOG_ERROR("ggml-gaudi: moe-id: weight scale refused (%s)\n", why);
+            return false;
+        }
+        why = moe::scale_b_desc(sb, n_as, &d_sb);
+        if (why != nullptr) {
+            GGML_LOG_ERROR("ggml-gaudi: moe-id: input scale refused (%s)\n", why);
+            return false;
+        }
+        sa_va = gaudi_tensor_addr(sa, fd);
+        sb_va = sb != nullptr ? gaudi_tensor_addr(sb, fd) : 0;
+        if (sa_va == 0 || (sb != nullptr && sb_va == 0)) {
+            GGML_LOG_ERROR("ggml-gaudi: moe-id: scale operand has no device address\n");
+            return false;
+        }
+        bool have_plane = fp8_plane_cached(as, &pv) && pv.n == (uint32_t) N && pv.k == (uint32_t) K &&
+                          pv.n_as == (uint32_t) n_as;
+        if (!have_plane) {
+            // m_v view (or an eager build that never ran): build the op
+            // geometry's plane from the device bytes the op will read.
+            if (!fp8::moe_weight_geometry_ok(as)) {
+                GGML_LOG_ERROR("ggml-gaudi: moe-id: F8 weight geometry refused\n");
+                return false;
+            }
+            const size_t       eb   = static_cast<size_t>(N) * static_cast<size_t>(K);
+            const size_t       span = static_cast<size_t>(n_as - 1) * as->nb[2] + eb;
+            std::vector<uint8_t> wbytes;
+            try {
+                wbytes.resize(span);
+            } catch (const std::exception &) {
+                return false;
+            }
+            if (!moe_read_bytes(l, fd, false, nullptr, reinterpret_cast<uint64_t>(as->data), wbytes.data(), span)) {
+                GGML_LOG_ERROR("ggml-gaudi: moe-id: F8 weight read-back failed (%zu B)\n", span);
+                return false;
+            }
+            if (fp8_plane_materialise_experts(*state.arena, fd, as, (uint32_t) N, (uint32_t) K, (uint32_t) n_as,
+                                              as->nb[2], wbytes.data(), wbytes.size()) == 0) {
+                GGML_LOG_ERROR("ggml-gaudi: moe-id: F8 plane build failed\n");
+                return false;
+            }
+            pv = fp8::plane_view{};
+            have_plane = fp8_plane_cached(as, &pv) && pv.n == (uint32_t) N && pv.k == (uint32_t) K &&
+                         pv.n_as == (uint32_t) n_as;
+            if (!have_plane) {
+                GGML_LOG_ERROR("ggml-gaudi: moe-id: F8 plane missing after build\n");
+                return false;
+            }
+        }
+    }
+
+    // -- chunk planning + scratch carve --------------------------------------
+    const bool sa_stage = is_f8 && d_sa.form == moe::scale_form::per_channel_expert && d_sa.nb0 != sizeof(float);
+    const bool as_mme_weight_ok =
+        as->buffer != nullptr && !ggml_backend_buffer_is_host(as->buffer) && as->data != nullptr;
+    const mme_dt_t mme_dt = ok.mme_dt();
+    std::vector<moe_chunk> chunks;
+    try {
+        for (int64_t e = 0; e < n_as; ++e) {
+            const auto & bucket = grp.by_expert[static_cast<size_t>(e)];
+            if (bucket.empty()) {
+                continue;
+            }
+            std::vector<uint32_t> sizes;
+            bool bf16_mme_ok = false;
+            if (as->type == GGML_TYPE_F32) {
+                sizes.push_back(static_cast<uint32_t>(bucket.size()));
+            } else if (as->type == GGML_TYPE_F8_E4M3) {
+                sizes = moe::plan_chunks_f8(static_cast<uint32_t>(bucket.size()), (uint32_t) N, (uint32_t) K);
+            } else {
+                const ggml_type wt = as->type;
+                const bool      bf16_seam = mme_seam_is_bf16(mme_dt, wt);
+                const bool      dt_ok = mme_dt == mme_dt_t::auto_ ||
+                                        (wt == GGML_TYPE_BF16 ? mme_dt == mme_dt_t::bf16 : mme_dt == mme_dt_t::fp16);
+                const bool mme_ok = l.real_device() && ok.mme_mul_mat() && as_mme_weight_ok && dt_ok &&
+                                    ((wt == GGML_TYPE_BF16) == bf16_seam);
+                if (wt == GGML_TYPE_BF16) {
+                    // h1407: BF16 chunks ride the bf16/bf16 -> bf16 MME arm
+                    // (full bf16 C range; the shipped fp16-C seam overflows on
+                    // wide-range weights/activations). Single columns with a
+                    // small weight keep the TPC wide-act route below.
+                    bf16_mme_ok = mme_ok;
+                    sizes = moe::plan_chunks(static_cast<uint32_t>(bucket.size()), [&](uint32_t c) {
+                        return bf16_mme_ok &&
+                               mme::fits_one_activation({ c, (uint32_t) N, (uint32_t) K },
+                                                        mme::desc_dtype::bf16_c_bf16, /*w_transposed=*/true) &&
+                               mme::mme_weight_worth_it((uint32_t) N, (uint32_t) K, c);
+                    });
+                } else {
+                    sizes = moe::plan_chunks(static_cast<uint32_t>(bucket.size()), [&](uint32_t c) {
+                        return mme_ok &&
+                               mme::fits_one_activation({ c, (uint32_t) N, (uint32_t) K }, mme::desc_dtype::fp16,
+                                                        /*w_transposed=*/true) &&
+                               mme::mme_weight_worth_it((uint32_t) N, (uint32_t) K, c);
+                    });
+                }
+            }
+            uint32_t at = 0;
+            for (uint32_t c : sizes) {
+                moe_chunk ch;
+                ch.expert   = static_cast<uint32_t>(e);
+                ch.start    = at;
+                ch.c        = c;
+                ch.stage_ws = sa_stage;
+                if (as->type == GGML_TYPE_BF16) {
+                    ch.bf16_mme = bf16_mme_ok &&
+                                  mme::fits_one_activation({ c, (uint32_t) N, (uint32_t) K },
+                                                           mme::desc_dtype::bf16_c_bf16, /*w_transposed=*/true) &&
+                                  mme::mme_weight_worth_it((uint32_t) N, (uint32_t) K, c);
+                }
+                chunks.push_back(std::move(ch));
+                at += c;
+            }
+        }
+    } catch (const std::exception &) {
+        return false;
+    }
+
+    size_t total = 0;
+    for (moe_chunk & ch : chunks) {
+        ch.x_off    = total;
+        total       = moe_align4k(total + static_cast<size_t>(K) * ch.c * sizeof(float));
+        ch.y_off    = total;
+        total       = moe_align4k(total + static_cast<size_t>(N) * ch.c * sizeof(float));
+        ch.idxg_off = total;
+        total       = moe_align4k(total + static_cast<size_t>(ch.c) * sizeof(int32_t));
+        ch.idxs_off = total;
+        total       = moe_align4k(total + static_cast<size_t>(ch.c) * sizeof(int64_t));
+        if (ch.stage_ws) {
+            ch.ws_off = total;
+            total     = moe_align4k(total + static_cast<size_t>(N) * sizeof(float));
+        }
+    }
+    size_t ones_off  = 0;
+    bool   need_ones = false;
+    for (const moe_chunk & ch : chunks) {
+        if (ch.bf16_mme) {
+            need_ones = true;
+        }
+    }
+    if (need_ones) {
+        ones_off = total;
+        total    = moe_align4k(total + static_cast<size_t>(N) * sizeof(float));
+    }
+    uint64_t scratch_base = 0;
+    if (total != 0) {
+        scratch_base = l.scratch_slot(kMoeScratchTag, total);
+        if (scratch_base == 0) {
+            GGML_LOG_ERROR("ggml-gaudi: moe-id: scratch unavailable (%zu B)\n", total);
+            return false;
+        }
+    }
+
+    // -- host staging (ids indices, non-contiguous scales) + uploads ----------
+    std::vector<int32_t> idx_g;
+    std::vector<int64_t> idx_s;
+    std::vector<float>   ws_stage;
+    try {
+        idx_g.resize(static_cast<size_t>(n_used) * static_cast<size_t>(n_tok));
+        idx_s.resize(static_cast<size_t>(n_used) * static_cast<size_t>(n_tok));
+        if (sa_stage) {
+            ws_stage.resize(static_cast<size_t>(N));
+        }
+    } catch (const std::exception &) {
+        return false;
+    }
+    // scratch_slot's handout generation: keep a distinct upload / launch
+    // range per chunk, so the dependency tracker sees the host writes'
+    // consumers through the same descriptor addresses.
+    for (const moe_chunk & ch : chunks) {
+        const auto & bucket = grp.by_expert[ch.expert];
+        for (uint32_t i = 0; i < ch.c; ++i) {
+            const moe::row_ref & r = bucket[ch.start + i];
+            idx_g[i] = static_cast<int32_t>(moe::gather_column(r, b_rows));
+            idx_s[i] = static_cast<int64_t>(moe::scatter_row(r, n_used));
+        }
+        const uint64_t x_va    = scratch_base + ch.x_off;
+        const uint64_t idxg_va = scratch_base + ch.idxg_off;
+        const uint64_t idxs_va = scratch_base + ch.idxs_off;
+        GGML_UNUSED(x_va);
+        if (!gaudi_session_copy_h2d(fd, idxg_va, idx_g.data(), static_cast<size_t>(ch.c) * sizeof(int32_t)) ||
+            !gaudi_session_copy_h2d(fd, idxs_va, idx_s.data(), static_cast<size_t>(ch.c) * sizeof(int64_t))) {
+            GGML_LOG_ERROR("ggml-gaudi: moe-id: index upload failed (expert %u, %u columns)\n", ch.expert, ch.c);
+            return false;
+        }
+        if (ch.stage_ws) {
+            // [N, n_as] scale with a non-unit dim0 stride (scale_view): read
+            // this expert's N floats through their byte stride and upload a
+            // contiguous [N] vector.
+            const bool         sa_host = sa->buffer != nullptr && ggml_backend_buffer_is_host(sa->buffer);
+            const char *       base    = static_cast<const char *>(sa->data) + ch.expert * d_sa.nb1;
+            const size_t       span    = static_cast<size_t>(N - 1) * d_sa.nb0 + sizeof(float);
+            std::vector<uint8_t> raw;
+            raw.resize(span);
+            if (!moe_read_bytes(l, fd, sa_host, base, reinterpret_cast<uint64_t>(base), raw.data(), span)) {
+                GGML_LOG_ERROR("ggml-gaudi: moe-id: scale read-back failed (expert %u)\n", ch.expert);
+                return false;
+            }
+            for (int64_t n = 0; n < N; ++n) {
+                std::memcpy(&ws_stage[static_cast<size_t>(n)], raw.data() + static_cast<size_t>(n) * d_sa.nb0,
+                            sizeof(float));
+            }
+            if (!gaudi_session_copy_h2d(fd, scratch_base + ch.ws_off, ws_stage.data(),
+                                        static_cast<size_t>(N) * sizeof(float))) {
+                GGML_LOG_ERROR("ggml-gaudi: moe-id: scale upload failed (expert %u)\n", ch.expert);
+                return false;
+            }
+        }
+    }
+    if (need_ones) {
+        std::vector<float> ones(static_cast<size_t>(N), 1.0f);
+        if (!gaudi_session_copy_h2d(fd, scratch_base + ones_off, ones.data(),
+                                    static_cast<size_t>(N) * sizeof(float))) {
+            GGML_LOG_ERROR("ggml-gaudi: moe-id: bf16 ones upload failed\n");
+            return false;
+        }
+    }
+
+    // -- launches: gather -> per-expert dense route -> scatter ----------------
+    const uint64_t b_va   = gaudi_tensor_addr(b, fd);
+    const uint64_t dst_va = gaudi_tensor_addr(dst, fd);
+    if (b_va == 0 || dst_va == 0) {
+        return false;
+    }
+    const uint32_t n_used_u = static_cast<uint32_t>(n_used);
+    const uint32_t n_tok_u  = static_cast<uint32_t>(n_tok);
+    for (const moe_chunk & ch : chunks) {
+        const uint32_t c       = ch.c;
+        const uint64_t x_va    = scratch_base + ch.x_off;
+        const uint64_t y_va    = scratch_base + ch.y_off;
+        const uint64_t idxg_va = scratch_base + ch.idxg_off;
+        const uint64_t idxs_va = scratch_base + ch.idxs_off;
+        {
+            gaudi_launch_desc d  = {};
+            d.kernel_name        = "ggml_get_rows_f32";
+            d.index_space[0]     = static_cast<uint32_t>((K + 63) / 64);
+            d.index_space[1]     = c;
+            if (c > 1) {
+                g_graph_n_tok = c;
+                d.n_tok       = c;
+            } else {
+                d.n_tok = g_graph_n_tok;
+            }
+            d.tensors[0] = { b_va, { (uint32_t) K, (uint32_t) (b_rows * n_tok), 0, 0, 0 }, 4, {} };
+            d.tensors[1] = { idxg_va, { c, 0, 0, 0, 0 }, 4, {} };
+            d.tensors[2] = { x_va, { (uint32_t) K, c, 0, 0, 0 }, 4, {} };
+            d.n_inputs   = 2;
+            d.n_outputs  = 1;
+            if (l.launch(d) != 0) {
+                GGML_LOG_ERROR("ggml-gaudi: moe-id: gather launch failed (expert %u)\n", ch.expert);
+                return false;
+            }
+        }
+        char cname[96];
+        std::snprintf(cname, sizeof(cname), "%s[e%u]",
+                      dst->name[0] != '\0' ? dst->name : "mul_mat_id", ch.expert);
+        if (is_f8) {
+            fp8_claim_operands fo;
+            fo.name         = cname;
+            fo.n            = static_cast<uint32_t>(N);
+            fo.k            = static_cast<uint32_t>(K);
+            fo.n_tok        = c;
+            fo.x_va         = x_va;
+            fo.dst_va       = y_va;
+            fo.plane_va     = pv.plane_va +
+                          static_cast<uint64_t>(ch.expert) * static_cast<uint64_t>(N) * static_cast<uint64_t>(K);
+            fo.row_mult_va  = pv.row_mult_va + static_cast<uint64_t>(ch.expert) * static_cast<uint64_t>(N) *
+                                                  sizeof(float);
+            fo.tpc_plane_va = pv.tpc_plane_va == 0 ? 0
+                                                   : pv.tpc_plane_va +
+                                                         static_cast<uint64_t>(ch.expert) *
+                                                             fp8::tpc_plane_bytes(static_cast<uint32_t>(N),
+                                                                                  static_cast<uint32_t>(K));
+            fo.remapped_rows = pv.remapped_rows;
+            fo.moe          = true;
+            if (d_sa.form == moe::scale_form::per_channel_expert) {
+                fo.ws_scalar = false;
+                fo.ws_va = ch.stage_ws ? scratch_base + ch.ws_off
+                                       : sa_va + moe::scale_as_offset(d_sa, ch.expert, 0);
+            } else {
+                fo.ws_scalar = true;
+                fo.ws_va     = sa_va + moe::scale_as_offset(d_sa, ch.expert, 0);
+            }
+            fo.dyn          = (sb == nullptr);
+            fo.xs_tensor_va = fo.dyn ? 0 : sb_va + moe::scale_b_offset(d_sb, ch.expert);
+            if (!fp8_mul_mat_core(l, fo)) {
+                GGML_LOG_ERROR("ggml-gaudi: moe-id: fp8 expert %u chunk failed\n", ch.expert);
+                return false;
+            }
+        } else {
+            ggml_tensor w_t = {};
+            const size_t wts = ggml_type_size(as->type);
+            w_t.type         = as->type;
+            w_t.ne[0]        = K;
+            w_t.ne[1]        = N;
+            w_t.ne[2]        = 1;
+            w_t.ne[3]        = 1;
+            w_t.nb[0]        = wts;
+            w_t.nb[1]        = static_cast<size_t>(K) * wts;
+            w_t.nb[2]        = w_t.nb[1] * static_cast<size_t>(N);
+            w_t.nb[3]        = w_t.nb[2];
+            w_t.data         = static_cast<char *>(as->data) + static_cast<size_t>(ch.expert) * as->nb[2];
+            w_t.buffer       = as->buffer;
+            std::snprintf(w_t.name, sizeof(w_t.name), "moeid.w");
+
+            ggml_tensor x_t = {};
+            x_t.type        = GGML_TYPE_F32;
+            x_t.ne[0]       = K;
+            x_t.ne[1]       = c;
+            x_t.ne[2]       = 1;
+            x_t.ne[3]       = 1;
+            x_t.nb[0]       = sizeof(float);
+            x_t.nb[1]       = static_cast<size_t>(K) * sizeof(float);
+            x_t.nb[2]       = x_t.nb[1] * c;
+            x_t.nb[3]       = x_t.nb[2];
+            x_t.data        = reinterpret_cast<void *>(x_va);
+            x_t.buffer      = nullptr;
+            std::snprintf(x_t.name, sizeof(x_t.name), "moeid.x");
+
+            ggml_tensor d_t = {};
+            d_t.type        = GGML_TYPE_F32;
+            d_t.op          = GGML_OP_MUL_MAT;
+            d_t.ne[0]       = N;
+            d_t.ne[1]       = c;
+            d_t.ne[2]       = 1;
+            d_t.ne[3]       = 1;
+            d_t.nb[0]       = sizeof(float);
+            d_t.nb[1]       = static_cast<size_t>(N) * sizeof(float);
+            d_t.nb[2]       = d_t.nb[1] * c;
+            d_t.nb[3]       = d_t.nb[2];
+            d_t.data        = reinterpret_cast<void *>(y_va);
+            d_t.buffer      = nullptr;
+            d_t.src[0]      = &w_t;
+            d_t.src[1]      = &x_t;
+            std::snprintf(d_t.name, sizeof(d_t.name), "moeid.out");
+            bool route_ok = false;
+            if (as->type == GGML_TYPE_BF16 && ch.bf16_mme) {
+                // h1407: BF16 chunk on the bf16/bf16 -> bf16 MME arm (full range)
+                route_ok = moe_bf16_mme_chunk(l, state, (uint32_t) N, (uint32_t) K, c, x_va,
+                                              reinterpret_cast<uint64_t>(w_t.data), y_va,
+                                              scratch_base + ones_off, cname);
+            } else if (as->type == GGML_TYPE_BF16) {
+                // BF16 single-column fallback: TPC wide-act (real device) or the
+                // upconvert body (mock/stub); never the fp16-C MME seam.
+                if (c != 1) {
+                    GGML_LOG_ERROR("ggml-gaudi: moe-id: bf16 TPC fallback expects one column (got %u)\n", c);
+                    return false;
+                }
+                const bool wide = l.real_device() && ok.wide_act();
+                bool       done = false;
+                if (wide) {
+                    static std::atomic<uint32_t> moe_wide_rot{ 0 };
+                    const size_t x16_bytes = static_cast<size_t>(K) * 2u;
+                    const size_t x16_alloc = (x16_bytes + 0xFFFFF) & ~static_cast<size_t>(0xFFFFF);
+                    const uint64_t x16_base = l.scratch(2 * x16_alloc);
+                    const bool     use_hi = (moe_wide_rot.fetch_add(1, std::memory_order_relaxed) & 1u) != 0;
+                    const uint64_t x16_va = x16_base == 0 ? 0 : x16_base + (use_hi ? x16_alloc : 0);
+                    if (x16_va != 0 &&
+                        desc_cast_wide_act(l, "ggml_cast_f32_to_bf16", &x_t, x16_va, (uint32_t) K, 1u)) {
+                        done = desc_gemv_wide_act(l, "ggml_gemv_bf16a", x16_va, &w_t, &d_t, (uint32_t) K, 1u,
+                                                  (uint32_t) N);
+                    }
+                }
+                if (!wide || !done) {
+                    route_ok = desc_gemv_upconvert(l, "ggml_gemv_bf16", &x_t, &w_t, &d_t, (uint32_t) N);
+                } else {
+                    route_ok = true;
+                }
+            } else {
+                route_ok = gaudi_compute_mul_mat(l, &d_t, state);
+            }
+            if (!route_ok) {
+                GGML_LOG_ERROR("ggml-gaudi: moe-id: expert %u dense route failed (type %s, c %u)\n", ch.expert,
+                               ggml_type_name(as->type), c);
+                return false;
+            }
+        }
+        {
+            gaudi_launch_desc d = {};
+            d.kernel_name       = "ggml_set_rows_f32";
+            d.index_space[0]    = static_cast<uint32_t>((N + 63) / 64);
+            d.index_space[1]    = c;
+            d.n_tok             = c;
+            d.tensors[0]        = { y_va, { (uint32_t) N, c, 0, 0, 0 }, 4, {} };
+            d.tensors[1]        = { idxs_va, { 2u * c, 0, 0, 0, 0 }, 4, {} };
+            d.tensors[2]        = { dst_va, { (uint32_t) N, n_used_u * n_tok_u, 0, 0, 0 }, 4, {} };
+            d.n_inputs          = 2;
+            d.n_outputs         = 1;
+            if (l.launch(d) != 0) {
+                GGML_LOG_ERROR("ggml-gaudi: moe-id: scatter launch failed (expert %u)\n", ch.expert);
+                return false;
+            }
+        }
+    }
+
+    // -- exit synchronize: our launches must retire before the host zeroes
+    //    skipped slots (same cache lines) and before the next op reuses the
+    //    scratch slots ---------------------------------------------------------
+    {
+        scoped_timing meas(timing::get().moe_sync);
+        if (l.synchronize() != 0) {
+            return false;
+        }
+    }
+
+    // -- skipped slots (id == -1) are zero ------------------------------------
+    if (!grp.skipped.empty()) {
+        const bool dst_host = dst->buffer != nullptr && ggml_backend_buffer_is_host(dst->buffer);
+        const size_t rows   = static_cast<size_t>(n_used) * static_cast<size_t>(n_tok);
+        if (grp.skipped.size() == rows) {
+            std::vector<float> zeros(static_cast<size_t>(N) * rows, 0.0f);
+            const bool okz = dst_host ? (std::memcpy(dst->data, zeros.data(), zeros.size() * sizeof(float)), true)
+                                      : gaudi_session_copy_h2d(fd, dst_va, zeros.data(),
+                                                               zeros.size() * sizeof(float));
+            if (!okz) {
+                GGML_LOG_ERROR("ggml-gaudi: moe-id: skipped-slot zeroing failed\n");
+                return false;
+            }
+        } else {
+            std::vector<float> zeros(static_cast<size_t>(N), 0.0f);
+            for (const auto & sk : grp.skipped) {
+                const size_t col =
+                    (static_cast<size_t>(sk.first) + static_cast<size_t>(n_used) * static_cast<size_t>(sk.second)) *
+                    static_cast<size_t>(N);
+                const bool okz = dst_host ? (std::memcpy(static_cast<float *>(dst->data) + col, zeros.data(),
+                                                         zeros.size() * sizeof(float)), true)
+                                          : gaudi_session_copy_h2d(fd, dst_va + col * sizeof(float), zeros.data(),
+                                                                   zeros.size() * sizeof(float));
+                if (!okz) {
+                    GGML_LOG_ERROR("ggml-gaudi: moe-id: skipped-slot zeroing failed\n");
+                    return false;
+                }
+            }
+        }
+    }
+
+    if (trace) {
+        GGML_LOG_INFO("ggml-gaudi: moe-id: MUL_MAT_ID %s engaged (type %s%s, n_used %lld, n_tok %lld, n_expert "
+                      "%lld, chunks %zu, skipped %zu)\n",
+                      dst->name[0] != '\0' ? dst->name : "(unnamed)", ggml_type_name(as->type),
+                      is_f8 ? "/fp8" : "", (long long) n_used, (long long) n_tok, (long long) n_as, chunks.size(),
+                      grp.skipped.size());
+    }
+    return true;
+}
+
+static bool gaudi_compute_add_id(ggml::gaudi::launcher &             l,
+                                 ggml_tensor *                       dst,
+                                 ggml::gaudi::gaudi_dispatch_state & state) {
+    using namespace ggml::gaudi;
+    GGML_UNUSED(state);
+    const ops_knobs & ok    = ops_knobs::instance();
+    const bool        trace = ok.claim_trace();
+    if (!ok.mul_mat_id()) {
+        return false;
+    }
+    const int fd = l.device_fd();
+    if (fd < 0) {
+        return false;
+    }
+    const ggml_tensor * a   = dst->src[0];
+    const ggml_tensor * b   = dst->src[1];
+    const ggml_tensor * ids = dst->src[2];
+    if (a == nullptr || b == nullptr || ids == nullptr) {
+        return false;
+    }
+    const int64_t ne0      = a->ne[0];
+    const int64_t n_used   = ids->ne[0];
+    const int64_t n_tok    = ids->ne[1];
+    const int64_t n_expert = b->ne[1];
+    if (ne0 <= 0 || n_used <= 0 || n_tok <= 0 || n_expert <= 0) {
+        return false;
+    }
+    if (a->type != GGML_TYPE_F32 || b->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32 ||
+        ids->type != GGML_TYPE_I32) {
+        return false;
+    }
+    if (b->ne[0] != ne0 || b->ne[2] != 1 || b->ne[3] != 1 || ids->ne[2] != 1 || ids->ne[3] != 1 ||
+        a->ne[1] != n_used || a->ne[2] != n_tok || a->ne[3] != 1 || dst->ne[0] != ne0 ||
+        dst->ne[1] != n_used || dst->ne[2] != n_tok || dst->ne[3] != 1) {
+        return false;
+    }
+    if (!ggml_is_contiguous(a) || !ggml_is_contiguous(b) || !ggml_is_contiguous(dst)) {
+        return false;
+    }
+    const uint64_t rows = static_cast<uint64_t>(n_used) * static_cast<uint64_t>(n_tok);
+    const uint64_t flat = static_cast<uint64_t>(ne0) * rows;
+    if (flat > 0xFFFFFFFFull || rows > 0xFFFFFFFFull) {
+        return false;
+    }
+
+    {
+        scoped_timing meas(timing::get().moe_ids_sync);
+        if (l.synchronize() != 0) {
+            return false;
+        }
+    }
+
+    std::vector<uint8_t> ids_raw;
+    std::vector<int32_t> idx;
+    try {
+        idx.resize(static_cast<size_t>(rows));
+    } catch (const std::exception &) {
+        return false;
+    }
+    {
+        scoped_timing meas(timing::get().moe_ids_read);
+        const bool    ids_host = ids->buffer != nullptr && ggml_backend_buffer_is_host(ids->buffer);
+        const size_t  span     = static_cast<size_t>(n_tok - 1) * ids->nb[1] +
+                             static_cast<size_t>(n_used - 1) * ids->nb[0] + sizeof(int32_t);
+        const uint8_t * src = nullptr;
+        if (ids_host) {
+            src = static_cast<const uint8_t *>(ids->data);
+        } else {
+            try {
+                ids_raw.resize(span);
+            } catch (const std::exception &) {
+                return false;
+            }
+            if (!moe_read_bytes(l, fd, false, nullptr, reinterpret_cast<uint64_t>(ids->data), ids_raw.data(), span)) {
+                GGML_LOG_ERROR("ggml-gaudi: moe-id: ADD_ID ids read-back failed (%zu B)\n", span);
+                return false;
+            }
+            src = ids_raw.data();
+        }
+        for (int64_t t = 0; t < n_tok; ++t) {
+            for (int64_t s = 0; s < n_used; ++s) {
+                int32_t id = 0;
+                std::memcpy(&id, src + static_cast<size_t>(t) * ids->nb[1] + static_cast<size_t>(s) * ids->nb[0],
+                            sizeof(id));
+                if (id < -1 || id >= n_expert) {
+                    GGML_LOG_ERROR("ggml-gaudi: moe-id: ADD_ID id %d out of range (n_expert %lld)\n", id,
+                                   (long long) n_expert);
+                    return false;
+                }
+                idx[static_cast<size_t>(s) + static_cast<size_t>(n_used) * static_cast<size_t>(t)] =
+                    moe::add_id_gather_index(id, n_expert);
+            }
+        }
+    }
+
+    // Scratch: idx | T [ne0, n_expert+1] | gathered [ne0, rows].
+    const size_t L       = static_cast<size_t>(ne0) * static_cast<size_t>(n_expert);
+    const size_t off_T   = moe_align4k(static_cast<size_t>(rows) * sizeof(int32_t));
+    const size_t off_c   = moe_align4k(off_T + (L + static_cast<size_t>(ne0)) * sizeof(float));
+    const size_t total   = moe_align4k(off_c + static_cast<size_t>(flat) * sizeof(float));
+    const uint64_t base  = l.scratch_slot(kMoeScratchTag, total);
+    if (base == 0) {
+        GGML_LOG_ERROR("ggml-gaudi: moe-id: ADD_ID scratch unavailable (%zu B)\n", total);
+        return false;
+    }
+    const uint64_t idx_va = base;
+    const uint64_t T_va   = base + off_T;
+    const uint64_t c_va   = base + off_c;
+    if (!gaudi_session_copy_h2d(fd, idx_va, idx.data(), idx.size() * sizeof(int32_t))) {
+        GGML_LOG_ERROR("ggml-gaudi: moe-id: ADD_ID index upload failed\n");
+        return false;
+    }
+    {
+        std::vector<float> zeros(static_cast<size_t>(ne0), 0.0f);
+        if (!gaudi_session_copy_h2d(fd, T_va + L * sizeof(float), zeros.data(), zeros.size() * sizeof(float))) {
+            GGML_LOG_ERROR("ggml-gaudi: moe-id: ADD_ID zero column upload failed\n");
+            return false;
+        }
+    }
+    const uint64_t a_va   = gaudi_tensor_addr(a, fd);
+    const uint64_t b_va   = gaudi_tensor_addr(b, fd);
+    const uint64_t dst_va = gaudi_tensor_addr(dst, fd);
+    if (a_va == 0 || b_va == 0 || dst_va == 0) {
+        return false;
+    }
+    {
+        // T[0..L) = b flat
+        gaudi_launch_desc d = {};
+        d.kernel_name       = "ggml_copy_f32";
+        d.index_space[0]    = static_cast<uint32_t>((L + 63) / 64);
+        d.index_space[1]    = 1;
+        d.index_space[2]    = 1;
+        d.n_tok             = g_graph_n_tok;
+        d.tensors[0]        = { b_va, { (uint32_t) L, 0, 0, 0, 0 }, 4, {} };
+        d.tensors[1]        = { T_va, { (uint32_t) L, 0, 0, 0, 0 }, 4, {} };
+        d.n_inputs          = 1;
+        d.n_outputs         = 1;
+        if (l.launch(d) != 0) {
+            GGML_LOG_ERROR("ggml-gaudi: moe-id: ADD_ID table copy failed\n");
+            return false;
+        }
+    }
+    {
+        // c[r, t] = T[r, idx[t]]  (rows = n_used*n_tok)
+        gaudi_launch_desc d = {};
+        d.kernel_name       = "ggml_get_rows_f32";
+        d.index_space[0]    = static_cast<uint32_t>((ne0 + 63) / 64);
+        d.index_space[1]    = static_cast<uint32_t>(rows);
+        if (rows > 1) {
+            g_graph_n_tok = static_cast<uint32_t>(rows);
+            d.n_tok       = static_cast<uint32_t>(rows);
+        } else {
+            d.n_tok = g_graph_n_tok;
+        }
+        d.tensors[0] = { T_va, { (uint32_t) ne0, (uint32_t) (n_expert + 1), 0, 0, 0 }, 4, {} };
+        d.tensors[1] = { idx_va, { (uint32_t) rows, 0, 0, 0, 0 }, 4, {} };
+        d.tensors[2] = { c_va, { (uint32_t) ne0, (uint32_t) rows, 0, 0, 0 }, 4, {} };
+        d.n_inputs   = 2;
+        d.n_outputs  = 1;
+        if (l.launch(d) != 0) {
+            GGML_LOG_ERROR("ggml-gaudi: moe-id: ADD_ID gather failed\n");
+            return false;
+        }
+    }
+    {
+        // dst flat = a flat + c flat
+        const bool tail = (flat % 64) != 0 && gaudi_add_tail_enabled();
+        if ((flat % 64) != 0 && !tail) {
+            GGML_LOG_ERROR("ggml-gaudi: moe-id: ADD_ID flat add needs the tail body\n");
+            return false;
+        }
+        gaudi_launch_desc d = {};
+        d.kernel_name       = tail ? "ggml_add_f32_tail" : "ggml_add_f32";
+        d.index_space[0]    = static_cast<uint32_t>((flat + 63) / 64);
+        d.index_space[1]    = 1;
+        d.n_tok             = static_cast<uint32_t>(rows);
+        d.tensors[0]        = { a_va, { (uint32_t) flat, 0, 0, 0, 0 }, 4, {} };
+        d.tensors[1]        = { c_va, { (uint32_t) flat, 0, 0, 0, 0 }, 4, {} };
+        d.tensors[2]        = { dst_va, { (uint32_t) flat, 0, 0, 0, 0 }, 4, {} };
+        d.n_inputs          = 2;
+        d.n_outputs         = 1;
+        if (l.launch(d) != 0) {
+            GGML_LOG_ERROR("ggml-gaudi: moe-id: ADD_ID add failed\n");
+            return false;
+        }
+    }
+    {
+        scoped_timing meas(timing::get().moe_sync);
+        if (l.synchronize() != 0) {
+            return false;
+        }
+    }
+    if (trace) {
+        GGML_LOG_INFO("ggml-gaudi: moe-id: ADD_ID %s engaged (ne0 %lld, n_used %lld, n_tok %lld, n_expert %lld)\n",
+                      dst->name[0] != '\0' ? dst->name : "(unnamed)", (long long) ne0, (long long) n_used,
+                      (long long) n_tok, (long long) n_expert);
+    }
+    return true;
+}
+
 bool ggml_gaudi_compute_forward(ggml::gaudi::launcher &             l,
                                 ggml_tensor *                       dst,
                                 ggml::gaudi::gaudi_dispatch_state & state) {
@@ -6918,6 +8004,11 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher &             l,
         case GGML_OP_MUL_MAT:
             // Moved out of the switch: see gaudi_compute_mul_mat above.
             return gaudi_compute_mul_mat(l, dst, state);
+        case GGML_OP_MUL_MAT_ID:
+            // h1407: MoE candidate A (host grouping, per-expert dense routes).
+            return gaudi_compute_mul_mat_id(l, dst, state);
+        case GGML_OP_ADD_ID:
+            return gaudi_compute_add_id(l, dst, state);
         case GGML_OP_SSM_CONV:
             {
                 // h1180: depthwise 1-D conv, f32, d_conv == 4 (the supports_op

@@ -628,6 +628,10 @@ struct ggml_backend_gaudi_buffer_impl {
             // MME `abt` sense: the ggml [K,N] K-contiguous image is already that
             // order) plus its f32 [N] row_mult vector (1.0 or 2.0 per row) and
             // (h1404) the N-fastest 4-way row-interleaved TPC GEMV plane.
+            // h1407: a contiguous 3-D [K, N, n_expert] expert weight gets the
+            // same three planes per expert (plane_spec_of accepts it); an m_v
+            // view is refused here (its strided layout is not what set_tensor
+            // copies) and gets its plane lazily at MUL_MAT_ID dispatch.
             // Built from the host bytes that just arrived; any failure leaves
             // the tensor without a plane and supports_op/claim refuse it.
             if (ggml::gaudi::backend_knobs::instance().fp8() && tensor->type == GGML_TYPE_F8_E4M3 &&
@@ -637,8 +641,7 @@ struct ggml_backend_gaudi_buffer_impl {
                     size_t free_bytes  = 0;
                     size_t total_bytes = 0;
                     ggml_gaudi_device_memory(from_buffer(buffer)->fd, &free_bytes, &total_bytes);
-                    const size_t need_bytes = spec.bytes + spec.row_mult_bytes +
-                                              ggml::gaudi::fp8::tpc_plane_bytes(spec.n, spec.k) +
+                    const size_t need_bytes = spec.bytes + spec.row_mult_bytes + spec.tpc_bytes +
                                               ggml::gaudi::fp8::kPlaneMemoryMarginBytes;
                     bool plane_failed = free_bytes < need_bytes;
                     if (!plane_failed) {
@@ -2221,7 +2224,16 @@ struct ggml_backend_gaudi_device_impl {
                 return false;
             }
             if (op->op == GGML_OP_ADD_ID) {
-                return ggml::gaudi::moe::add_id_refusal(op) == nullptr;
+                if (ggml::gaudi::moe::add_id_refusal(op) != nullptr) {
+                    return false;
+                }
+                // h1407: the ADD_ID dispatch runs the flat additive kernel; the
+                // tail body is required when the element count is not a 64
+                // multiple (same gate as the dense ADD claim).
+                if (ggml_nelements(op) % 64 != 0 && !gaudi_add_tail_enabled()) {
+                    return false;
+                }
+                return true;
             }
             ggml::gaudi::moe::admit_env env;
             env.fp8_enabled = kb.fp8();
@@ -2231,8 +2243,17 @@ struct ggml_backend_gaudi_device_impl {
                 env.fp8_weight_host = w->buffer != nullptr && ggml_backend_buffer_is_host(w->buffer);
                 if (w->data != nullptr) {
                     ggml::gaudi::fp8::plane_view pv;
-                    env.fp8_plane_ready = ggml::gaudi::fp8_plane_cached(w, &pv) &&
-                                          pv.n == (uint32_t) w->ne[1] && pv.k == (uint32_t) w->ne[0];
+                    if (ggml::gaudi::fp8_plane_cached(w, &pv) && pv.n == (uint32_t) w->ne[1] &&
+                        pv.k == (uint32_t) w->ne[0] && pv.n_as == (uint32_t) w->ne[2]) {
+                        env.fp8_plane_ready = true;
+                    } else if (w->view_src != nullptr && ggml::gaudi::fp8::moe_weight_geometry_ok(w)) {
+                        // h1407: an m_v view's plane is built lazily at
+                        // dispatch from the device bytes; set_tensor never saw
+                        // its strided layout.
+                        env.fp8_plane_ready = true;
+                    } else {
+                        env.fp8_plane_ready = false;
+                    }
                 }
             }
             return ggml::gaudi::moe::mul_mat_id_refusal(op, env) == nullptr;

@@ -40,6 +40,7 @@ using ggml::gaudi::fp8::decode_ocp_e4m3;
 using ggml::gaudi::fp8::encode_fp8_143;
 using ggml::gaudi::fp8::map_rule_a;
 using ggml::gaudi::fp8::map_weight_rows;
+using ggml::gaudi::fp8::moe_weight_geometry_ok;
 using ggml::gaudi::fp8::mul_mat_refusal;
 using ggml::gaudi::fp8::plane_spec;
 using ggml::gaudi::fp8::plane_spec_of;
@@ -341,13 +342,85 @@ TEST(GaudiFp8, PlaneSpecSizeAndRefusals) {
     // type / rank / view refusals
     ggml_tensor * q4 = ggml_new_tensor_2d(ctx, GGML_TYPE_Q4_0, 5120, 1024);
     EXPECT_FALSE(plane_spec_of(q4, &spec));
+    // h1407: a contiguous 3-D [K, N, n_as] expert weight is admitted (three
+    // planes per expert: MME n_as*n*k, row_mult n_as*n floats, TPC n_as*pad(n)*k).
     ggml_tensor * w3 = ggml_new_tensor_3d(ctx, GGML_TYPE_F8_E4M3, 5120, 1024, 2);
-    EXPECT_FALSE(plane_spec_of(w3, &spec));
+    ASSERT_TRUE(plane_spec_of(w3, &spec));
+    EXPECT_EQ(spec.n, 1024u);
+    EXPECT_EQ(spec.k, 5120u);
+    EXPECT_EQ(spec.n_as, 2u);
+    EXPECT_EQ(spec.bytes, (size_t) 2 * 5120 * 1024);
+    EXPECT_EQ(spec.row_mult_bytes, (size_t) 2 * 1024 * 4);
+    EXPECT_EQ(spec.src_expert_stride, (size_t) 5120 * 1024);
+    EXPECT_EQ(spec.tpc_bytes, (size_t) 2 * 1024 * 5120);  // padded(1024) = 1024
     ggml_tensor * base = ggml_new_tensor_2d(ctx, GGML_TYPE_F8_E4M3, 5120, 1024);
     ggml_tensor * view = ggml_view_2d(ctx, base, 5120, 1024, base->nb[1], 0);
     EXPECT_FALSE(plane_spec_of(view, &spec));
     EXPECT_TRUE(plane_spec_of(base, &spec));
+    EXPECT_EQ(spec.n_as, 1u);
+    // h1407: an m_v view (3-D, padded nb[2]) is refused for the eager plane
+    // but passes the geometry predicate the lazy dispatch path asks for.
+    ggml_tensor * base_mv = ggml_new_tensor_3d(ctx, GGML_TYPE_F8_E4M3, 64, 12, 4);
+    ggml_tensor * as_mv   = ggml_view_3d(ctx, base_mv, 64, 8, 4, base_mv->nb[1], base_mv->nb[2], 0);
+    EXPECT_FALSE(plane_spec_of(as_mv, &spec));
+    EXPECT_TRUE(plane_spec_of(base_mv, &spec));
+    EXPECT_EQ(spec.n, 12u);
+    EXPECT_TRUE(moe_weight_geometry_ok(as_mv));
+    EXPECT_TRUE(moe_weight_geometry_ok(base_mv));
+    ggml_tensor * bad_stride = ggml_new_tensor_3d(ctx, GGML_TYPE_F8_E4M3, 64, 8, 4);
+    bad_stride->nb[2]        = (size_t) 64 * 8 - 64;  // overlapping experts
+    EXPECT_FALSE(moe_weight_geometry_ok(bad_stride));
+    ggml_tensor * not_f8 = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 64, 8, 4);
+    EXPECT_FALSE(moe_weight_geometry_ok(not_f8));
     ggml_free(ctx);
+}
+
+// h1407: the per-expert host plane builder maps each expert independently
+// (rule A, row_mult, TPC N-fastest) with the expert stride honoured.
+TEST(GaudiFp8, ExpertPlaneMapping) {
+    using namespace ggml::gaudi::fp8;
+    const uint32_t n_as = 3, n = 5, k = 7;
+    const size_t   stride = (size_t) n * k;  // dense 3-D
+    std::vector<uint8_t> src((size_t) n_as * stride);
+    for (size_t i = 0; i < src.size(); ++i) {
+        src[i] = (uint8_t) ((i * 37u + 11u) % 0x70u);  // e < 15 only: no remap rows
+    }
+    // expert 1 row 2 gets an OCP e=15 code 0x7E (finite 448; Gaudi2 decodes NaN)
+    src[(size_t) 1 * stride + (size_t) 2 * k + 3] = 0x7E;
+    // expert 2 row 4 gets 0x78 (e=15 inf on Gaudi2; OCP 2^15? still e=15 -> remap)
+    src[(size_t) 2 * stride + (size_t) 4 * k + 0] = 0x78;
+    std::vector<uint8_t> plane((size_t) n_as * n * k);
+    std::vector<float>   rm((size_t) n_as * n, 0.0f);
+    const uint32_t       np = tpc_padded_rows(n);
+    std::vector<uint8_t> tpc((size_t) n_as * np * k, 0xA5);
+    const uint32_t remapped = map_expert_planes(src.data(), n, k, n_as, stride, plane.data(), rm.data(), tpc.data());
+    EXPECT_EQ(remapped, 2u);
+    for (uint32_t e = 0; e < n_as; ++e) {
+        std::vector<uint8_t> want_plane((size_t) n * k);
+        std::vector<float>   want_rm((size_t) n, 1.0f);
+        map_weight_rows(src.data() + (size_t) e * stride, n, k, want_plane.data(), want_rm.data());
+        for (uint32_t i = 0; i < n * k; ++i) {
+            EXPECT_EQ(plane[(size_t) e * n * k + i], want_plane[i]) << "e=" << e << " i=" << i;
+        }
+        for (uint32_t r = 0; r < n; ++r) {
+            EXPECT_FLOAT_EQ(rm[(size_t) e * n + r], want_rm[r]) << "e=" << e << " r=" << r;
+        }
+        std::vector<uint8_t> want_tpc((size_t) np * k, 0);
+        map_tpc_plane(want_plane.data(), n, k, want_tpc.data());
+        for (size_t i = 0; i < want_tpc.size(); ++i) {
+            EXPECT_EQ(tpc[(size_t) e * np * k + i], want_tpc[i]) << "e=" << e << " i=" << i;
+        }
+    }
+    // expert 0 is the identity; expert 1 has row_mult 2 at row 2 only.
+    EXPECT_FLOAT_EQ(rm[2], 1.0f);
+    EXPECT_FLOAT_EQ(rm[(size_t) 1 * n + 2], 2.0f);
+    EXPECT_FLOAT_EQ(rm[(size_t) 1 * n + 0], 1.0f);
+    EXPECT_FLOAT_EQ(rm[(size_t) 2 * n + 4], 2.0f);
+    // Planted wrong expert stride (shared rows across experts) differs.
+    std::vector<uint8_t> plane_bad((size_t) n_as * n * k);
+    std::vector<float>   rm_bad((size_t) n_as * n, 0.0f);
+    map_expert_planes(src.data(), n, k, n_as, 0, plane_bad.data(), rm_bad.data(), nullptr);
+    EXPECT_NE(plane_bad, plane);
 }
 
 // ---------------------------------------------------------------------------

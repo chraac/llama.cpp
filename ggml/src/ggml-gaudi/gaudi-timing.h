@@ -105,6 +105,15 @@ struct timing {
     bool         delta_seeded_ = false;
 
     size_t launches = 0;
+    // h1407: the MoE candidate-A cost centres (MUL_MAT_ID / ADD_ID dispatch).
+    // The entry synchronize() drains whatever is in flight before the host
+    // grouping reads ids (or reuses host-written scratch), the read bucket is
+    // the ids D2H itself, and the exit synchronize() drains this op's launches
+    // so the shared scratch slots are free for the next op. Always counted;
+    // timed only under GGML_GAUDI_LAUNCH_TIMING.
+    bucket moe_ids_sync;  // entry synchronize
+    bucket moe_ids_read;  // ids host read-back / staging copies
+    bucket moe_sync;      // exit synchronize
     // D6 census: activation quantizers issued, and GEMVs that reused a cached
     // quantized activation instead. 112 -> 64 launches/token is the item's
     // headline; a hit that is not followed by a launch is the whole saving.
@@ -266,6 +275,15 @@ struct timing {
                 quant_hits);
         if (fused_launches != 0) {
             fprintf(stderr, "[gaudi-timing] --- fused q4 gemv: %zu launches ---\n", fused_launches);
+        }
+        if (moe_ids_sync.n + moe_ids_read.n + moe_sync.n != 0) {
+            const double e_us = moe_ids_sync.n != 0 ? moe_ids_sync.us / (double) moe_ids_sync.n : 0.0;
+            const double r_us = moe_ids_read.n != 0 ? moe_ids_read.us / (double) moe_ids_read.n : 0.0;
+            const double x_us = moe_sync.n != 0 ? moe_sync.us / (double) moe_sync.n : 0.0;
+            fprintf(stderr,
+                    "[gaudi-timing] --- moe ids: entry_sync %zu calls %.2f us/call, %s %.2f us/call, "
+                    "exit_sync %zu calls %.2f us/call ---\n",
+                    moe_ids_sync.n, e_us, "read", r_us, moe_sync.n, x_us);
         }
         // h1044: the misses behind the launch count, classified -- why each
         // quantize did not reuse a cached plane. Sum of the four == launches

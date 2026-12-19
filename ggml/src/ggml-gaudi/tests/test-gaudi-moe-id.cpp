@@ -1391,4 +1391,56 @@ TEST(GaudiMoeId, ExpertPlaneContractAndPerExpertRuleA) {
     EXPECT_GT(swap_bad, 0u);
 }
 
+// ---------------------------------------------------------------------------
+// h1407: column helpers and the per-expert chunk planner.
+// ---------------------------------------------------------------------------
+TEST(GaudiMoeId, ColumnHelpersAndChunkPlanner) {
+    // gather reads b column (b_row + b_rows*token); scatter writes dst column
+    // slot + n_used*token.
+    const row_ref r{ /*slot=*/2, /*token=*/5, /*b_row=*/2 };
+    EXPECT_EQ(gather_column(r, 3), 2 + 3 * 5);
+    EXPECT_EQ(scatter_row(r, 4), 2 + 4 * 5);
+    EXPECT_EQ(add_id_gather_index(-1, 8), 8);
+    EXPECT_EQ(add_id_gather_index(0, 8), 0);
+    EXPECT_EQ(add_id_gather_index(7, 8), 7);
+
+    // plan_chunks greedy: one chunk when the whole bucket fits; capped chunks
+    // otherwise; single-column fallback when nothing multi-column fits.
+    {
+        const auto one = plan_chunks(17u, [](uint32_t) { return true; });
+        ASSERT_EQ(one.size(), 1u);
+        EXPECT_EQ(one[0], 17u);
+        const auto cap8 = plan_chunks(20u, [](uint32_t c) { return c <= 8u; });
+        ASSERT_EQ(cap8.size(), 3u);
+        EXPECT_EQ(cap8[0], 8u);
+        EXPECT_EQ(cap8[1], 8u);
+        EXPECT_EQ(cap8[2], 4u);
+        const auto none = plan_chunks(5u, [](uint32_t) { return false; });
+        ASSERT_EQ(none.size(), 5u);
+        for (uint32_t c : none) {
+            EXPECT_EQ(c, 1u);
+        }
+        // non-monotone fits predicate: only c == 3 fits.
+        const auto three = plan_chunks(7u, [](uint32_t c) { return c == 3u; });
+        ASSERT_EQ(three.size(), 3u);
+        EXPECT_EQ(three[0], 3u);
+        EXPECT_EQ(three[1], 3u);
+        EXPECT_EQ(three[2], 1u);
+    }
+    // F8 planner: the 27B 17408x5120 shape at 512 columns is one activation
+    // (the h1363/h1403 pin for both fp16/bf16; fp8 shares the generator).
+    {
+        const auto one = plan_chunks_f8(512u, 17408u, 5120u);
+        ASSERT_EQ(one.size(), 1u);
+        EXPECT_EQ(one[0], 512u);
+    }
+    // h1407: the BF16 MME arm (C bf16) accepts the same one-activation shape
+    // and emits a descriptor (full-range bf16 outputs).
+    {
+        const ggml::gaudi::mme::desc_shape sh = { 512, 17408, 5120 };
+        EXPECT_TRUE(ggml::gaudi::mme::fits_one_activation(sh, ggml::gaudi::mme::desc_dtype::bf16_c_bf16, true));
+        EXPECT_TRUE(ggml::gaudi::mme::fits_one_activation(sh, ggml::gaudi::mme::desc_dtype::bf16, true));
+    }
+}
+
 }  // namespace

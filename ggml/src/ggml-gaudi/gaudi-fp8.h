@@ -349,6 +349,7 @@ inline const char * mul_mat_refusal(const ggml_tensor * op) {
 struct plane_view {
     uint32_t n            = 0;
     uint32_t k            = 0;
+    uint32_t n_as         = 1;  // h1407: expert slices [K, N, n_as] (1 = dense 2-D)
     uint64_t plane_va     = 0;
     uint64_t row_mult_va  = 0;
     uint32_t remapped_rows = 0;
@@ -405,12 +406,56 @@ inline void map_tpc_plane(const uint8_t * src, uint32_t n, uint32_t k, uint8_t *
 struct plane_spec {
     uint32_t n = 0;
     uint32_t k = 0;
+    uint32_t n_as = 1;
     size_t   bytes = 0;
     size_t   row_mult_bytes = 0;
+    size_t   src_expert_stride = 0;  // bytes between expert slices in src
+    size_t   tpc_bytes = 0;
 };
 
-// Dense 2-D F8_E4M3 weight -> spec (plane bytes = n*k, row_mult = n*4).
+// Dense 2-D F8_E4M3 weight (or a contiguous 3-D [K, N, n_as] base) -> spec.
+// Planes: MME `abt` bytes = n_as*n*k, row_mult = n_as*n floats, TPC plane =
+// n_as*tpc_plane_bytes(n, k). A strided view is refused here (no eager plane);
+// use moe_weight_geometry_ok + fp8_plane_materialise_experts for it.
 bool plane_spec_of(const ggml_tensor * w, plane_spec * out);
+
+// h1407: geometry-only readiness for an F8_E4M3 expert weight used by
+// MUL_MAT_ID (3-D [K, N, n_as], dim0 and rows dense, expert slices at nb[2]
+// with no overlap). Admits the m_v view whose set_tensor never sees the
+// strided layout; its plane is built lazily at dispatch from the device bytes.
+inline bool moe_weight_geometry_ok(const ggml_tensor * w) {
+    if (w == nullptr || w->type != GGML_TYPE_F8_E4M3 || w->ne[3] != 1) {
+        return false;
+    }
+    if (w->ne[0] <= 0 || w->ne[1] <= 0 || w->ne[2] <= 0 || w->nb[0] != 1) {
+        return false;
+    }
+    if (w->nb[1] != static_cast<size_t>(w->ne[0])) {
+        return false;
+    }
+    return w->nb[2] >= static_cast<size_t>(w->ne[1]) * static_cast<size_t>(w->ne[0]);
+}
+
+// h1407: pure host builder for the per-expert planes. `src` holds expert e's
+// [n][k] OCP bytes at offset e * src_expert_stride; `plane` receives
+// n_as*n*k rule-A mapped bytes, `row_mult` n_as*n floats, and `tpc` (when
+// non-null) n_as*tpc_plane_bytes(n,k) N-fastest bytes. Each expert is mapped
+// independently. Returns the total number of rule-A remapped rows.
+inline uint32_t map_expert_planes(const uint8_t * src, uint32_t n, uint32_t k, uint32_t n_as,
+                                  size_t src_expert_stride, uint8_t * plane, float * row_mult,
+                                  uint8_t * tpc) {
+    uint32_t     remapped = 0;
+    const size_t mme_e    = static_cast<size_t>(n) * static_cast<size_t>(k);
+    const size_t tpc_e    = tpc_plane_bytes(n, k);
+    for (uint32_t e = 0; e < n_as; ++e) {
+        remapped += map_weight_rows(src + static_cast<size_t>(e) * src_expert_stride, n, k,
+                                    plane + static_cast<size_t>(e) * mme_e, row_mult + static_cast<size_t>(e) * n);
+        if (tpc != nullptr) {
+            map_tpc_plane(plane + static_cast<size_t>(e) * mme_e, n, k, tpc + static_cast<size_t>(e) * tpc_e);
+        }
+    }
+    return remapped;
+}
 
 // h1403 scratch-slot tags for the FP8 claim (never the strip route's 20..24).
 inline constexpr uint32_t kScratchASlot       = 25u;  // fp8_143 A {K, n_tok}
@@ -440,6 +485,16 @@ struct gaudi_tensor_extra;
 // and install it on w->extra. Returns the plane VA or 0 on refusal/failure.
 uint64_t fp8_plane_materialise(gaudi_arena & ar, int fd, const ggml_tensor * w, const void * src,
                                size_t src_size);
+
+// h1407: materialise a 3-D expert-weight plane for an explicit op geometry
+// (n rows, k contraction, n_as experts, `src_expert_stride` bytes between
+// expert slices in `src`). Used for the m_v view (op geometry N < base rows)
+// and for any 3-D plane built lazily from the device bytes at dispatch.
+// Installs the entry on w->extra keyed by w->data; returns the MME plane VA or
+// 0 on refusal/failure.
+uint64_t fp8_plane_materialise_experts(gaudi_arena & ar, int fd, const ggml_tensor * w, uint32_t n,
+                                       uint32_t k, uint32_t n_as, size_t src_expert_stride,
+                                       const void * src, size_t src_size);
 
 // Cached plane metadata for w (stale check: entry src == w->data). False when
 // the tensor has no current plane.
