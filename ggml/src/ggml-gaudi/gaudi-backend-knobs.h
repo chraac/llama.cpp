@@ -19,6 +19,7 @@
 
 #include "gaudi-ops.h"  // knob_getenv
 #include "gaudi-fp8.h"   // h1403: GGML_GAUDI_FP8 parse + contract
+#include "gaudi-moe-id.h"  // h1406: GGML_GAUDI_MUL_MAT_ID parse + MoE contract
 
 #include <cstddef>  // std::size_t, SIZE_MAX
 #include <cstdint>
@@ -182,6 +183,11 @@ class backend_knobs {
     // as OFF and warns once in the constructor. Default OFF on landing.
     bool fp8() const { return fp8_; }
 
+    // GGML_GAUDI_MUL_MAT_ID (h1406): the MoE MUL_MAT_ID / ADD_ID claim seam.
+    // Same strict parse as GGML_GAUDI_FP8: unset/empty/"0" OFF, "1" ON,
+    // anything else invalid -> OFF + one warning. Default OFF on landing.
+    bool mul_mat_id() const { return mul_mat_id_; }
+
     // GGML_GAUDI_CLAIM_EXTRA: the broad claim family. ON when set and
     // non-empty (empty is the OFF arm).
     bool claim_extra() const { return claim_extra_; }
@@ -287,6 +293,15 @@ class backend_knobs {
                               "native FP8 is off\n", v);
             }
         }
+        {
+            const char * v = knob_getenv("GGML_GAUDI_MUL_MAT_ID");
+            const moe::knob_parse_result r = moe::knob_parse(v);
+            mul_mat_id_ = r.enabled;
+            if (!r.ok) {
+                GGML_LOG_WARN("ggml-gaudi: ignoring GGML_GAUDI_MUL_MAT_ID=\"%s\" (want \"0\" or \"1\"); "
+                              "MoE ops are off\n", v);
+            }
+        }
         claim_extra_        = on("GGML_GAUDI_CLAIM_EXTRA");
         claim_scale_off_    = off("GGML_GAUDI_CLAIM_SCALE");
         claim_scale_on_     = strict_on("GGML_GAUDI_CLAIM_SCALE");
@@ -357,6 +372,7 @@ class backend_knobs {
     bool        f16_gemm_         = false;
     bool        mme_mul_mat_      = true;
     bool        fp8_              = false;
+    bool        mul_mat_id_       = false;
     bool        claim_extra_      = false;
     bool        claim_scale_off_  = false;
     bool        claim_scale_on_   = false;

@@ -41,6 +41,7 @@
 #pragma once
 
 #include "ggml.h"
+#include "gaudi-launch.h"  // h1406: pass_cache_refused_* codes
 
 #include <cstddef>
 #include <cstdint>
@@ -249,6 +250,57 @@ inline uint64_t gaudi_pass_words_fast(const ggml_tensor * const * nodes, int n_n
         return gaudi_pass_words_impl<false>(nodes, n_nodes, words, nullptr, nullptr);
     }
     return gaudi_pass_words_impl<true>(nodes, n_nodes, words, classes, struct_key);
+}
+
+// ---------------------------------------------------------------------------
+// h1406: L10 content-dependence rule for MoE MUL_MAT_ID.
+//
+// The fold above keys a prepared pass on tensor METADATA only and never on
+// tensor contents. A MUL_MAT_ID's host-grouped launch list is a function of
+// the ids VALUES (which experts are active, how many rows each gets), so a
+// stored pass replayed for another token would run the previous token's
+// expert set. Any graph containing a DISPATCHED MUL_MAT_ID node (the same
+// node selection the fold and the graph loop use) must therefore neither
+// replay nor store a prepared pass; dense graphs keep their current
+// store/hit behaviour, and a dense graph's word list/key is untouched.
+//
+// ADD_ID is not in the predicate: a device body that reads ids on device has
+// a content-independent launch list. If h1407 implements ADD_ID with a host
+// grouping of ids, the op must be added here.
+// ---------------------------------------------------------------------------
+inline bool gaudi_pass_node_content_dependent(const ggml_tensor * node) {
+    return node != nullptr && node->op == GGML_OP_MUL_MAT_ID && gaudi_pass_node_fast(node);
+}
+
+inline bool gaudi_pass_graph_content_dependent(const ggml_tensor * const * nodes, int n_nodes) {
+    if (nodes == nullptr) {
+        return false;
+    }
+    for (int i = 0; i < n_nodes; i++) {
+        if (gaudi_pass_node_content_dependent(nodes[i])) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// The end-of-graph store decision (graph_compute), in one place so the host
+// test pins the precedence: a content-dependent graph reports moe_ids even if
+// a FILL/hold would also refuse it; otherwise the pre-h1406 order holds.
+// Returns 0 to store, else a pass_cache_refused_* code for
+// pass_cache_note_refused.
+inline int gaudi_pass_store_refusal(bool graph_has_fill, bool pass_cache_fill_on, bool graph_host_fill,
+                                    bool holds_armed, bool graph_content_dependent) {
+    if (graph_content_dependent) {
+        return pass_cache_refused_moe_ids;
+    }
+    if ((graph_has_fill && !pass_cache_fill_on) || graph_host_fill) {
+        return pass_cache_refused_fill;
+    }
+    if (holds_armed) {
+        return pass_cache_refused_holds;
+    }
+    return 0;
 }
 
 }  // namespace ggml::gaudi

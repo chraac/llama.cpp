@@ -39,6 +39,7 @@
 #include "gaudi-hlthunk-shim.h"
 #include "gaudi-hlthunk-session.h"
 #include "gaudi-host-map.h"
+#include "gaudi-moe-id.h"
 #include "gaudi-ops.h"
 #include "gaudi-ops-knobs.h"
 #include "gaudi-pass-fold.h"
@@ -1483,57 +1484,67 @@ struct ggml_backend_gaudi_context {
         std::vector<uint64_t> pass_words_local;
         std::vector<uint64_t> & pass_words = pass_key_fast ? ctx->pass_words_scratch_ : pass_words_local;
         uint64_t              pass_key     = 0;
+        // h1406: a graph with a dispatched MUL_MAT_ID has a launch list that
+        // depends on the ids VALUES while the fold below is content-blind.
+        // Such a graph must never replay a stored pass (built for other ids)
+        // and must never store one (the end-of-graph site refuses with
+        // pass_cache_refused_moe_ids). Dense graphs are unchanged.
+        bool graph_content_dependent = false;
         if (pass_cache) {
             ctx->launcher->pass_cache_graph_begin();
-            // h878 item 0: the key-diff census rides on the same record and
-            // never decides a replay. Off unless GGML_GAUDI_PC_DIFF is set.
-            const bool pc_diff = ctx->pc_diff_;
-            std::vector<uint8_t> pass_classes;
-            uint64_t             pass_struct_key = 0;
-            auto                 fold_one = [&]() {
-                if (pass_key_fast) {
-                    return pc_diff ? ggml::gaudi::gaudi_pass_words_fast(cgraph->nodes, cgraph->n_nodes, pass_words,
-                                                                        &pass_classes, &pass_struct_key)
-                                   : ggml::gaudi::gaudi_pass_words_fast(cgraph->nodes, cgraph->n_nodes, pass_words);
+            graph_content_dependent =
+                ggml::gaudi::gaudi_pass_graph_content_dependent(cgraph->nodes, cgraph->n_nodes);
+            if (!graph_content_dependent) {
+                // h878 item 0: the key-diff census rides on the same record and
+                // never decides a replay. Off unless GGML_GAUDI_PC_DIFF is set.
+                const bool pc_diff = ctx->pc_diff_;
+                std::vector<uint8_t> pass_classes;
+                uint64_t             pass_struct_key = 0;
+                auto                 fold_one = [&]() {
+                    if (pass_key_fast) {
+                        return pc_diff ? ggml::gaudi::gaudi_pass_words_fast(cgraph->nodes, cgraph->n_nodes, pass_words,
+                                                                            &pass_classes, &pass_struct_key)
+                                       : ggml::gaudi::gaudi_pass_words_fast(cgraph->nodes, cgraph->n_nodes, pass_words);
+                    }
+                    return pc_diff ? ggml::gaudi::gaudi_pass_words(cgraph->nodes, cgraph->n_nodes, pass_words,
+                                                                   &pass_classes, &pass_struct_key)
+                                   : ggml::gaudi::gaudi_pass_words(cgraph->nodes, cgraph->n_nodes, pass_words);
+                };
+                if (fold_time_on()) {
+                    const auto t0 = std::chrono::steady_clock::now();
+                    pass_key      = fold_one();
+                    g_fold.us += std::chrono::duration<double, std::micro>(
+                                     std::chrono::steady_clock::now() - t0).count();
+                    g_fold.n++;
+                } else {
+                    pass_key = fold_one();
                 }
-                return pc_diff ? ggml::gaudi::gaudi_pass_words(cgraph->nodes, cgraph->n_nodes, pass_words,
-                                                               &pass_classes, &pass_struct_key)
-                               : ggml::gaudi::gaudi_pass_words(cgraph->nodes, cgraph->n_nodes, pass_words);
-            };
-            if (fold_time_on()) {
-                const auto t0 = std::chrono::steady_clock::now();
-                pass_key      = fold_one();
-                g_fold.us += std::chrono::duration<double, std::micro>(
-                                 std::chrono::steady_clock::now() - t0).count();
-                g_fold.n++;
-            } else {
-                pass_key = fold_one();
-            }
-            if (pc_diff) {
-                pc_diff_observe(pass_struct_key, pass_words, pass_classes);
-            }
-            // L10: a hold armed at the boundary cannot cross the loop we skip. D4, V+K,
-            // the GDN block, the L8 rms_norm hold and the h481 bias hold all have
-            // graph-end backstops (the last two via gaudi_gdn_block_flush), so a hold
-            // is only armed here for the segment-spanning GDN tower. Fall through to
-            // the shipped build then.
-            const int replay = gaudi_holds_armed()
-                                   ? 1
-                                   : ctx->launcher->pass_cache_replay(pass_key, pass_words);
-            if (replay == 0) {
-                // h1359 Item 0(b): a replayed pass skips the node loop, so the
-                // host did not see any producer dispatch in this split; the D6
-                // records from an earlier split may name planes this replay
-                // did not refresh. Drop them: a later split of this token that
-                // has to rebuild starts from an empty map and re-quantizes.
-                gaudi_quant_cache_clear(ctx->dispatch);
-                GGML_GAUDI_PROF_SET(prof_graph, 0, -1, -1);
-                GGML_GAUDI_PROF_PRINT();
-                return GGML_STATUS_SUCCESS;
-            }
-            if (replay < 0) {
-                GGML_LOG_ERROR("%s: prepared pass submission failed\n", __func__);
-                return GGML_STATUS_FAILED;
+                if (pc_diff) {
+                    pc_diff_observe(pass_struct_key, pass_words, pass_classes);
+                }
+                // L10: a hold armed at the boundary cannot cross the loop we skip. D4, V+K,
+                // the GDN block, the L8 rms_norm hold and the h481 bias hold all have
+                // graph-end backstops (the last two via gaudi_gdn_block_flush), so a hold
+                // is only armed here for the segment-spanning GDN tower. Fall through to
+                // the shipped build then.
+                const int replay = gaudi_holds_armed()
+                                       ? 1
+                                       : ctx->launcher->pass_cache_replay(pass_key, pass_words);
+                if (replay == 0) {
+                    // h1359 Item 0(b): a replayed pass skips the node loop, so the
+                    // host did not see any producer dispatch in this split; the D6
+                    // records from an earlier split may name planes this replay
+                    // did not refresh. Drop them: a later split of this token that
+                    // has to rebuild starts from an empty map and re-quantizes.
+                    gaudi_quant_cache_clear(ctx->dispatch);
+                    GGML_GAUDI_PROF_SET(prof_graph, 0, -1, -1);
+                    GGML_GAUDI_PROF_PRINT();
+                    return GGML_STATUS_SUCCESS;
+                }
+                if (replay < 0) {
+                    GGML_LOG_ERROR("%s: prepared pass submission failed\n", __func__);
+                    return GGML_STATUS_FAILED;
+                }
             }
         }
         long                         launched = 0;
@@ -1659,25 +1670,21 @@ struct ggml_backend_gaudi_context {
         // L10: every node (and every held launch the flushes above emitted) has
         // been built into this pass, so end_graph()'s flush is the pass to keep.
         if (pass_cache) {
-            if ((graph_has_fill && !pass_cache_fill_on()) || graph_host_fill) {
-                // h1191: refuse this graph. FILL=0 bypasses every fill-bearing
-                // graph; the permanent guard bypasses any graph with a
-                // host-resident fill (it cannot be replayed safely). Counted,
-                // not stored.
-                ctx->launcher->pass_cache_note_refused(
-                    ::ggml::gaudi::pass_cache_refused_fill);
-            } else if (!gaudi_holds_armed()) {
-                if (pass_key_fast) {
-                    // h1369: the scratch stays reusable; the launcher takes
-                    // ownership of a copy (stores are the rare miss path).
-                    ctx->launcher->pass_cache_store(pass_key, std::vector<uint64_t>(pass_words));
-                } else {
-                    ctx->launcher->pass_cache_store(pass_key, std::move(pass_words));
-                }
+            // h1406: the store decision lives in gaudi-pass-fold.h so the host
+            // test pins its precedence. A content-dependent MUL_MAT_ID graph
+            // (moe_ids) refuses here; the pre-h1406 fill/hold order is intact.
+            const int refusal = ggml::gaudi::gaudi_pass_store_refusal(
+                graph_has_fill, pass_cache_fill_on(), graph_host_fill, gaudi_holds_armed(),
+                graph_content_dependent);
+            if (refusal != 0) {
+                // Counted, not stored.
+                ctx->launcher->pass_cache_note_refused(refusal);
+            } else if (pass_key_fast) {
+                // h1369: the scratch stays reusable; the launcher takes
+                // ownership of a copy (stores are the rare miss path).
+                ctx->launcher->pass_cache_store(pass_key, std::vector<uint64_t>(pass_words));
             } else {
-                // Counted, not stored: the guard above is unchanged.
-                ctx->launcher->pass_cache_note_refused(
-                    ::ggml::gaudi::pass_cache_refused_holds);
+                ctx->launcher->pass_cache_store(pass_key, std::move(pass_words));
             }
         }
         // S20: close the graph without retiring its last pass. The host then
@@ -2200,6 +2207,35 @@ struct ggml_backend_gaudi_device_impl {
                 return false;
             }
             return ggml_is_contiguous(op) && ggml_is_contiguous(w) && ggml_is_contiguous(x);
+        }
+
+        // h1406: MoE ops (GGML_OP_MUL_MAT_ID / GGML_OP_ADD_ID), behind the
+        // strict opt-in GGML_GAUDI_MUL_MAT_ID knob (default OFF on landing).
+        // The form predicate and its contract live in gaudi-moe-id.h (pinned
+        // card-free by tests/test-gaudi-moe-id.cpp); this site adds only the
+        // backend state the header cannot see: the FP8 knob, the stub, and a
+        // placed F8 weight's buffer/plane readiness. Refusals return false
+        // (NOT_SUPPORTED), never assert.
+        if (op->op == GGML_OP_MUL_MAT_ID || op->op == GGML_OP_ADD_ID) {
+            if (!kb.mul_mat_id()) {
+                return false;
+            }
+            if (op->op == GGML_OP_ADD_ID) {
+                return ggml::gaudi::moe::add_id_refusal(op) == nullptr;
+            }
+            ggml::gaudi::moe::admit_env env;
+            env.fp8_enabled = kb.fp8();
+            env.fp8_stub    = gaudi_hlthunk_is_stub();
+            const struct ggml_tensor * w = op->src[0];
+            if (w != nullptr && w->type == GGML_TYPE_F8_E4M3) {
+                env.fp8_weight_host = w->buffer != nullptr && ggml_backend_buffer_is_host(w->buffer);
+                if (w->data != nullptr) {
+                    ggml::gaudi::fp8::plane_view pv;
+                    env.fp8_plane_ready = ggml::gaudi::fp8_plane_cached(w, &pv) &&
+                                          pv.n == (uint32_t) w->ne[1] && pv.k == (uint32_t) w->ne[0];
+                }
+            }
+            return ggml::gaudi::moe::mul_mat_id_refusal(op, env) == nullptr;
         }
 
         // D7: elementwise multiply. Claimed for f32, contiguous, and either

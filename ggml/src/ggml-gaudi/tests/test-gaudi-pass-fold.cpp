@@ -520,6 +520,106 @@ TEST(GaudiPassFold, DecodeShapeGraphsDifferentialAndScratchReuse) {
     }
 }
 
+// h1406: L10 content-dependence rule for MoE MUL_MAT_ID. The prepared-pass
+// fold is content-blind (it folds metadata/addresses, never tensor contents),
+// so a graph containing a dispatched MUL_MAT_ID must neither replay nor store
+// a pass: its host-grouped launch list is a function of the ids VALUES.
+// Dense graphs keep their keys (the golden record is untouched) and their
+// store decision.
+TEST(GaudiPassFold, ContentDependentMulMatIdRefusesStoreAndReplay) {
+    using namespace ggml::gaudi;
+
+    // The refusal class is the pinned h1406 value and is distinct from FILL.
+    EXPECT_EQ((int) pass_cache_refused_moe_ids, 5);
+    EXPECT_NE((int) pass_cache_refused_moe_ids, (int) pass_cache_refused_fill);
+    EXPECT_NE((int) pass_cache_refused_moe_ids, (int) pass_cache_refused_holds);
+
+    tensor_pool g(16);
+    ggml_tensor * mat = g.make(GGML_OP_MUL_MAT, GGML_TYPE_F32, 1);
+    ggml_tensor * add = g.make(GGML_OP_ADD, GGML_TYPE_F32, 2);
+    ggml_tensor * ids = g.make(GGML_OP_NONE, GGML_TYPE_I32, 3);
+    ggml_tensor * moe = g.make(GGML_OP_MUL_MAT_ID, GGML_TYPE_F32, 4);
+    moe->src[0] = g.make(GGML_OP_NONE, GGML_TYPE_Q4_0, 5);
+    moe->src[1] = g.make(GGML_OP_NONE, GGML_TYPE_F32, 6);
+    moe->src[2] = ids;
+    ids->data   = g.data.data() + 9 * 64;
+
+    // Dense graph: not content-dependent; the store decision is unchanged and
+    // the golden key is byte-for-byte the pre-h1406 literal.
+    {
+        std::vector<ggml_tensor *> nodes = { mat, add };
+        EXPECT_FALSE(gaudi_pass_graph_content_dependent(nodes.data(), (int) nodes.size()));
+        EXPECT_EQ(gaudi_pass_store_refusal(false, true, false, false, false), 0);
+        EXPECT_EQ(gaudi_pass_store_refusal(false, true, false, true, false),
+                  (int) pass_cache_refused_holds);
+        EXPECT_EQ(gaudi_pass_store_refusal(true, false, false, false, false),
+                  (int) pass_cache_refused_fill);
+        EXPECT_EQ(gaudi_pass_store_refusal(true, true, true, false, false),
+                  (int) pass_cache_refused_fill);
+
+        tensor_pool  gd(8);
+        golden_graph r = make_golden(gd);
+        EXPECT_FALSE(gaudi_pass_graph_content_dependent(gd.nodes.data(), (int) gd.nodes.size()));
+        std::vector<uint64_t> words;
+        const uint64_t h = gaudi_pass_words(gd.nodes.data(), (int) gd.nodes.size(), words);
+        EXPECT_EQ(h, 0x4947e0c212d1ec80ull);
+        EXPECT_EQ(words.size(), 102u);
+        (void) r;
+    }
+
+    // A graph with a dispatched MUL_MAT_ID is content-dependent and refuses
+    // with moe_ids; the refusal wins over a fill/hold refusal.
+    {
+        std::vector<ggml_tensor *> nodes = { mat, moe, add };
+        EXPECT_TRUE(gaudi_pass_graph_content_dependent(nodes.data(), (int) nodes.size()));
+        EXPECT_EQ(gaudi_pass_store_refusal(false, true, false, false, true),
+                  (int) pass_cache_refused_moe_ids);
+        EXPECT_EQ(gaudi_pass_store_refusal(true, false, true, true, true),
+                  (int) pass_cache_refused_moe_ids);
+    }
+
+    // The same graph with skipped/absent MUL_MAT_ID nodes is dense:
+    // a no-COMPUTE node, an empty node, or a metadata VIEW is not dispatched
+    // and must not trigger the rule.
+    {
+        ggml_tensor * nocompute = g.make(GGML_OP_MUL_MAT_ID, GGML_TYPE_F32, 7, /*compute=*/false);
+        ggml_tensor * empty     = g.make(GGML_OP_MUL_MAT_ID, GGML_TYPE_F32, 8);
+        empty->ne[3]            = 0;
+        ggml_tensor * view      = g.make(GGML_OP_VIEW, GGML_TYPE_F32, 9);
+        std::vector<ggml_tensor *> nodes = { mat, nullptr, nocompute, empty, view, add };
+        EXPECT_FALSE(gaudi_pass_graph_content_dependent(nodes.data(), (int) nodes.size()));
+        EXPECT_EQ(gaudi_pass_store_refusal(false, true, false, false, false), 0);
+        EXPECT_FALSE(gaudi_pass_graph_content_dependent(nullptr, 5));
+    }
+
+    // Planted fault: a storage rule not keyed to the op would store the MoE
+    // graph. Mutating the node to MUL_MAT flips the predicate (and the fold's
+    // key, since the op word changes); it must be the op that decides.
+    {
+        std::vector<ggml_tensor *> nodes = { mat, moe, add };
+        const ggml_op saved = moe->op;
+        moe->op             = GGML_OP_MUL_MAT;
+        EXPECT_FALSE(gaudi_pass_graph_content_dependent(nodes.data(), (int) nodes.size()));
+        moe->op = saved;
+        EXPECT_TRUE(gaudi_pass_graph_content_dependent(nodes.data(), (int) nodes.size()));
+    }
+
+    // Why the rule is needed: the fold never reads ids contents, so two
+    // different routing assignments produce the SAME key and the predicate
+    // must refuse the graph regardless.
+    {
+        std::vector<ggml_tensor *> nodes = { mat, moe, add };
+        std::vector<uint64_t> w1, w2;
+        const uint64_t h1 = gaudi_pass_words_fast(nodes.data(), (int) nodes.size(), w1);
+        const int32_t pattern[] = { 7, 7, 7, 7, 7, 7, 7, 7 };
+        std::memcpy(ids->data, pattern, sizeof(pattern));
+        const uint64_t h2 = gaudi_pass_words_fast(nodes.data(), (int) nodes.size(), w2);
+        EXPECT_EQ(h1, h2);
+        EXPECT_EQ(w1, w2);
+        EXPECT_TRUE(gaudi_pass_graph_content_dependent(nodes.data(), (int) nodes.size()));
+    }
+}
+
 // GGML_GAUDI_PASS_KEY_FAST is default ON since h1385: unset, empty and every
 // value except exactly "0" are ON; exactly "0" is OFF.
 #if !defined(_WIN32)

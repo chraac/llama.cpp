@@ -310,6 +310,7 @@ enum pass_cache_refusal {
     pass_cache_refused_midgraph = 2,  // the graph flushed mid-build (several passes)
     pass_cache_refused_caps     = 3,  // the word record exceeds the table's caps
     pass_cache_refused_fill     = 4,  // h1191: FILL=0 bypass — a fill-bearing graph
+    pass_cache_refused_moe_ids  = 5,  // h1406: graph contains a content-dependent MUL_MAT_ID
 };
 
 class launcher {
