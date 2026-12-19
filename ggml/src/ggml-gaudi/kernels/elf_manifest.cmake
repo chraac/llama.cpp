@@ -92,6 +92,11 @@ set(ELF_MANIFEST_ROWS
     # h1364: the repacked-plane (blk128 q/d) -> f16 strip body (kernels/tests/).
     # Same bring-up rung pattern and direct-ELF sim twin, no glue blob.
     "dequant_q4_0_f16_blk128|1|0|-|dequant_q4_0_f16_blk128|-1||||1"
+    # h1398: hoisted-delta A/B variant of the shipped dequant body (kernels/
+    # tests/). Card-only probe, loaded by name from the dequant_q4_0_f16_blk128
+    # or kxn_strip rung (GAUDI_DQ4B_KERNEL / GAUDI_KXN_DQ_KERNEL), no glue blob,
+    # no sim test by design.
+    "dequant_q4_0_f16_blk128_dhoist|1|0|-||-1||||1"
     "flash_attn_ext_f32|1|1|generic|flash_attn_ext_f32|18|ggml_flash_attn_ext_f32_gaudi2|instantiate_flash_attn_ext_f32||1"
     "flash_attn_ext_f32_cephes|0|1|generic|flash_attn_ext_f32|57|ggml_flash_attn_ext_f32_cephes|instantiate_flash_attn_ext_f32|GGML_GAUDI2_KERNEL_FATTN_F32_CEPHES|1"
     "flash_attn_ext_f32_chains2|0|1|generic|flash_attn_ext_f32|59|ggml_flash_attn_ext_f32_chains2|instantiate_flash_attn_ext_f32|GGML_GAUDI2_KERNEL_FATTN_F32_CHAINS2|1"

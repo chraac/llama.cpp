@@ -24,13 +24,19 @@
 // (GGML_GAUDI_Q4_KXN, default AUTO: strips at n_tok >= kKxnAutoMinTok). The
 // knob is three-state:
 //   auto_ — unset, empty or exactly "auto": the strip claim is tried only when
-//           n_tok >= kKxnAutoMinTok (512; the card crossing where strips beat
-//           the resident copy on both 27B shapes); below it the claim refuses
-//           before any side effect and the op falls through to the copy / TPC
-//           path unchanged.
+//           n_tok >= kKxnAutoMinTok (256; h1397e: the card crossing where the
+//           single-strip route beats the resident copy on both 27B shapes —
+//           n=256 790.4 vs 1184.8 and 569.1 vs 649.2 us); below it the claim
+//           refuses before any side effect and the op falls through to the
+//           copy / TPC path unchanged.
 //   off   — exactly "0": the strip claim is never tried.
 //   force — any other non-empty value (e.g. "1", "on"): the strip claim is
 //           tried for every n_tok > 1 (the same-binary A/B control override).
+// GGML_GAUDI_Q4_KXN_STRIP_ROWS overrides the strip width (ops_knobs, read
+// once): 0 / unset / "auto" / "full" is one strip over all n rows (the h1397
+// default: the single strip dominates 4096-row strips at every n_tok and
+// skips the serial pass overhead); a non-zero multiple of 512 splits at that
+// width (4096 restores the legacy 5-strip 27B decomposition).
 // Header-only, pure, no environment reads, so the host tests exercise the exact
 // strip decomposition and the exact guard order the dispatch seam
 // (mme_mul_mat_kxn_claim in gaudi-ops.cpp) runs before any side effect.
@@ -38,11 +44,13 @@
 // The route dequantizes the weight N output rows per strip into a scratch f16
 // plane in the MME `ab` B sense ({rows, K}, dim0 = rows fastest) and runs one
 // serial K=1 strip pass per strip (dequant -> MME -> strip store -> flush):
-//   strip i : row0 = i * 4096, rows = min(4096, n - row0)
+//   full width (strip_rows == 0) : one strip { row0 = 0, rows = n }
+//   strip_width W (multiple of 512): row0 = i * W, rows = min(W, n - row0)
 // Every strip must satisfy rows % 128 == 0 (the dequant body's 128-row vector
 // store) and row0 % 512 == 0 (the blk128 plane's 512-row item base), so n must
-// be a 128-row multiple and the tail (n % 4096) a 128-row multiple. A 27B
-// shape (n = 17408) is 4 x 4096 + 1024.
+// be a 128-row multiple (the single full-M strip is valid on that condition
+// alone; a split tail n % W is then a 128-row multiple as well). A 27B shape
+// (n = 17408) is one 17408-row strip by default, or 4 x 4096 + 1024 at W = 4096.
 
 #pragma once
 
@@ -51,7 +59,10 @@
 
 namespace ggml::gaudi {
 
-inline constexpr uint32_t kKxnAutoMinTok         = 512u;   // AUTO engages the strip route from this n_tok
+inline constexpr uint32_t kKxnAutoMinTok         = 256u;   // AUTO engages the strip route from this n_tok
+// The legacy fixed split width (the h1392-h1396 5-strip 27B decomposition);
+// GGML_GAUDI_Q4_KXN_STRIP_ROWS=4096 selects it. The default is 0 = one
+// full-M strip (kxn_strip_decompose's strip_rows == 0).
 inline constexpr uint32_t kKxnStripRows          = 4096u;
 inline constexpr uint32_t kKxnStripDequantParts  = 24u;  // the dequant body fills all 24 TPCs
 inline constexpr uint32_t kKxnStripScratchASlot  = 20u;  // A f32->f16, {K, n_tok}
@@ -78,18 +89,27 @@ struct kxn_strip {
     uint32_t rows = 0;
 };
 
-// Decompose n output rows into kKxnStripRows strips plus a tail of n % 4096
-// when nonzero. Refused (returns false and leaves `out` empty) unless n > 0,
-// n % 128 == 0, and every strip's rows % 128 == 0 and row0 % 512 == 0.
-inline bool kxn_strip_decompose(uint32_t n, std::vector<kxn_strip> & out) {
+// Decompose n output rows into strips of width `strip_rows` plus a tail of
+// n % strip_rows when nonzero. strip_rows == 0 means NO split: one strip
+// {0, n}. A non-zero strip_rows must be a multiple of 512. Refused (returns
+// false and leaves `out` empty) unless n > 0, n % 128 == 0, and every strip's
+// rows % 128 == 0 and row0 % 512 == 0.
+inline bool kxn_strip_decompose(uint32_t n, uint32_t strip_rows, std::vector<kxn_strip> & out) {
     out.clear();
     if (n == 0 || (n % 128u) != 0) {
+        return false;
+    }
+    if (strip_rows == 0) {
+        out.push_back({ 0u, n });
+        return true;
+    }
+    if ((strip_rows % 512u) != 0) {
         return false;
     }
     uint32_t row0 = 0;
     while (row0 < n) {
         const uint32_t rem  = n - row0;
-        const uint32_t rows = rem > kKxnStripRows ? kKxnStripRows : rem;
+        const uint32_t rows = rem > strip_rows ? strip_rows : rem;
         if ((rows % 128u) != 0 || (row0 % 512u) != 0) {
             out.clear();
             return false;
@@ -134,7 +154,7 @@ inline const char * kxn_refusal_name(kxn_refusal r) {
         case kxn_refusal::knob_off:
             return "knob off";
         case kxn_refusal::n_tok_below_auto:
-            return "n_tok below the auto threshold (512)";
+            return "n_tok below the auto threshold (256)";
         case kxn_refusal::n_tok_le_1:
             return "n_tok <= 1";
         case kxn_refusal::weight_type:

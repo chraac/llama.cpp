@@ -21,6 +21,10 @@
 // GGML_GAUDI_Q4_KXN is the other three-state selector (auto / off / force),
 // kxn_mode in gaudi-kxn-strip.h: unset/empty/"auto" = auto, "0" = off, any
 // other non-empty value = force.
+// GGML_GAUDI_Q4_KXN_STRIP_ROWS is the strip width (uint32_t): unset/empty/
+// "auto"/"full"/"0" = 0 (one strip over all n rows, the h1397 default); a
+// positive decimal multiple of 512 = that strip width (4096 restores the
+// legacy split); anything else warns once and falls back to 0.
 // Strings are the environment's pointers (stable for the process lifetime).
 
 #include "gaudi-d4-kernel-name.h"  // d4_pair_kernel_name, copy_packed_kernel_name, the xd predicates
@@ -143,13 +147,20 @@ class ops_knobs {
     bool             mme_in_pass() const { return mme_in_pass_; }
     // h1392: the Q4_0 multi-token KxN on-the-fly strip route, three-state and
     // DEFAULT AUTO: unset, empty or exactly "auto" is auto_ (strips only when
-    // n_tok >= kKxnAutoMinTok = 512, the card crossing where strips beat the
-    // resident copy on both 27B shapes); exactly "0" is off; any other
-    // non-empty value is force (strips for every n_tok > 1, the A/B control
-    // override). Read once in the constructor; the dispatch seam and the host
-    // tests read only this member. q4_kxn() is the "not off" helper.
+    // n_tok >= kKxnAutoMinTok = 256, the h1397e card crossing where the
+    // single-strip route beats the resident copy on both 27B shapes); exactly
+    // "0" is off; any other non-empty value is force (strips for every
+    // n_tok > 1, the A/B control override). Read once in the constructor; the
+    // dispatch seam and the host tests read only this member. q4_kxn() is the
+    // "not off" helper.
     kxn_mode         q4_kxn_mode() const { return q4_kxn_mode_; }
     bool             q4_kxn() const { return q4_kxn_mode_ != kxn_mode::off; }
+    // h1397: the strip width for the KxN strip route. 0 is one full-M strip
+    // (the default: the single strip dominates 4096-row strips at every
+    // n_tok); a value W > 0 (a multiple of 512) splits the weight rows into
+    // W-row strips (4096 restores the legacy split). Read once in the
+    // constructor; the dispatch seam reads only this member.
+    uint32_t         q4_kxn_strip_rows() const { return q4_kxn_strip_rows_; }
     const char *     gemv_sp_kernel() const { return gemv_sp_kernel_; }
     bool             cpy_packed() const { return cpy_packed_; }
     const char *     fa_kernel() const { return fa_kernel_; }
@@ -343,7 +354,7 @@ class ops_knobs {
         mme_mul_mat_ = not_zero("GGML_GAUDI_MME_MUL_MAT");
         mme_in_pass_ = not_zero("GGML_GAUDI_MME_IN_PASS");
         // h1392: Q4_KXN: three-state, default AUTO. Unset, empty or exactly
-        // "auto" is auto_ (strips only from kKxnAutoMinTok = 512 tokens);
+        // "auto" is auto_ (strips only from kKxnAutoMinTok = 256 tokens);
         // exactly "0" is off; any other non-empty text is force (strips for
         // every n_tok > 1, the A/B override). Read through knob_getenv once,
         // so the `[gaudi-knobs]` line lists the knob and the raw value.
@@ -353,6 +364,10 @@ class ops_knobs {
                            : std::strcmp(v, "0") == 0                                   ? kxn_mode::off
                                                                                         : kxn_mode::force;
         }
+        // h1397: Q4_KXN_STRIP_ROWS: unset/empty/"auto"/"full"/"0" is 0 (one
+        // full-M strip, the default); a positive decimal multiple of 512 is
+        // that strip width; anything else warns once and falls back to 0.
+        q4_kxn_strip_rows_ = kxn_strip_rows_from(str("GGML_GAUDI_Q4_KXN_STRIP_ROWS"));
         gemv_sp_kernel_ = str("GGML_GAUDI_GEMV_SP_KERNEL");
         {
             const char * v = str("GGML_GAUDI_FA_KERNEL");
@@ -385,8 +400,37 @@ class ops_knobs {
         }
     }
 
-    // The GDN kernel name's row decomposition (see the GDN dispatch comment).
-    // h1390: the GDN timing/ablation probe variants were retired; the live
+    // h1397: the GGML_GAUDI_Q4_KXN_STRIP_ROWS value (see the header comment).
+    // Read once in the constructor; the warning also fires there (reset()
+    // re-reads, test-only).
+    static uint32_t kxn_strip_rows_from(const char * v) {
+        if (v == nullptr || v[0] == '\0' || std::strcmp(v, "auto") == 0 || std::strcmp(v, "full") == 0) {
+            return 0u;
+        }
+        bool digits = true;
+        for (const char * p = v; *p != '\0'; ++p) {
+            if (*p < '0' || *p > '9') {
+                digits = false;
+                break;
+            }
+        }
+        unsigned long long val = 0;
+        if (digits) {
+            char * end = nullptr;
+            val        = std::strtoull(v, &end, 10);
+            if (end == nullptr || *end != '\0') {
+                digits = false;
+            }
+        }
+        if (!digits || val > 0xFFFFFFFFull || (val != 0 && (val % 512ull) != 0)) {
+            GGML_LOG_WARN("ggml-gaudi: kxn: GGML_GAUDI_Q4_KXN_STRIP_ROWS=\"%s\" is not a multiple of "
+                          "512 (or full/auto/0); falling back to one full-M strip\n", v);
+            return 0u;
+        }
+        return (uint32_t) val;
+    }
+
+    // The GDN kernel name's row decomposition (see the GDN dispatch comment).    // h1390: the GDN timing/ablation probe variants were retired; the live
     // names are the shipped body, the fused body, the unroll-8 body (8 blocks)
     // and rb16.
     static uint32_t gdn_row_blocks_from(const char * gdn_env) {
@@ -471,6 +515,7 @@ class ops_knobs {
     bool             mme_mul_mat_          = true;
     bool             mme_in_pass_          = true;
     kxn_mode         q4_kxn_mode_         = kxn_mode::auto_;
+    uint32_t         q4_kxn_strip_rows_   = 0u;
     const char *     gemv_sp_kernel_       = nullptr;
     bool             cpy_packed_           = true;
     const char *     fa_kernel_            = "ggml_flash_attn_ext_f32_chains2";

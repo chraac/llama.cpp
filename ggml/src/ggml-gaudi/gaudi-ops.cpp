@@ -3878,7 +3878,7 @@ static bool kxn_blk128_planes(const ggml_tensor * w, uint32_t n, uint32_t k, uin
 // h1392 Item 1 — the Q4_0 multi-token KxN on-the-fly strip claim, a sibling of
 // mme_mul_mat_claim tried BEFORE it when GGML_GAUDI_Q4_KXN permits (three-state
 // kxn_mode in gaudi-kxn-strip.h: default AUTO tries the strips only when
-// n_tok >= kKxnAutoMinTok = 512, exact "0" is off, any other value forces for
+// n_tok >= kKxnAutoMinTok = 256, exact "0" is off, any other value forces for
 // all n_tok > 1). It dequantizes the weight N output rows per strip into one
 // scratch f16 plane (the MME `ab` B sense) and runs a serial strip-per-pass
 // program (dequant -> MME -> strip store -> flush) exactly as the card-proven
@@ -3888,6 +3888,9 @@ static bool kxn_blk128_planes(const ggml_tensor * w, uint32_t n, uint32_t k, uin
 //            (parts_hint 24) into slot B, prepare + queue the fenced `ab` MME
 //            (0x400), arm the widen fence, launch the strided strip store
 //            (ggml_cast_f16_to_f32, row0-aware), flush the strip's pass.
+// The strip width comes from GGML_GAUDI_Q4_KXN_STRIP_ROWS (ops_knobs, read
+// once): 0 is one full-M strip (the h1397 default), a multiple of 512 splits
+// at that width.
 // Every guard is checked through kxn_claim_guards BEFORE any side effect
 // (scratch slot, flush, cast, submit); a refusal falls through unchanged.
 bool mme_mul_mat_kxn_claim(ggml::gaudi::launcher & l,
@@ -3904,6 +3907,9 @@ bool mme_mul_mat_kxn_claim(ggml::gaudi::launcher & l,
     if (mode == kxn_mode::off) {
         return false;
     }
+    // h1397: the strip width knob, read once in the ops_knobs constructor (0
+    // = one full-M strip, the default; a multiple of 512 = fixed-width split).
+    const uint32_t strip_width = ops_knobs::instance().q4_kxn_strip_rows();
     const bool trace = ops_knobs::instance().claim_trace();
     const bool dt_bf16 = mme_seam_is_bf16(mme_seam_dt(), w->type);
     const ggml_tensor * x = dst->src[1];
@@ -3931,7 +3937,7 @@ bool mme_mul_mat_kxn_claim(ggml::gaudi::launcher & l,
     // passed. Every phase is pure — no side effect before the guard is ok.
     kxn_refusal gr = kxn_claim_guards(g);
     if (gr == kxn_refusal::ok) {
-        g.strips_valid   = kxn_strip_decompose(n, strips);
+        g.strips_valid   = kxn_strip_decompose(n, strip_width, strips);
         g.worth_it       = mme::mme_weight_worth_it(n, k, n_tok);
         g.mme_mul_mat    = ops_knobs::instance().mme_mul_mat();
         g.mme_in_pass    = ops_knobs::instance().mme_in_pass();
@@ -3989,9 +3995,9 @@ bool mme_mul_mat_kxn_claim(ggml::gaudi::launcher & l,
     }
     if (trace) {
         GGML_LOG_INFO(
-            "ggml-gaudi: mme-mulmat seam: strip claim %s strips %u strip_n %u (N=%u K=%u n_tok=%u, "
-            "Q4_0 weight %s, blk128 q 0x%llx d 0x%llx)\n",
-            dst->name, (uint32_t) strips.size(), kKxnStripRows, n, k, n_tok, w->name,
+            "ggml-gaudi: mme-mulmat seam: strip claim %s strips %u strip_width %u max_rows %u (N=%u K=%u "
+            "n_tok=%u, Q4_0 weight %s, blk128 q 0x%llx d 0x%llx)\n",
+            dst->name, (uint32_t) strips.size(), strip_width, max_rows, n, k, n_tok, w->name,
             (unsigned long long) q_va, (unsigned long long) d_va);
     }
     // A: cast the f32 activation once, its own pass flushed before the loop
@@ -4104,7 +4110,7 @@ static bool gaudi_compute_mul_mat(ggml::gaudi::launcher &             l,
     // When it engages it owns the op (returns handled), else the shipped TPC
     // GEMV/GEMM path below runs unchanged.
     // h1392: the Q4_0 multi-token KxN strip route is tried FIRST, when its
-    // three-state knob permits (default AUTO: n_tok >= kKxnAutoMinTok = 512;
+    // three-state knob permits (default AUTO: n_tok >= kKxnAutoMinTok = 256;
     // "0" off; any other value force for all n_tok > 1), so one binary A/Bs
     // strips / resident copy / TPC. An auto threshold refusal or any other
     // guard refusal happens before side effects and falls through to the copy

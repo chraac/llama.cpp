@@ -23,14 +23,18 @@
 // test-gaudi-kxn-strip.cpp — h1392 Item 1: host-side pins for the Q4_0
 // multi-token KxN strip route (GGML_GAUDI_Q4_KXN).
 //
-//   1. the strip decomposition: 17408 -> 4 x 4096 + 1024, 5120 -> 4096 + 1024,
-//      1024 -> 1024, and a non-128-multiple n refused;
+//   1. the strip decomposition: width 0 -> one full-M strip (17408 -> 17408),
+//      width 4096 -> 4 x 4096 + 1024, 5120 -> 4096 + 1024, 1024 -> 1024;
+//      split widths 8704 / 2560 -> two equal strips; a non-128-multiple n or
+//      a non-512-multiple width refused;
 //   2. the exact guard order (kxn_claim_guards): one flag off at a time maps to
 //      its named refusal, earlier guards win when several are false;
 //   3. the knob is three-state and read ONCE in the ops_knobs constructor:
 //      unset / empty / "auto" = AUTO (strips only at n_tok >= kKxnAutoMinTok),
 //      exact "0" = OFF, any other non-empty value = FORCE (a raw env change
-//      behind the table is invisible until reset());
+//      behind the table is invisible until reset()); plus the strip-width knob
+//      GGML_GAUDI_Q4_KXN_STRIP_ROWS (default/full/0 -> 0, a multiple of 512 ->
+//      that width, anything else warns and falls back to 0);
 //   4. the production seam (mme_mul_mat_kxn_claim) on a recording launcher:
 //      every guard refusal returns false with zero scratch / flush / cast /
 //      launch / synchronize side effects (the falsifier in the h1392 plan).
@@ -48,6 +52,7 @@
 #include <gtest/gtest.h>
 
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <vector>
 
@@ -201,7 +206,14 @@ kxn_guard_inputs base_guards() {
 // 1. Strip decomposition.
 TEST(GaudiKxnStrip, Decompose27BAndSmallShapes) {
     std::vector<kxn_strip> s;
-    ASSERT_TRUE(kxn_strip_decompose(17408, s));
+    // Default width 0: one strip over all M rows (h1397 single-strip route).
+    ASSERT_TRUE(kxn_strip_decompose(17408, 0, s));
+    ASSERT_EQ(s.size(), 1u);
+    EXPECT_EQ(s[0].row0, 0u);
+    EXPECT_EQ(s[0].rows, 17408u);
+
+    // Width 4096 restores the legacy 5-strip decomposition.
+    ASSERT_TRUE(kxn_strip_decompose(17408, 4096, s));
     ASSERT_EQ(s.size(), 5u);
     EXPECT_EQ(s[0].row0, 0u);
     EXPECT_EQ(s[0].rows, 4096u);
@@ -214,44 +226,79 @@ TEST(GaudiKxnStrip, Decompose27BAndSmallShapes) {
     EXPECT_EQ(s[4].row0, 16384u);
     EXPECT_EQ(s[4].rows, 1024u);
 
-    ASSERT_TRUE(kxn_strip_decompose(5120, s));
+    // Two equal strips: 17408 / 2 = 8704 and 5120 / 2 = 2560.
+    ASSERT_TRUE(kxn_strip_decompose(17408, 8704, s));
+    ASSERT_EQ(s.size(), 2u);
+    EXPECT_EQ(s[0].row0, 0u);
+    EXPECT_EQ(s[0].rows, 8704u);
+    EXPECT_EQ(s[1].row0, 8704u);
+    EXPECT_EQ(s[1].rows, 8704u);
+
+    ASSERT_TRUE(kxn_strip_decompose(5120, 2560, s));
+    ASSERT_EQ(s.size(), 2u);
+    EXPECT_EQ(s[0].row0, 0u);
+    EXPECT_EQ(s[0].rows, 2560u);
+    EXPECT_EQ(s[1].row0, 2560u);
+    EXPECT_EQ(s[1].rows, 2560u);
+
+    ASSERT_TRUE(kxn_strip_decompose(5120, 4096, s));
     ASSERT_EQ(s.size(), 2u);
     EXPECT_EQ(s[0].row0, 0u);
     EXPECT_EQ(s[0].rows, 4096u);
     EXPECT_EQ(s[1].row0, 4096u);
     EXPECT_EQ(s[1].rows, 1024u);
 
-    ASSERT_TRUE(kxn_strip_decompose(1024, s));
+    ASSERT_TRUE(kxn_strip_decompose(1024, 0, s));
     ASSERT_EQ(s.size(), 1u);
     EXPECT_EQ(s[0].row0, 0u);
     EXPECT_EQ(s[0].rows, 1024u);
 
-    ASSERT_TRUE(kxn_strip_decompose(4096, s));
+    ASSERT_TRUE(kxn_strip_decompose(1024, 4096, s));
+    ASSERT_EQ(s.size(), 1u);
+    EXPECT_EQ(s[0].row0, 0u);
+    EXPECT_EQ(s[0].rows, 1024u);
+
+    ASSERT_TRUE(kxn_strip_decompose(4096, 4096, s));
     ASSERT_EQ(s.size(), 1u);
     EXPECT_EQ(s[0].rows, 4096u);
 
-    ASSERT_TRUE(kxn_strip_decompose(4224, s));
+    ASSERT_TRUE(kxn_strip_decompose(4224, 4096, s));
     ASSERT_EQ(s.size(), 2u);
     EXPECT_EQ(s[0].rows, 4096u);
     EXPECT_EQ(s[1].row0, 4096u);
     EXPECT_EQ(s[1].rows, 128u);
 
     // 640 rows: a single valid 128-multiple strip at row0 = 0.
-    ASSERT_TRUE(kxn_strip_decompose(640, s));
+    ASSERT_TRUE(kxn_strip_decompose(640, 0, s));
+    ASSERT_EQ(s.size(), 1u);
+    EXPECT_EQ(s[0].rows, 640u);
+    ASSERT_TRUE(kxn_strip_decompose(640, 4096, s));
     ASSERT_EQ(s.size(), 1u);
     EXPECT_EQ(s[0].rows, 640u);
 }
 
-TEST(GaudiKxnStrip, DecomposeRefusesNon128Rows) {
+TEST(GaudiKxnStrip, DecomposeRefusesBadRowsOrWidth) {
     std::vector<kxn_strip> s;
     s.push_back({ 1, 2 });  // sentinel: refusal must clear the output
-    EXPECT_FALSE(kxn_strip_decompose(0, s));
+    EXPECT_FALSE(kxn_strip_decompose(0, 0, s));
     EXPECT_TRUE(s.empty());
-    EXPECT_FALSE(kxn_strip_decompose(4160, s));  // 4096 + 64: tail % 128 != 0
+    EXPECT_FALSE(kxn_strip_decompose(0, 4096, s));
     EXPECT_TRUE(s.empty());
-    EXPECT_FALSE(kxn_strip_decompose(100, s));
-    EXPECT_FALSE(kxn_strip_decompose(127, s));
+    // 4096 + 64: tail % 128 != 0
+    EXPECT_FALSE(kxn_strip_decompose(4160, 4096, s));
     EXPECT_TRUE(s.empty());
+    EXPECT_FALSE(kxn_strip_decompose(100, 0, s));
+    EXPECT_FALSE(kxn_strip_decompose(127, 0, s));
+    EXPECT_FALSE(kxn_strip_decompose(127, 4096, s));
+    EXPECT_TRUE(s.empty());
+
+    // A nonzero width must be a multiple of 512 (the blk128 plane's item base).
+    s.push_back({ 1, 2 });
+    for (uint32_t w : { 1u, 128u, 256u, 1000u, 4097u, 8703u }) {
+        EXPECT_FALSE(kxn_strip_decompose(17408, w, s)) << "width " << w << " must be refused";
+        EXPECT_TRUE(s.empty()) << "width " << w << " must clear the output";
+        s.push_back({ 1, 2 });
+    }
 }
 
 // 2. Guard order, one flag off at a time.
@@ -270,7 +317,7 @@ TEST(GaudiKxnStrip, GuardFunctionRefusesEachGuardByName) {
     };
     const std::vector<one_off> cases = {
         { with([](kxn_guard_inputs & g) { g.mode = kxn_mode::off; }), kxn_refusal::knob_off },
-        { with([](kxn_guard_inputs & g) { g.mode = kxn_mode::auto_; g.n_tok = 256; }),
+        { with([](kxn_guard_inputs & g) { g.mode = kxn_mode::auto_; g.n_tok = 255; }),
           kxn_refusal::n_tok_below_auto },
         { with([](kxn_guard_inputs & g) { g.n_tok = 1; }), kxn_refusal::n_tok_le_1 },
         { with([](kxn_guard_inputs & g) { g.weight_q4_0 = false; }), kxn_refusal::weight_type },
@@ -318,7 +365,7 @@ TEST(GaudiKxnStrip, GuardFunctionRefusesEachGuardByName) {
     {
         kxn_guard_inputs g = base;
         g.mode = kxn_mode::auto_;
-        g.n_tok = 256;
+        g.n_tok = 255;
         g.weight_q4_0 = false;
         EXPECT_EQ(kxn_claim_guards(g), kxn_refusal::n_tok_below_auto);
     }
@@ -371,13 +418,49 @@ TEST(GaudiKxnStrip, KnobThreeStateAutoDefaultAndReadOnce) {
     EXPECT_EQ(ops_knobs::instance().q4_kxn_mode(), kxn_mode::auto_);
 }
 
+// 3c. Strip-width knob: default / full / auto / 0 -> 0 (one full-M strip); a
+// positive decimal multiple of 512 -> that width; anything else warns once and
+// falls back to 0. Read once in the constructor like every other knob.
+TEST(GaudiKxnStrip, KnobStripRowsDefaultAndParse) {
+    const char * name = "GGML_GAUDI_Q4_KXN_STRIP_ROWS";
+    env_writer::unsetenv(name);
+    EXPECT_EQ(ops_knobs::instance().q4_kxn_strip_rows(), 0u) << "unset must be one full-M strip";
+
+    for (const char * v : { "", "auto", "full", "0", "00" }) {
+        env_writer::setenv(name, v, 1);
+        EXPECT_EQ(ops_knobs::instance().q4_kxn_strip_rows(), 0u) << "\"" << v << "\" must be full-M";
+    }
+    for (const char * v : { "512", "2560", "4096", "8704", "17408" }) {
+        env_writer::setenv(name, v, 1);
+        EXPECT_EQ(ops_knobs::instance().q4_kxn_strip_rows(), (uint32_t) std::strtoul(v, nullptr, 10))
+            << "\"" << v << "\" must be a valid strip width";
+    }
+    for (const char * v : { "1", "100", "128", "256", "1000", "4097", "abc", "4096x", "0x1000", "-512", "4294967296" }) {
+        env_writer::setenv(name, v, 1);
+        EXPECT_EQ(ops_knobs::instance().q4_kxn_strip_rows(), 0u)
+            << "\"" << v << "\" must warn and fall back to one full-M strip";
+    }
+
+    // Read once: a raw env change behind the knob table does not move the value.
+    env_writer::setenv(name, "4096", 1);
+    ASSERT_EQ(ops_knobs::instance().q4_kxn_strip_rows(), 4096u);
+    raw_env::set(name, "512");
+    EXPECT_EQ(ops_knobs::instance().q4_kxn_strip_rows(), 4096u)
+        << "the strip width must be a constructor read, not a per-dispatch env lookup";
+    ops_knobs::instance().reset();
+    EXPECT_EQ(ops_knobs::instance().q4_kxn_strip_rows(), 512u);
+    env_writer::unsetenv(name);
+    EXPECT_EQ(ops_knobs::instance().q4_kxn_strip_rows(), 0u);
+}
+
 // 3b. Guard behavior by mode: AUTO refuses below the threshold and accepts at
 // and above it; FORCE accepts n_tok = 2; OFF refuses any n_tok.
 TEST(GaudiKxnStrip, GuardAutoThresholdAndForceModes) {
     kxn_guard_inputs g = base_guards();
 
+    EXPECT_EQ(kKxnAutoMinTok, 256u);
     g.mode  = kxn_mode::auto_;
-    g.n_tok = 256;
+    g.n_tok = 255;
     EXPECT_EQ(kxn_claim_guards(g), kxn_refusal::n_tok_below_auto);
     g.n_tok = kKxnAutoMinTok - 1u;
     EXPECT_EQ(kxn_claim_guards(g), kxn_refusal::n_tok_below_auto);
@@ -401,6 +484,7 @@ TEST(GaudiKxnStrip, GuardAutoThresholdAndForceModes) {
 // effect on the launcher (and therefore no scratch slot, flush, cast, submit).
 TEST(GaudiKxnStrip, ClaimRefusalsLeaveNoSideEffects) {
     const char * kxn = "GGML_GAUDI_Q4_KXN";
+    env_writer::unsetenv("GGML_GAUDI_Q4_KXN_STRIP_ROWS");
     env_writer::unsetenv("GGML_GAUDI_MME_DT");
     env_writer::unsetenv("GGML_GAUDI_MME_MUL_MAT");
     env_writer::unsetenv("GGML_GAUDI_MME_IN_PASS");
@@ -421,13 +505,13 @@ TEST(GaudiKxnStrip, ClaimRefusalsLeaveNoSideEffects) {
         recording_launcher l;
         expect_refused_quietly(t, l, 4096, 5120, 2, "knob off");
     }
-    // default AUTO below the threshold (n_tok < 512): refuses quietly so the
+    // default AUTO below the threshold (n_tok < 256): refuses quietly so the
     // op falls through to the copy claim / TPC path unchanged
     {
         env_writer::unsetenv(kxn);
-        kxn_tensors t(GGML_TYPE_Q4_0, 4096, 5120, 256);
+        kxn_tensors t(GGML_TYPE_Q4_0, 4096, 5120, 255);
         recording_launcher l;
-        expect_refused_quietly(t, l, 4096, 5120, 256, "auto below threshold");
+        expect_refused_quietly(t, l, 4096, 5120, 255, "auto below threshold");
     }
     // FORCE ("1") lets the n_tok = 2 cases reach every later guard
     env_writer::setenv(kxn, "1", 1);

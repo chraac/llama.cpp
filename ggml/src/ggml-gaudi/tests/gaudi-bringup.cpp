@@ -28221,10 +28221,16 @@ static void dq4b_repack_blk128(const uint8_t * src, uint32_t k, uint32_t n, uint
 int rung_dequant_q4_0_f16_blk128() {
     const uint32_t runs = gemv_env_u32("GAUDI_DQ4B_RUNS", 10);
     const uint32_t warm = gemv_env_u32("GAUDI_DQ4B_WARMUP", 3);
+    // h1398: dequant kernel ELF name selector for the A/B (rung-only).
+    const char * dq_kernel_v = getenv("GAUDI_DQ4B_KERNEL");
+    const char * dq_kernel   = (dq_kernel_v != nullptr && dq_kernel_v[0] != '\0')
+                                   ? dq_kernel_v
+                                   : "dequant_q4_0_f16_blk128";
     if (runs == 0) {
         printf("[DQ4B FAIL] runs=0\n");
         return 1;
     }
+    printf("[DQ4B KERNEL] %s\n", dq_kernel);
 
     const int fd = open_device_retry();
     if (fd < 0) { printf("[DQ4B FAIL] open\n"); return 1; }
@@ -28313,7 +28319,7 @@ int rung_dequant_q4_0_f16_blk128() {
         }
 
         gaudi_launch_desc d = {};
-        d.kernel_name    = "dequant_q4_0_f16_blk128";
+        d.kernel_name    = dq_kernel;
         d.index_space[0] = (rows / 128) * B;
         d.n_inputs       = 2;
         d.n_outputs      = 1;
@@ -29572,6 +29578,10 @@ int rung_mme2() {
 //   GAUDI_KXN_MODE    all | serial | db (default all)
 //   GAUDI_KXN_DB      cumulative | disjoint (default cumulative; db arm chain)
 //   GAUDI_KXN_PLANT   0/off or 1 (default off; negative plant, db cumulative)
+//   GAUDI_KXN_STRIP_ROWS  rows per strip (default 4096; a multiple of 512 in
+//                       512..N; the tail is N % rows). db pairs consecutive
+//                       strips, so an even strip count has no K=1 tail.
+//   GAUDI_KXN_N / _K  shape (default 17408 / 5120; N % 512 == 0, K % 32 == 0)
 // Card-only: needs the scal pass and the launcher's batch mode (set below).
 // ---------------------------------------------------------------------------
 struct kxn_strip_case {
@@ -29842,6 +29852,11 @@ int rung_kxn_strip() {
     const bool db_ok         = db_cumulative || db_mode == "disjoint";
     const char * plant_v     = getenv("GAUDI_KXN_PLANT");
     const bool   plant_on    = plant_v != nullptr && plant_v[0] != '\0' && strcmp(plant_v, "0") != 0;
+    // h1398: dequant kernel ELF name selector for the strip A/B (rung-only).
+    const char * dq_kernel_v = getenv("GAUDI_KXN_DQ_KERNEL");
+    const std::string dq_kernel = (dq_kernel_v != nullptr && dq_kernel_v[0] != '\0')
+                                      ? std::string(dq_kernel_v)
+                                      : std::string("dequant_q4_0_f16_blk128");
     if (runs == 0 || ntok_list.empty() || (!do_serial && !do_db) || !db_ok) {
         printf("[KXN FAIL] bad env: runs=%u ntok='%s' mode='%s' db='%s' (need runs>0, a comma list of n_tok in "
                "1..4096, mode all|serial|db, db cumulative|disjoint)\n",
@@ -29850,20 +29865,50 @@ int rung_kxn_strip() {
         return 1;
     }
     printf("[KXN DB] mode=%s plant=%d\n", db_mode.c_str(), plant_on ? 1 : 0);
+    printf("[KXN KERNEL] dequant=%s\n", dq_kernel.c_str());
     if (on_stub()) {
         printf("[KXN SKIP] card-only rung: the stub has no scal-ccb transport\n");
         return 1;
     }
 
-    constexpr uint32_t K          = 5120u;
-    constexpr uint32_t N          = 17408u;
-    constexpr uint32_t B          = K / 32u;
+    // h1397: shape is a rung parameter (defaults the 17408x5120 27B shape) so
+    // the same sweep runs on the other 27B shape (GAUDI_KXN_N=5120
+    // GAUDI_KXN_K=17408: M=5120, K=17408).
+    const uint32_t K = gemv_env_u32("GAUDI_KXN_K", 5120u);
+    const uint32_t N = gemv_env_u32("GAUDI_KXN_N", 17408u);
+    if (K == 0 || (K % 32u) != 0 || N == 0 || (N % 512u) != 0) {
+        printf("[KXN FAIL] bad shape N=%u K=%u: need K %% 32 == 0 and N %% 512 == 0\n", N, K);
+        return 1;
+    }
+    const uint32_t B = K / 32u;
     constexpr uint32_t guard_pre  = 256u;
     constexpr uint32_t guard_post = 1024u;
-    static const kxn_strip_case strips[] = {
-        { 0, 4096 }, { 4096, 4096 }, { 8192, 4096 }, { 12288, 4096 }, { 16384, 1024 },
-    };
-    constexpr uint32_t n_strips = (uint32_t) (sizeof(strips) / sizeof(strips[0]));
+    // h1397 sweep: strip width is a rung parameter (default 4096, the shipped
+    // kKxnStripRows). row0 % 512 == 0 (the blk128 512-row item base) and
+    // rows % 128 == 0 (the dequant body's 128-row vector store) require a
+    // 512-multiple width; the scratch slots are sized for the 4096 maximum.
+    const uint32_t strip_rows = gemv_env_u32("GAUDI_KXN_STRIP_ROWS", 4096u);
+    std::vector<kxn_strip_case> strips;
+    if (strip_rows == 0 || (strip_rows % 512u) != 0 || strip_rows > N) {
+        printf("[KXN FAIL] GAUDI_KXN_STRIP_ROWS=%u: need a multiple of 512 in 512..%u\n", strip_rows, N);
+        return 1;
+    }
+    for (uint32_t r0 = 0; r0 < N;) {
+        const uint32_t rows = (N - r0) > strip_rows ? strip_rows : (N - r0);
+        if ((rows % 128u) != 0 || (r0 % 512u) != 0) {
+            printf("[KXN FAIL] bad strip geometry r0=%u rows=%u\n", r0, rows);
+            return 1;
+        }
+        strips.push_back({ r0, rows });
+        r0 += rows;
+    }
+    const uint32_t n_strips = (uint32_t) strips.size();
+    uint32_t       max_strip_rows = 0;
+    for (const kxn_strip_case & sc : strips) {
+        max_strip_rows = std::max(max_strip_rows, sc.rows);
+    }
+    printf("[KXN STRIP] strip_rows=%u strips=%u (tail=%u) N=%u K=%u\n", strip_rows, n_strips, strips.back().rows, N,
+           K);
 
     // ---- card-free program plans (pure builder) -----------------------------
     {
@@ -30005,8 +30050,8 @@ int rung_kxn_strip() {
     }
     const size_t q_bytes       = (size_t) (N / 512u) * B * 8192u;
     const size_t d_bytes       = (size_t) N * B * 2u;
-    const size_t b_bytes       = (size_t) 4096u * K * 2u;
-    const size_t c_bytes_max   = (size_t) 4096u * max_n_tok * 2u;
+    const size_t b_bytes       = (size_t) max_strip_rows * K * 2u;
+    const size_t c_bytes_max   = (size_t) max_strip_rows * max_n_tok * 2u;
     const size_t dst_plane_max = (size_t) N * max_n_tok * 4u;
     const size_t dst_alloc_max = guard_pre + dst_plane_max + guard_post;
     const size_t a16_bytes_max = (size_t) K * max_n_tok * 2u;
@@ -30100,7 +30145,7 @@ int rung_kxn_strip() {
 
     auto dq_desc = [&](uint32_t row0, uint32_t rows, uint64_t b_va) -> gaudi_launch_desc {
         gaudi_launch_desc d = {};
-        d.kernel_name       = "dequant_q4_0_f16_blk128";
+        d.kernel_name       = dq_kernel.c_str();
         d.index_space[0]    = (rows / 128u) * B;
         d.index_space[1]    = 0;
         d.n_inputs          = 2;
@@ -30524,26 +30569,24 @@ int rung_kxn_strip() {
             return true;
         };
         auto run_db = [&](bool plant) -> bool {
-            if (!db_pair_pass(strips[0], strips[1], plant)) {
-                return false;
+            uint32_t i = 0;
+            for (; i + 1u < n_strips; i += 2u) {
+                if (!db_pair_pass(strips[i], strips[i + 1u], plant)) {
+                    return false;
+                }
+                if (l->flush_pass() != 0) {
+                    kxn_err = "db pair flush refused";
+                    return false;
+                }
             }
-            if (l->flush_pass() != 0) {
-                kxn_err = "db pair 0 flush refused";
-                return false;
-            }
-            if (!db_pair_pass(strips[2], strips[3], plant)) {
-                return false;
-            }
-            if (l->flush_pass() != 0) {
-                kxn_err = "db pair 1 flush refused";
-                return false;
-            }
-            if (!one_strip_pass(strips[4], b0_va, c0_va)) {
-                return false;
-            }
-            if (gaudi_launcher_strip_per_pass_flush(*l) != 0) {
-                kxn_err = "db tail flush refused";
-                return false;
+            if (i < n_strips) {
+                if (!one_strip_pass(strips[i], b0_va, c0_va)) {
+                    return false;
+                }
+                if (gaudi_launcher_strip_per_pass_flush(*l) != 0) {
+                    kxn_err = "db tail flush refused";
+                    return false;
+                }
             }
             if (l->synchronize() != 0) {
                 kxn_err = "synchronize failed";
@@ -30811,8 +30854,8 @@ int rung_kxn_strip() {
         if (do_serial) {
             if (serial_timed) {
                 printf("[KXN PERF] n_tok=%u serial_strips: median %.1f us (min %.1f max %.1f) over %u runs "
-                       "(5 strips, 5 K=1 passes)\n",
-                       n_tok, serial_med, serial_min, serial_max, runs);
+                       "(%u strips, %u K=1 passes, strip_rows=%u)\n",
+                       n_tok, serial_med, serial_min, serial_max, runs, n_strips, n_strips, strip_rows);
             } else {
                 printf("[KXN PERF] n_tok=%u serial_strips: n/a (arm %s)\n", n_tok,
                        serial_ok ? "timing failed" : "failed");
@@ -30821,8 +30864,9 @@ int rung_kxn_strip() {
         if (do_db) {
             if (db_timed) {
                 printf("[KXN PERF] n_tok=%u db_k2: median %.1f us (min %.1f max %.1f) over %u runs "
-                       "(5 strips, 2 K=2 passes + 1 K=1 tail)\n",
-                       n_tok, db_med, db_min, db_max, runs);
+                       "(%u strips, %u K=2 passes + %u K=1 tail, strip_rows=%u)\n",
+                       n_tok, db_med, db_min, db_max, runs, n_strips, n_strips / 2u, n_strips % 2u,
+                       strip_rows);
             } else {
                 printf("[KXN PERF] n_tok=%u db_k2: n/a (arm %s)\n", n_tok, db_ok ? "timing failed" : "failed");
             }
