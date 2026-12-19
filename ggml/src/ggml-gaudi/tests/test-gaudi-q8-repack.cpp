@@ -14,6 +14,7 @@
 // or interleaving w_d too).
 
 #include "gaudi-ops.h"
+#include "gaudi-moe-id.h"
 
 #include "ggml.h"
 
@@ -714,3 +715,131 @@ TEST(GaudiIQ4XSRepack, DecodeShape) { check_repack_iq4_xs(1024, 4096); }
 TEST(GaudiIQ4XSRepack, PaddedTail) { check_repack_iq4_xs(256, 300); }
 TEST(GaudiIQ4XSRepack, SingleRow) { check_repack_iq4_xs(256, 1); }
 TEST(GaudiIQ4XSRepack, NonMultipleOfSuperBlockRows) { check_repack_iq4_xs(768, 40); }
+// ---------------------------------------------------------------------------
+// h1408 Item 0: per-expert repack of a 3-D quantized expert weight.
+// The expert e slice (offset e*expert_stride, where expert_stride is the
+// tensor's nb[2] and may carry m_v padding) must repack byte-identically to
+// the dense 2-D repack of that slice; a wrong expert index / ignored m_v
+// padding must differ (plants).
+// ---------------------------------------------------------------------------
+namespace {
+
+std::vector<uint8_t> bytes_fixture(size_t nbytes, uint32_t seed) {
+    std::vector<uint8_t> b(nbytes);
+    uint32_t             x = seed * 2654435761u + 0x9E3779B9u;
+    for (size_t i = 0; i < nbytes; ++i) {
+        x = x * 1664525u + 1013904223u;
+        b[i] = (uint8_t) (x >> 16);
+    }
+    return b;
+}
+
+bool repack_2d_direct(ggml_type t, const uint8_t * slice, uint32_t k, uint32_t n, uint32_t n_pad,
+                      std::vector<uint8_t> & wq, std::vector<uint8_t> & wd, std::vector<uint8_t> & wm) {
+    ggml::gaudi::moe::expert_repack_spec spec;
+    if (!ggml::gaudi::moe::expert_repack_spec_of(t, k, n, &spec) || spec.n_pad != n_pad) {
+        return false;
+    }
+    wq.assign(spec.wq_bytes, 0);
+    wd.assign(spec.wd_bytes, 0);
+    wm.assign(spec.wm_bytes, 0);
+    switch (t) {
+        case GGML_TYPE_Q8_0:
+            ggml::gaudi::q8_0_repack_host(slice, k, n, n_pad, reinterpret_cast<int8_t *>(wq.data()),
+                                          reinterpret_cast<uint16_t *>(wd.data()));
+            break;
+        case GGML_TYPE_Q4_0:
+            ggml::gaudi::q4_0_repack_host(slice, k, n, n_pad, wq.data(),
+                                          reinterpret_cast<uint16_t *>(wd.data()));
+            break;
+        case GGML_TYPE_Q6_K:
+            ggml::gaudi::q6_k_repack_host(slice, k, n, n_pad, reinterpret_cast<int8_t *>(wq.data()),
+                                          reinterpret_cast<uint16_t *>(wd.data()));
+            break;
+        case GGML_TYPE_Q4_K:
+            ggml::gaudi::q4_k_repack_host(slice, k, n, n_pad, wq.data(),
+                                          reinterpret_cast<uint16_t *>(wd.data()),
+                                          reinterpret_cast<uint16_t *>(wm.data()));
+            break;
+        case GGML_TYPE_Q5_K:
+            ggml::gaudi::q5_k_repack_host(slice, k, n, n_pad, wq.data(),
+                                          reinterpret_cast<uint16_t *>(wd.data()),
+                                          reinterpret_cast<uint16_t *>(wm.data()));
+            break;
+        case GGML_TYPE_IQ4_XS:
+            ggml::gaudi::iq4_xs_repack_host(slice, k, n, n_pad, wq.data(), reinterpret_cast<float *>(wd.data()));
+            break;
+        case GGML_TYPE_MXFP4:
+            ggml::gaudi::mxfp4_repack_host(slice, k, n, n_pad, wq.data(), reinterpret_cast<float *>(wd.data()));
+            break;
+        default:
+            return false;
+    }
+    return true;
+}
+
+void check_moe_expert_repack(ggml_type t, uint32_t k, uint32_t n, uint32_t n_expert) {
+    ggml::gaudi::moe::expert_repack_spec spec;
+    ASSERT_TRUE(ggml::gaudi::moe::expert_repack_spec_of(t, k, n, &spec)) << ggml_type_name(t);
+
+    // m_v-style padding between expert slices: the stride is nb[2], larger
+    // than the slice bytes; the padding holds a sentinel that must never be
+    // read.
+    const size_t         pad    = 96;
+    const size_t         stride = spec.src_bytes + pad;
+    const size_t         total  = (size_t) (n_expert - 1) * stride + spec.src_bytes + pad;
+    std::vector<uint8_t> base(total, 0xAA);
+    for (uint32_t e = 0; e < n_expert; ++e) {
+        const std::vector<uint8_t> slice = bytes_fixture(spec.src_bytes, 1000u + e);
+        std::memcpy(base.data() + (size_t) e * stride, slice.data(), spec.src_bytes);
+    }
+
+    for (uint32_t e = 0; e < n_expert; ++e) {
+        std::vector<uint8_t> wq, wd, wm;
+        uint32_t             n_pad = 0;
+        ASSERT_TRUE(ggml::gaudi::moe_expert_repack_host(t, base.data(), stride, e, k, n, wq, wd, wm, n_pad))
+            << ggml_type_name(t) << " e=" << e;
+        EXPECT_EQ(n_pad, spec.n_pad);
+        EXPECT_EQ(wq.size(), spec.wq_bytes);
+        EXPECT_EQ(wd.size(), spec.wd_bytes);
+        EXPECT_EQ(wm.size(), spec.wm_bytes);
+
+        std::vector<uint8_t> rq, rd, rm;
+        ASSERT_TRUE(repack_2d_direct(t, base.data() + (size_t) e * stride, k, n, spec.n_pad, rq, rd, rm));
+        EXPECT_EQ(wq, rq) << ggml_type_name(t) << " e=" << e << " w_q";
+        EXPECT_EQ(wd, rd) << ggml_type_name(t) << " e=" << e << " w_d";
+        EXPECT_EQ(wm, rm) << ggml_type_name(t) << " e=" << e << " w_m";
+
+        // Planted fault 1: wrong expert index (e+1) yields different planes.
+        if (n_expert > 1) {
+            const uint32_t       other = (e + 1) % n_expert;
+            std::vector<uint8_t> oq, od, om;
+            uint32_t             on_pad = 0;
+            ASSERT_TRUE(ggml::gaudi::moe_expert_repack_host(t, base.data(), stride, other, k, n, oq, od, om,
+                                                           on_pad));
+            const bool differs = oq != wq || od != wd || om != wm;
+            EXPECT_TRUE(differs) << ggml_type_name(t) << " planted wrong-expert not detected";
+        }
+        // Planted fault 2: ignoring the m_v padding (stride = slice bytes)
+        // reads a shifted slice for e >= 1.
+        if (e >= 1) {
+            std::vector<uint8_t> sq, sd, sm;
+            uint32_t             sn_pad = 0;
+            ASSERT_TRUE(ggml::gaudi::moe_expert_repack_host(t, base.data(), spec.src_bytes, e, k, n, sq, sd, sm,
+                                                           sn_pad));
+            const bool differs = sq != wq || sd != wd || sm != wm;
+            EXPECT_TRUE(differs) << ggml_type_name(t) << " planted ignored-m_v-stride not detected e=" << e;
+        }
+    }
+}
+
+}  // namespace
+
+TEST(GaudiMoeExpertRepack, Q4_0MatchesDenseSliceAndPlants) { check_moe_expert_repack(GGML_TYPE_Q4_0, 64, 300, 4); }
+TEST(GaudiMoeExpertRepack, Q4_0ModelShape) { check_moe_expert_repack(GGML_TYPE_Q4_0, 2048, 512, 2); }
+TEST(GaudiMoeExpertRepack, Q8_0MatchesDenseSliceAndPlants) { check_moe_expert_repack(GGML_TYPE_Q8_0, 64, 260, 3); }
+TEST(GaudiMoeExpertRepack, Q6_KMatchesDenseSliceAndPlants) { check_moe_expert_repack(GGML_TYPE_Q6_K, 256, 260, 3); }
+TEST(GaudiMoeExpertRepack, Q4_KMatchesDenseSliceAndPlants) { check_moe_expert_repack(GGML_TYPE_Q4_K, 256, 260, 3); }
+TEST(GaudiMoeExpertRepack, Q5_KMatchesDenseSliceAndPlants) { check_moe_expert_repack(GGML_TYPE_Q5_K, 256, 260, 3); }
+TEST(GaudiMoeExpertRepack, IQ4_XSMatchesDenseSliceAndPlants) { check_moe_expert_repack(GGML_TYPE_IQ4_XS, 256, 260, 3); }
+TEST(GaudiMoeExpertRepack, MXFP4MatchesDenseSliceAndPlants) { check_moe_expert_repack(GGML_TYPE_MXFP4, 64, 260, 3); }

@@ -1057,16 +1057,17 @@ TEST(GaudiMoeId, PredicateRefusalsAreClean) {
         tmp.nb[1] += 4;  // non-contiguous
         EXPECT_NE(mul_mat_id_refusal(&tmp, e32), nullptr);
     }
-    // Weight type not admitted (quantized) and shapes/strides.
+    // Weight type not admitted (h1408: quantized types are admitted, so use a
+    // non-matmul type here) and shapes/strides.
     {
         ctx_guard      g(48);
         ggml_context * ctx = g.ctx;
-        ggml_tensor *  as  = ggml_new_tensor_3d(ctx, GGML_TYPE_Q8_0, 32, 4, 4);
+        ggml_tensor *  as  = ggml_new_tensor_3d(ctx, GGML_TYPE_I8, 32, 4, 4);
         ggml_tensor *  b   = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 32, 2, 3);
         ggml_tensor *  ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 2, 3);
         ggml_tensor *  dst = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 4, 2, 3);
         dst->op = GGML_OP_MUL_MAT_ID; dst->src[0] = as; dst->src[1] = b; dst->src[2] = ids;
-        EXPECT_STREQ(mul_mat_id_refusal(dst, e32), "weight type is not F32/F16/BF16/F8_E4M3");
+        EXPECT_STREQ(mul_mat_id_refusal(dst, e32), "weight type is not F32/F16/BF16/F8_E4M3/quantized");
         as->type = GGML_TYPE_F32;
         as->nb[0] = 4; as->nb[1] = 32 * 4; as->nb[2] = 4 * 32 * 4;
         EXPECT_EQ(mul_mat_id_refusal(dst, e32), nullptr) << "F32 control";
@@ -1442,5 +1443,132 @@ TEST(GaudiMoeId, ColumnHelpersAndChunkPlanner) {
         EXPECT_TRUE(ggml::gaudi::mme::fits_one_activation(sh, ggml::gaudi::mme::desc_dtype::bf16, true));
     }
 }
+
+// ---------------------------------------------------------------------------
+// h1408: quantized expert weights (Item 0)
+// ---------------------------------------------------------------------------
+TEST(GaudiMoeId, PredicateAdmitsQuantizedExpertWeights) {
+    const ggml_type qtypes[] = { GGML_TYPE_Q8_0, GGML_TYPE_Q4_0, GGML_TYPE_Q6_K, GGML_TYPE_Q4_K,
+                                 GGML_TYPE_Q5_K, GGML_TYPE_IQ4_XS, GGML_TYPE_MXFP4 };
+    for (ggml_type wt : qtypes) {
+        // K = 256 satisfies both the 32-block and QK_K types; N = 4 has no
+        // special alignment, n_as = 4, b broadcast over n_tok.
+        {
+            mmid_node n(wt, 256, 4, 4, 2, 3, /*b_rows=*/1);
+            EXPECT_EQ(mul_mat_id_refusal(n.dst, admit_env{}), nullptr) << ggml_type_name(wt);
+        }
+        // m_v (padded expert stride) is admitted for quantized types too.
+        {
+            mmid_node n(wt, 256, 4, 4, 2, 3, /*b_rows=*/1, /*m_v=*/9);
+            EXPECT_FALSE(ggml_is_contiguous(n.as));
+            EXPECT_EQ(n.as->nb[1], ggml_row_size(wt, 256));
+            EXPECT_GT(n.as->nb[2], (size_t) n.as->ne[1] * n.as->nb[1]);
+            EXPECT_EQ(mul_mat_id_refusal(n.dst, admit_env{}), nullptr) << ggml_type_name(wt) << " m_v";
+        }
+        // A placed host-resident quantized weight is refused (the repack reads
+        // the device bytes); the device-resident default is admitted.
+        {
+            mmid_node n(wt, 256, 4, 4, 2, 3, 1);
+            admit_env e;
+            e.quant_weight_host = true;
+            EXPECT_STREQ(mul_mat_id_refusal(n.dst, e), "quantized weight is host-resident");
+        }
+        // Src1 precision hints: same rule as dense quantized (admitted).
+        {
+            mmid_node n(wt, 256, 4, 4, 2, 3, 1);
+            ASSERT_TRUE(ggml_prec_set_src(n.dst, GGML_PREC_F32, 1));
+            EXPECT_EQ(mul_mat_id_refusal(n.dst, admit_env{}), nullptr) << ggml_type_name(wt);
+        }
+        // Scale-carrying non-F8 weights stay refused.
+        {
+            mmid_node n(wt, 256, 4, 4, 2, 3, 1, 0, false, false, GGML_TYPE_F32, 2, 0);
+            EXPECT_STREQ(mul_mat_id_refusal(n.dst, admit_env{}),
+                         "scale-carrying weights are admitted only for F8_E4M3");
+        }
+    }
+    // K alignment: a 32-block type with a non-multiple K is refused; a QK_K
+    // type with a 32-aligned but not 256-aligned K is refused.
+    {
+        mmid_node n(GGML_TYPE_Q4_0, 32, 4, 4, 2, 3, 1);
+        ggml_tensor as_bad = *n.as;
+        as_bad.ne[0]       = 48;  // not a multiple of 32
+        ggml_tensor tmp    = *n.dst;
+        tmp.src[0]         = &as_bad;
+        EXPECT_STREQ(mul_mat_id_refusal(&tmp, admit_env{}), "quantized weight K is not block aligned");
+    }
+    {
+        mmid_node n(GGML_TYPE_Q4_K, 256, 4, 4, 2, 3, 1);
+        ggml_tensor as_bad = *n.as;
+        as_bad.ne[0]       = 32;  // 32 divides 32, not 256
+        as_bad.nb[1]       = 32 / 32 * 144;
+        as_bad.nb[2]       = as_bad.nb[1] * 4;
+        ggml_tensor tmp    = *n.dst;
+        tmp.src[0]         = &as_bad;
+        EXPECT_STREQ(mul_mat_id_refusal(&tmp, admit_env{}), "quantized weight K is not block aligned");
+    }
+    // Plain F32 expert weights are unaffected by the h1408 additions.
+    {
+        mmid_node n(GGML_TYPE_F32, 32, 4, 4, 2, 3, 1);
+        EXPECT_EQ(mul_mat_id_refusal(n.dst, admit_env{}), nullptr);
+    }
+}
+
+TEST(GaudiMoeId, QuantizedExpertRepackSpecsAndPlaneBytes) {
+    // The packed plane byte formulas per type (the h1408 memory accounting):
+    // wq + wd + wm is 0.5625 B/weight for Q4_0 (the model's expert type, N a
+    // 256 multiple), 1.0625 for Q8_0, 1.125 for Q6_K, 0.625 for Q4_K, 1.125
+    // for Q5_K, 0.625 for IQ4_XS (0.5 B/weight + 4 B per 32), 0.625 for MXFP4.
+    struct spec_case {
+        ggml_type t;
+        uint32_t  k, n, n_pad;
+        double    bytes_per_weight;
+    };
+    const spec_case cases[] = {
+        { GGML_TYPE_Q4_0, 2048, 512, 512, 0.5625 },
+        { GGML_TYPE_Q8_0, 2048, 512, 512, 1.0625 },
+        { GGML_TYPE_Q6_K, 2048, 512, 512, 1.125 },
+        { GGML_TYPE_Q4_K, 2048, 512, 512, 0.625 },
+        { GGML_TYPE_Q5_K, 2048, 512, 512, 1.125 },
+        { GGML_TYPE_IQ4_XS, 2048, 512, 512, 0.625 },
+        { GGML_TYPE_MXFP4, 2048, 512, 512, 0.625 },
+        // N not a 256 multiple: the plane pads to 512 rows (the expansion).
+        { GGML_TYPE_Q4_0, 512, 260, 512, 512.0 / 260.0 * 0.5625 },
+    };
+    for (const spec_case & c : cases) {
+        expert_repack_spec s;
+        ASSERT_TRUE(expert_repack_spec_of(c.t, c.k, c.n, &s)) << ggml_type_name(c.t);
+        EXPECT_EQ(s.n_pad, c.n_pad) << ggml_type_name(c.t);
+        const double bpw = (double) (s.wq_bytes + s.wd_bytes + s.wm_bytes) / ((double) c.n * c.k);
+        EXPECT_NEAR(bpw, c.bytes_per_weight, 1e-12) << ggml_type_name(c.t);
+    }
+    // The real Qwen4 expert shapes: gate/up [K=2048, N=512] and down
+    // [K=512, N=2048], 256 experts, 123 expert tensors. N is a 256 multiple so
+    // the plane is byte-identical to the GGUF source slice (no expansion);
+    // report the totals the record carries.
+    {
+        expert_repack_spec g, d;
+        ASSERT_TRUE(expert_repack_spec_of(GGML_TYPE_Q4_0, 2048, 512, &g));
+        ASSERT_TRUE(expert_repack_spec_of(GGML_TYPE_Q4_0, 512, 2048, &d));
+        EXPECT_EQ(g.wq_bytes + g.wd_bytes, g.src_bytes);
+        EXPECT_EQ(d.wq_bytes + d.wd_bytes, d.src_bytes);
+        EXPECT_EQ(g.src_bytes, (size_t) 512 * 64 * 18);
+        EXPECT_EQ(d.src_bytes, (size_t) 2048 * 16 * 18);
+        // 41 blocks x 3 tensors x 256 experts.
+        const size_t total_src = (size_t) 41 * 256 * (2 * g.src_bytes + d.src_bytes);
+        // 2 * 41*256 * gate/up + 41*256 * down == 123 tensors of 589,824 B.
+        EXPECT_EQ(total_src, (size_t) 123 * 256 * 589824);
+    }
+    // Refusals: unknown type, zero dims, misaligned K.
+    {
+        expert_repack_spec s;
+        EXPECT_FALSE(expert_repack_spec_of(GGML_TYPE_F32, 2048, 512, &s));
+        EXPECT_FALSE(expert_repack_spec_of(GGML_TYPE_Q4_0, 0, 512, &s));
+        EXPECT_FALSE(expert_repack_spec_of(GGML_TYPE_Q4_0, 2048, 0, &s));
+        EXPECT_FALSE(expert_repack_spec_of(GGML_TYPE_Q4_0, 48, 512, &s));
+        EXPECT_FALSE(expert_repack_spec_of(GGML_TYPE_Q4_K, 32, 512, &s));
+        EXPECT_TRUE(expert_repack_spec_of(GGML_TYPE_Q4_K, 256, 512, &s));
+    }
+}
+
 
 }  // namespace

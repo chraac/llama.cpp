@@ -2239,6 +2239,12 @@ struct ggml_backend_gaudi_device_impl {
             env.fp8_enabled = kb.fp8();
             env.fp8_stub    = gaudi_hlthunk_is_stub();
             const struct ggml_tensor * w = op->src[0];
+            if (w != nullptr && ggml::gaudi::moe::quant_weight_type(w->type)) {
+                // h1408: the quantized expert repack reads the weight through
+                // the device copy path, so a placed host-resident quantized
+                // weight is refused (same P1a rule as dense MUL_MAT).
+                env.quant_weight_host = w->buffer != nullptr && ggml_backend_buffer_is_host(w->buffer);
+            }
             if (w != nullptr && w->type == GGML_TYPE_F8_E4M3) {
                 env.fp8_weight_host = w->buffer != nullptr && ggml_backend_buffer_is_host(w->buffer);
                 if (w->data != nullptr) {

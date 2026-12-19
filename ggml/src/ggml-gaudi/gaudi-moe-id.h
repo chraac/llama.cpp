@@ -400,24 +400,137 @@ inline std::vector<uint32_t> plan_chunks_f8(uint32_t remaining, uint32_t n, uint
 }
 
 // ---------------------------------------------------------------------------
+// h1408: quantized expert weights
+// ---------------------------------------------------------------------------
+// The dense quantized MUL_MAT routes admit these weight types; a 3-D expert
+// weight [K, N, n_expert] rides the same per-expert host repacks
+// (gaudi-repack.cpp moe_expert_repack_host / gaudi_moe_expert_repack), one
+// packed plane set per active expert keyed on the whole tensor's extra.
+// K alignment mirrors the dense supports_op contract: 32 for the 32-element
+// block types, 256 for the QK_K super-block types.
+inline bool quant_weight_type(ggml_type t) {
+    switch (t) {
+        case GGML_TYPE_Q8_0:
+        case GGML_TYPE_Q4_0:
+        case GGML_TYPE_Q6_K:
+        case GGML_TYPE_Q4_K:
+        case GGML_TYPE_Q5_K:
+        case GGML_TYPE_IQ4_XS:
+        case GGML_TYPE_MXFP4:
+            return true;
+        default:
+            return false;
+    }
+}
+
+inline bool quant_weight_k_ok(ggml_type t, int64_t k) {
+    if (k <= 0) {
+        return false;
+    }
+    switch (t) {
+        case GGML_TYPE_Q6_K:
+        case GGML_TYPE_Q4_K:
+        case GGML_TYPE_Q5_K:
+        case GGML_TYPE_IQ4_XS:
+            return (k % 256) == 0;
+        case GGML_TYPE_Q8_0:
+        case GGML_TYPE_Q4_0:
+        case GGML_TYPE_MXFP4:
+            return (k % 32) == 0;
+        default:
+            return false;
+    }
+}
+
+// Packed plane bytes for one expert slice [K, N] of a quantized weight.
+// n_pad = N rounded up to the 256-row MAC block. wm is the affine Q4_K/Q5_K
+// min plane (0 for the other types). This is the single source of truth for
+// both the host repack helper and the device plane allocator, and for the
+// per-type byte accounting record.
+struct expert_repack_spec {
+    uint32_t n_pad     = 0;
+    size_t   src_bytes = 0;  // ggml slice bytes (n * blocks * block_size)
+    size_t   wq_bytes  = 0;
+    size_t   wd_bytes  = 0;
+    size_t   wm_bytes  = 0;
+};
+
+inline bool expert_repack_spec_of(ggml_type t, uint32_t k, uint32_t n, expert_repack_spec * out) {
+    if (out == nullptr || !quant_weight_type(t) || k == 0 || n == 0 ||
+        !quant_weight_k_ok(t, static_cast<int64_t>(k))) {
+        return false;
+    }
+    expert_repack_spec s;
+    s.n_pad = (n + 255u) / 256u * 256u;
+    switch (t) {
+        case GGML_TYPE_Q8_0:
+            s.src_bytes = static_cast<size_t>(n) * (k / 32) * 34;
+            s.wq_bytes  = static_cast<size_t>(s.n_pad) * k;
+            s.wd_bytes  = static_cast<size_t>(s.n_pad) * (k / 32) * 2;
+            break;
+        case GGML_TYPE_Q4_0:
+            s.src_bytes = static_cast<size_t>(n) * (k / 32) * 18;
+            s.wq_bytes  = static_cast<size_t>(s.n_pad) * (k / 2);
+            s.wd_bytes  = static_cast<size_t>(s.n_pad) * (k / 32) * 2;
+            break;
+        case GGML_TYPE_Q6_K:
+            s.src_bytes = static_cast<size_t>(n) * (k / 256) * 210;
+            s.wq_bytes  = static_cast<size_t>(s.n_pad) * k;
+            s.wd_bytes  = static_cast<size_t>(s.n_pad) * (k / 16) * 2;
+            break;
+        case GGML_TYPE_Q4_K:
+            s.src_bytes = static_cast<size_t>(n) * (k / 256) * 144;
+            s.wq_bytes  = static_cast<size_t>(s.n_pad) * (k / 2);
+            s.wd_bytes  = static_cast<size_t>(s.n_pad) * (k / 32) * 2;
+            s.wm_bytes  = s.wd_bytes;
+            break;
+        case GGML_TYPE_Q5_K:
+            s.src_bytes = static_cast<size_t>(n) * (k / 256) * 176;
+            s.wq_bytes  = static_cast<size_t>(s.n_pad) * k;
+            s.wd_bytes  = static_cast<size_t>(s.n_pad) * (k / 32) * 2;
+            s.wm_bytes  = s.wd_bytes;
+            break;
+        case GGML_TYPE_IQ4_XS:
+            s.src_bytes = static_cast<size_t>(n) * (k / 256) * 136;
+            s.wq_bytes  = static_cast<size_t>(s.n_pad) * (k / 2);
+            s.wd_bytes  = static_cast<size_t>(s.n_pad) * (k / 32) * 4;
+            break;
+        case GGML_TYPE_MXFP4:
+            s.src_bytes = static_cast<size_t>(n) * (k / 32) * 17;
+            s.wq_bytes  = static_cast<size_t>(s.n_pad) * (k / 2);
+            s.wd_bytes  = static_cast<size_t>(s.n_pad) * (k / 32) * 4;
+            break;
+        default:
+            return false;
+    }
+    *out = s;
+    return true;
+}
+
+// ---------------------------------------------------------------------------
 // Acceptance predicates (Item 1; shared by supports_op and the host gate)
 // ---------------------------------------------------------------------------
 // Backend state the header-only predicate cannot see. supports_op fills it in
 // from backend_knobs / gaudi_hlthunk_is_stub / the placed weight's buffer and
 // cached fp8 plane.
 struct admit_env {
-    bool fp8_enabled     = false;  // GGML_GAUDI_FP8
-    bool fp8_stub        = false;  // hlthunk stub: the FP8 kernel path is unavailable
-    bool fp8_weight_host = false;  // placed F8 weight lives in a host buffer
-    bool fp8_plane_ready = true;   // placed F8 weight has its plane materialised
+    bool fp8_enabled      = false;  // GGML_GAUDI_FP8
+    bool fp8_stub         = false;  // hlthunk stub: the FP8 kernel path is unavailable
+    bool fp8_weight_host  = false;  // placed F8 weight lives in a host buffer
+    bool fp8_plane_ready  = true;   // placed F8 weight has its plane materialised
+    bool quant_weight_host = false; // placed quantized weight lives in a host buffer
 };
 
 // Form-only predicate for GGML_OP_MUL_MAT_ID. Returns nullptr when admitted,
 // else a short static refusal reason. Never asserts and never reads tensor
 // contents (placement is the caller's env). Admitted subset:
-//   - weights F32 / F16 / BF16 / F8_E4M3, 3-D [K, N, n_expert], dim0 dense,
-//     rows dense (nb[1] == K*size), expert slices non-overlapping
-//     (nb[2] >= N*nb[1]: the m_v strided view is admitted);
+//   - weights F32 / F16 / BF16 / F8_E4M3 and the dense quantized types
+//     (Q8_0, Q4_0, Q6_K, Q4_K, Q5_K, IQ4_XS, MXFP4; h1408), 3-D
+//     [K, N, n_expert], dim0 dense, rows dense (nb[1] == row_size(type, K)),
+//     expert slices non-overlapping (nb[2] >= N*nb[1]: the m_v strided view is
+//     admitted); quantized K alignment mirrors the dense supports_op contract
+//     (32 for Q8_0/Q4_0/MXFP4, 256 for the QK_K types) and a placed quantized
+//     weight must be device-resident (the host repack reads device bytes);
 //   - activation F32 [K, b_rows, n_tok] dense, b_rows divides n_used
 //     (broadcast when b_rows == 1; b_row = slot % b_rows). BF16/F16 src1 is
 //     refused in the first cut (NOT_SUPPORTED, never a wrong result);
@@ -446,9 +559,17 @@ inline const char * mul_mat_id_refusal(const ggml_tensor * op, const admit_env &
     if (op->type != GGML_TYPE_F32 || !ggml_is_contiguous(op)) {
         return "dst is not dense F32";
     }
-    const bool is_f8 = as->type == GGML_TYPE_F8_E4M3;
-    if (!(is_f8 || as->type == GGML_TYPE_F32 || as->type == GGML_TYPE_F16 || as->type == GGML_TYPE_BF16)) {
-        return "weight type is not F32/F16/BF16/F8_E4M3";
+    const bool is_f8    = as->type == GGML_TYPE_F8_E4M3;
+    const bool is_quant = quant_weight_type(as->type);
+    if (!(is_f8 || is_quant || as->type == GGML_TYPE_F32 || as->type == GGML_TYPE_F16 ||
+          as->type == GGML_TYPE_BF16)) {
+        return "weight type is not F32/F16/BF16/F8_E4M3/quantized";
+    }
+    if (is_quant && !quant_weight_k_ok(as->type, as->ne[0])) {
+        return "quantized weight K is not block aligned";
+    }
+    if (is_quant && env.quant_weight_host) {
+        return "quantized weight is host-resident";
     }
     if (as->ne[3] != 1 || as->ne[0] <= 0 || as->ne[1] <= 0 || as->ne[2] <= 0) {
         return "weight is not [K, N, n_expert]";
@@ -475,7 +596,10 @@ inline const char * mul_mat_id_refusal(const ggml_tensor * op, const admit_env &
     if (as->nb[0] != ts) {
         return "weight dim0 is not element-contiguous";
     }
-    if (as->nb[1] != static_cast<size_t>(as->ne[0]) * ts) {
+    // h1408: quantized types store whole blocks along dim0 (row bytes =
+    // row_size(type, K) = K/blck_size * type_size); dense types have block
+    // size 1 so this is K*type_size as before.
+    if (as->nb[1] != ggml_row_size(as->type, as->ne[0])) {
         return "weight rows are not contiguous";
     }
     if (as->nb[2] < static_cast<size_t>(as->ne[1]) * as->nb[1]) {

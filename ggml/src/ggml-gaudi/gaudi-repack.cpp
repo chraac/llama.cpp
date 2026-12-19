@@ -56,6 +56,7 @@
 // budget to trade away.
 
 #include "gaudi-ops.h"
+#include "gaudi-moe-id.h"
 #include "gaudi-repack.h"
 
 #include <cstring>
@@ -511,6 +512,61 @@ void mxfp4_repack_host(const void * src, uint32_t k, uint32_t n, uint32_t n_pad,
             }
         }
     }
+}
+
+// h1408: per-expert repack of one [K, N] slice of a 3-D quantized expert
+// weight. Same host permutations as the dense 2-D repackers; the slice's byte
+// offset is the tensor's own nb[2] stride (m_v padding between experts is the
+// stride), so the builder honours the op view's geometry. Pure host code
+// (device-free, unit-testable with GAUDI_REPACK_HOST_ONLY).
+bool moe_expert_repack_host(ggml_type type, const void * src_base, size_t expert_stride, uint32_t expert,
+                            uint32_t k, uint32_t n, std::vector<uint8_t> & w_q,
+                            std::vector<uint8_t> & w_d, std::vector<uint8_t> & w_m,
+                            uint32_t & n_pad) {
+    ggml::gaudi::moe::expert_repack_spec spec;
+    if (src_base == nullptr || !ggml::gaudi::moe::expert_repack_spec_of(type, k, n, &spec)) {
+        return false;
+    }
+    const uint8_t * slice =
+        static_cast<const uint8_t *>(src_base) + static_cast<size_t>(expert) * expert_stride;
+    n_pad = spec.n_pad;
+    try {
+        w_q.assign(spec.wq_bytes, 0);
+        w_d.assign(spec.wd_bytes, 0);
+        w_m.assign(spec.wm_bytes, 0);
+    } catch (const std::exception &) {
+        return false;
+    }
+    switch (type) {
+        case GGML_TYPE_Q8_0:
+            q8_0_repack_host(slice, k, n, spec.n_pad, reinterpret_cast<int8_t *>(w_q.data()),
+                             reinterpret_cast<uint16_t *>(w_d.data()));
+            break;
+        case GGML_TYPE_Q4_0:
+            q4_0_repack_host(slice, k, n, spec.n_pad, w_q.data(), reinterpret_cast<uint16_t *>(w_d.data()));
+            break;
+        case GGML_TYPE_Q6_K:
+            q6_k_repack_host(slice, k, n, spec.n_pad, reinterpret_cast<int8_t *>(w_q.data()),
+                             reinterpret_cast<uint16_t *>(w_d.data()));
+            break;
+        case GGML_TYPE_Q4_K:
+            q4_k_repack_host(slice, k, n, spec.n_pad, w_q.data(), reinterpret_cast<uint16_t *>(w_d.data()),
+                             reinterpret_cast<uint16_t *>(w_m.data()));
+            break;
+        case GGML_TYPE_Q5_K:
+            q5_k_repack_host(slice, k, n, spec.n_pad, w_q.data(), reinterpret_cast<uint16_t *>(w_d.data()),
+                             reinterpret_cast<uint16_t *>(w_m.data()));
+            break;
+        case GGML_TYPE_IQ4_XS:
+            iq4_xs_repack_host(slice, k, n, spec.n_pad, w_q.data(), reinterpret_cast<float *>(w_d.data()));
+            break;
+        case GGML_TYPE_MXFP4:
+            mxfp4_repack_host(slice, k, n, spec.n_pad, w_q.data(), reinterpret_cast<float *>(w_d.data()));
+            break;
+        default:
+            return false;
+    }
+    return true;
 }
 
 }  // namespace ggml::gaudi
@@ -1781,6 +1837,97 @@ uint64_t gaudi_iq4_xs_lut(ggml::gaudi::gaudi_dispatch_state & state, int fd) {
 uint64_t gaudi_mxfp4_lut(ggml::gaudi::gaudi_dispatch_state & state, int fd) {
     return mxfp4_lut_ensure(state, fd);
 }
+
+// h1408: per-expert natural-plane repack of a 3-D quantized expert weight.
+// Keyed on the whole tensor's extra (one moe_experts entry per expert, stale
+// check = the slice VA as->data + e*nb[2]) and copied into `out` so a
+// synthetic 2-D slice tensor with extra = out hits the dense route's repack
+// cache. Slice bytes are read from the device because the dense quantized
+// repacks use w->data as a device VA (the P1a residency rule).
+bool gaudi_moe_expert_repack(gaudi_arena & ar, int fd, const struct ggml_tensor * as, uint32_t expert,
+                             gaudi_tensor_extra * out) {
+    if (out == nullptr) {
+        return false;
+    }
+    *out = gaudi_tensor_extra{};
+    if (as == nullptr || fd < 0 || as->data == nullptr || as->ne[0] <= 0 || as->ne[1] <= 0 ||
+        as->ne[2] <= 0 || expert >= static_cast<uint32_t>(as->ne[2])) {
+        return false;
+    }
+    const uint32_t k = static_cast<uint32_t>(as->ne[0]);
+    const uint32_t n = static_cast<uint32_t>(as->ne[1]);
+    moe::expert_repack_spec spec;
+    if (!moe::expert_repack_spec_of(as->type, k, n, &spec)) {
+        return false;
+    }
+    const uint64_t slice_va =
+        static_cast<uint64_t>(reinterpret_cast<uintptr_t>(as->data)) + static_cast<uint64_t>(expert) * as->nb[2];
+    std::lock_guard<std::mutex> lock(ar.mu);
+    gaudi_tensor_extra * ex = tensor_extra(as);
+    if (ex == nullptr) {
+        no_repack_slot(as);
+        return false;
+    }
+    try {
+        if (ex->moe_experts.size() < static_cast<size_t>(as->ne[2])) {
+            ex->moe_experts.resize(static_cast<size_t>(as->ne[2]));
+        }
+    } catch (const std::exception &) {
+        return false;
+    }
+    gaudi_tensor_extra::moe_expert_entry & slot = ex->moe_experts[expert];
+    if (slot.has_natural && slot.natural.src == slice_va) {
+        out->natural     = slot.natural;
+        out->has_natural = true;
+        return true;
+    }
+    if (slot.has_natural) {
+        entry_clear(ar, slot.natural, slot.has_natural, fd);
+    }
+    ggml::gaudi::hlthunk_session & s = ggml::gaudi::gaudi_session_for_fd(fd);
+    std::vector<uint8_t> host(spec.src_bytes);
+    if (!s.copy_d2h(host.data(), slice_va, spec.src_bytes)) {
+        GGML_LOG_ERROR("ggml-gaudi: moe expert repack: reading %s[%u] failed\n",
+                       as->name[0] != '\0' ? as->name : "(unnamed)", expert);
+        return false;
+    }
+    std::vector<uint8_t> w_q;
+    std::vector<uint8_t> w_d;
+    std::vector<uint8_t> w_m;
+    uint32_t             n_pad = 0;
+    if (!moe_expert_repack_host(as->type, host.data(), 0, 0, k, n, w_q, w_d, w_m, n_pad) ||
+        n_pad != spec.n_pad || w_q.size() != spec.wq_bytes || w_d.size() != spec.wd_bytes ||
+        w_m.size() != spec.wm_bytes) {
+        return false;
+    }
+    repack_alloc aq = repack_alloc_device(ar, fd, spec.wq_bytes);
+    repack_alloc ad = repack_alloc_device(ar, fd, spec.wd_bytes);
+    repack_alloc am = spec.wm_bytes != 0 ? repack_alloc_device(ar, fd, spec.wm_bytes) : repack_alloc{};
+    if (aq.va == 0 || ad.va == 0 || (spec.wm_bytes != 0 && am.va == 0)) {
+        GGML_LOG_WARN("ggml-gaudi: moe expert repack: %.1f MiB allocation failed — expert unavailable\n",
+                      (spec.wq_bytes + spec.wd_bytes + spec.wm_bytes) / 1024.0 / 1024.0);
+        repack_release_allocs(fd, { aq, ad, am });
+        return false;
+    }
+    if (!s.copy_h2d(aq.va, w_q.data(), spec.wq_bytes) || !s.copy_h2d(ad.va, w_d.data(), spec.wd_bytes) ||
+        (spec.wm_bytes != 0 && !s.copy_h2d(am.va, w_m.data(), spec.wm_bytes))) {
+        GGML_LOG_ERROR("ggml-gaudi: moe expert repack: upload failed\n");
+        repack_release_allocs(fd, { aq, ad, am });
+        return false;
+    }
+    repack_entry e;
+    e.fd = fd;
+    e.src = slice_va;
+    e.allocs.push_back(aq);
+    e.allocs.push_back(ad);
+    if (spec.wm_bytes != 0) {
+        e.allocs.push_back(am);
+    }
+    entry_set(ar, slot.natural, slot.has_natural, std::move(e));
+    out->natural     = slot.natural;
+    out->has_natural = true;
+    return true;
+}
 }  // namespace ggml::gaudi
 
 void gaudi_gemv_repack_forget(ggml::gaudi::gaudi_arena & ar, const struct ggml_tensor * t) {
@@ -1799,6 +1946,11 @@ void gaudi_gemv_repack_forget(ggml::gaudi::gaudi_arena & ar, const struct ggml_t
     // h1403: the F8_E4M3 weight's fp8_143 plane (+ row_mult vector).
     entry_clear(ar, ex->fp8plane, ex->has_fp8plane, -1);
     ex->fp8_remapped_rows = 0;
+    // h1408: per-expert quantized repacks share the same lifetime.
+    for (auto & me : ex->moe_experts) {
+        entry_clear(ar, me.natural, me.has_natural, -1);
+    }
+    ex->moe_experts.clear();
 }
 
 // D17: free_buffer releases everything its tensors' extras own (the buffer's
@@ -1811,6 +1963,10 @@ void gaudi_repack_extra_clear(ggml::gaudi::gaudi_arena & ar, ggml::gaudi::gaudi_
     ex.f16copy_ab = false;
     entry_clear(ar, ex.fp8plane, ex.has_fp8plane, -1);
     ex.fp8_remapped_rows = 0;
+    for (auto & me : ex.moe_experts) {
+        entry_clear(ar, me.natural, me.has_natural, -1);
+    }
+    ex.moe_experts.clear();
 }
 
 #else
@@ -1846,6 +2002,16 @@ bool gaudi_q4_0_repack(gaudi_arena & ar, int fd, const struct ggml_tensor * w, u
     GGML_UNUSED(fd);
     GGML_UNUSED(w);
     w_q = w_d = 0;
+    return false;
+}
+
+bool gaudi_moe_expert_repack(gaudi_arena & ar, int fd, const struct ggml_tensor * as, uint32_t expert,
+                             gaudi_tensor_extra * out) {
+    GGML_UNUSED(ar);
+    GGML_UNUSED(fd);
+    GGML_UNUSED(as);
+    GGML_UNUSED(expert);
+    GGML_UNUSED(out);
     return false;
 }
 

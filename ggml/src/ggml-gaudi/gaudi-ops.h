@@ -155,6 +155,15 @@ struct gaudi_tensor_extra {
     uint32_t     fp8_plane_n    = 0;
     uint32_t     fp8_plane_k    = 0;
     uint32_t     fp8_plane_n_as = 0;
+    // h1408: per-expert natural-plane repacks of a 3-D quantized expert weight
+    // [K, N, n_expert] (one entry per active expert, stale-checked against the
+    // slice VA as->data + e*as->nb[2]). Same lifetime/release rules as the
+    // dense planes; resized lazily on first dispatch of an expert.
+    struct moe_expert_entry {
+        repack_entry natural;
+        bool         has_natural = false;
+    };
+    std::vector<moe_expert_entry> moe_experts;
 };
 
 // Gaudi2 rounds EVERY hlthunk_device_memory_alloc up to the DRAM page size
@@ -447,6 +456,27 @@ void q4_0_repack_host(const void * src, uint32_t k, uint32_t n, uint32_t n_pad, 
 // [n, n_pad) are the caller's zero fill.
 void q4_0_blk128_repack_host(const void * src, uint32_t k, uint32_t n, uint32_t n_pad, uint8_t * dst_q,
                              uint16_t * dst_d);
+
+// h1408: host-side per-expert repack (no device). `src_base` is the 3-D
+// expert weight's host bytes; expert e's [K, N] slice starts at
+// src_base + e*expert_stride. Fills w_q/w_d(/w_m) with the same packed planes
+// the dense 2-D repackers produce for that slice (the plane sizes come from
+// ggml::gaudi::moe::expert_repack_spec_of); n_pad is the 256-row padded N.
+// Returns false for a refused type/geometry.
+bool moe_expert_repack_host(ggml_type type, const void * src_base, size_t expert_stride, uint32_t expert,
+                            uint32_t k, uint32_t n, std::vector<uint8_t> & w_q,
+                            std::vector<uint8_t> & w_d, std::vector<uint8_t> & w_m,
+                            uint32_t & n_pad);
+
+// h1408: create-or-get the natural-plane repack of expert `expert` of a 3-D
+// quantized expert weight `as` [K, N, n_expert]. The entry lives on as->extra's
+// per-expert vector, stale-checked against the slice VA (as->data +
+// expert*as->nb[2]; honours m_v padding), and is copied into `out` (with
+// `out->natural.src` = the slice VA) so a synthetic 2-D slice tensor carrying
+// `extra = out` hits the dense quantized route's repack cache (natural_hit).
+// Returns false on refusal or allocation/upload failure.
+bool gaudi_moe_expert_repack(gaudi_arena & ar, int fd, const struct ggml_tensor * as, uint32_t expert,
+                             gaudi_tensor_extra * out);
 
 // h275: the seam half of the decode blk128 predicate — real device, not a
 // D4-held ffn half, and GGML_GAUDI_Q4_KERNEL naming gemv_q4_0_blk128shuf. The

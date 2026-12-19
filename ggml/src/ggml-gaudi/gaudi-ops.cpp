@@ -4756,7 +4756,17 @@ bool mme_mul_mat_fp8_claim(ggml::gaudi::launcher & l,
 // Same parameters as the caller; the body's `return` statements are its own.
 static bool gaudi_compute_mul_mat(ggml::gaudi::launcher &             l,
                                   ggml_tensor *                       dst,
-                                  ggml::gaudi::gaudi_dispatch_state & state) {
+                                  ggml::gaudi::gaudi_dispatch_state & state,
+                                  bool                                moe_slice) {
+    // h1408: `moe_slice` is true for the synthetic 2-D [K, N] view of one
+    // expert slice built by gaudi_compute_mul_mat_id. It keeps the op off the
+    // per-tensor / per-graph state that assumes a real MUL_MAT node: no Q4_0
+    // blk128 plane or body (the natural plane is the single per-expert plane;
+    // building a second plane per expert would double the expert memory), no
+    // D6 activation cache (the stack slice tensor's identity is not stable
+    // across chunks), and no KxN strip route (its guards read the node's
+    // weight tensor directly; experts are bucket-sized, rarely >= 256 cols).
+    // The rest of the dense quantized / F16 / BF16 / F32 routes are unchanged.
     // GEMV: one work item per output row (gemv_f32), or R rows
     // per work item in the block form (H4 Phase 2 / K1) —
     // GGML_GAUDI_TPC_ROWS picks R (default 1). The launcher's
@@ -4783,7 +4793,7 @@ static bool gaudi_compute_mul_mat(ggml::gaudi::launcher &             l,
     // strips / resident copy / TPC. An auto threshold refusal or any other
     // guard refusal happens before side effects and falls through to the copy
     // claim and then the TPC path.
-    if (ops_knobs::instance().q4_kxn_mode() != ggml::gaudi::kxn_mode::off &&
+    if (!moe_slice && ops_knobs::instance().q4_kxn_mode() != ggml::gaudi::kxn_mode::off &&
         mme_mul_mat_kxn_claim(l, w, dst, n, k, n_tok)) {
         return true;
     }
@@ -4836,6 +4846,9 @@ static bool gaudi_compute_mul_mat(ggml::gaudi::launcher &             l,
         const uint32_t n_pad  = (n + 255) / 256 * 256;
         // GGML_GAUDI_Q8_TRACE: step-by-step progress, for card bring-up
         const bool     trace  = q8_trace_on();
+        // h1408: D6 activation cache off for MoE expert slices (the synthetic
+        // stack slice tensor's identity is not stable across chunks).
+        const bool     d6_on  = quant_cache_on() && !moe_slice;
         if (nb == 0 || x->type != GGML_TYPE_F32 || (super && (k % 256) != 0) || (uint64_t) n_pad * k > 0x7FFFFFFFu ||
             l.device_fd() < 0) {
             return false;
@@ -4864,10 +4877,13 @@ static bool gaudi_compute_mul_mat(ggml::gaudi::launcher &             l,
         // 1B is 2048x2048 and 2048x8192). The fused body is generic
         // over (n, k), and the hold/flush replays the plain launch
         // on a pattern break, so only this allow-list changes.
+        // h1408: a MoE expert slice never takes the blk128 plane/body (one
+        // natural plane per active expert; see the moe_slice note at the top).
+        const bool q4_blk128_sel = !moe_slice && q4_blk128_selected(n_tok, dst, l.real_device());
         bool     blk128_bias_shape = gemv_bias_blk128_on() && q4 && n_tok == 1 &&
                                  (gemv_bias_blk128_all() ? (n >= 512 && (n % 512) == 0 && (k % 32) == 0) :
                                                            (n == 5120 && (k == 6144 || k == 17408))) &&
-                                 q4_blk128_selected(n_tok, dst, l.real_device());
+                                 q4_blk128_sel;
         bool gemv_bias_shape = q4 && n_tok == 1 && ((n == 48 && k == 5120) || blk128_bias_shape) && gemv_bias_on();
         // h266: a decode Q4_0 MUL_MAT reads the block-128 plane
         // (the 51-cw body); every other Q4_0 reader -- the >= 4-col
@@ -4878,7 +4894,7 @@ static bool gaudi_compute_mul_mat(ggml::gaudi::launcher &             l,
         // natural-plane h481 shape is the only one that turns it
         // off).
         bool q4_blk128 =
-            q4 && q4_blk128_selected(n_tok, dst, l.real_device()) && !(gemv_bias_shape && !blk128_bias_shape);
+            q4 && q4_blk128_sel && !(gemv_bias_shape && !blk128_bias_shape);
         // decode-optimization-phase4 item B: opt-in 768-row (6 x 128-row tile)
         // exact xp body for the 27B gate/up launches only (Q4_0 decode, xp
         // plane, k == 5120, n == 17408). q4_blk128 already restricts this to
@@ -5041,13 +5057,13 @@ static bool gaudi_compute_mul_mat(ggml::gaudi::launcher &             l,
                 // one another GEMV already quantized. The fused route publishes
                 // nothing, so it is asked of fuse_seen (see its declaration).
                 const bool d6_would_hit =
-                    quant_cache_on() && state.quant_cache.fuse_would_hit(x, k, n_tok, affine);
+                    d6_on && state.quant_cache.fuse_would_hit(x, k, n_tok, affine);
                 fprintf(stderr,
                         "ggml-gaudi: q4 trace: launching FUSED gemv (k %u, n %u, items %u, plane %zu B, kernel %s, "
                         "d6_would_hit %d, slot %u)\n",
                         k, n, items, plane_dim0, d.kernel_name, (int) d6_would_hit, slot);
             }
-            if (quant_cache_on()) {
+            if (d6_on) {
                 state.quant_cache.fuse_note(x, k, n_tok, affine);
             }
             trace_q4_launch(d.kernel_name, k, n, n_tok, items);
@@ -5089,7 +5105,7 @@ static bool gaudi_compute_mul_mat(ggml::gaudi::launcher &             l,
         const uint64_t x_dev_addr  = gaudi_tensor_addr(x, l.device_fd());
         const uint64_t x_dev_bytes = (uint64_t) ggml_nbytes(x);
         quant_cache_entry d6_ent;
-        const bool d6_hit = quant_cache_on() &&
+        const bool d6_hit = d6_on &&
                             state.quant_cache.lookup(x, k, n_tok, affine, x_dev_addr, x_dev_bytes, &l, &d6_ent);
         uint64_t x_q = 0, x_d = 0, x_s = 0;
         if (d6_hit) {
@@ -5115,7 +5131,7 @@ static bool gaudi_compute_mul_mat(ggml::gaudi::launcher &             l,
                 const ggml::gaudi::quant_cache_probe p = state.quant_cache.probe(x);
                 const bool same_tensor = p.same_tensor;
                 const bool have_record = p.have_record;
-                const int  cls         = !quant_cache_on()          ? 2 :
+                const int  cls         = !d6_on                     ? 2 :
                                          (same_tensor && have_record) ? 0 :
                                          !same_tensor                ? 1 :
                                                                        3;
@@ -5126,7 +5142,7 @@ static bool gaudi_compute_mul_mat(ggml::gaudi::launcher &             l,
             // knob (it hangs under -nkvo 1; the shipped path below
             // uses scratch()'s low half instead).
             const uint64_t slot =
-                (quant_cache_on() && quant_cache_slot_on()) ? quant_cache_slot(l, xq_bytes, xd_bytes, affine) : 0;
+                (d6_on && quant_cache_slot_on()) ? quant_cache_slot(l, xq_bytes, xd_bytes, affine) : 0;
             const uint64_t xq_base = slot != 0 ? slot : l.scratch(2 * xq_bytes);
             // Q4_K/Q5_K also need the per-block activation sums, one
             // f32 per (block, column) — the same size as x_d, and
@@ -5143,7 +5159,7 @@ static bool gaudi_compute_mul_mat(ggml::gaudi::launcher &             l,
             // batch_war_ orders a later same-size quantizer behind
             // the GEMV that reads this half. The slot form has no
             // rotation either: it is a dedicated buffer.
-            const bool lo = quant_cache_on() || slot != 0;
+            const bool lo = d6_on || slot != 0;
             x_q           = (use_hi && !lo) ? xq_base + xq_bytes : xq_base;
             x_d           = (use_hi && !lo) ? xd_base + xd_bytes : xd_base;
             // scratch(): lo x_d | hi x_d | lo x_s | hi x_s
@@ -5262,7 +5278,7 @@ static bool gaudi_compute_mul_mat(ggml::gaudi::launcher &             l,
             if (trace) {
                 fprintf(stderr, "ggml-gaudi: %s trace: quantize done\n", q4 ? "q4" : "q8");
             }
-            if (quant_cache_on()) {
+            if (d6_on) {
                 // h270: the record knows whether the packed plane exists, so a
                 // q/k/v trio (one activation) re-reads this exact buffer
                 // instead of launching a producer.
@@ -5346,7 +5362,14 @@ static bool gaudi_compute_mul_mat(ggml::gaudi::launcher &             l,
         // name for the prefill path -- the same-binary A/B seam (K42:
         // "ggml_gemv_q8_0_lanes_splitk4_k2").
         const bool     sk_named = sk_env != nullptr && sk_env[0] != '\0' && !sk_off && !sk_all;
-        const bool     split_k = !sk_off && !q4 && !mx && !q6k && !affine && !iqx && nrb < 32u && (n_tok > 1 || sk_all);
+        // h1408: MoE expert slices keep the single-launch token tile (no
+        // split-K). The split-K token-tile kernel mis-computes the narrow
+        // expert shapes (test-backend-ops Q8_0 MUL_MAT_ID n_mats=16 n_used=16
+        // n=65536, weight N=32 K=256: NMSE ~1.0 with split-K, exact with
+        // GGML_GAUDI_SPLITK=0); real expert buckets are small column counts
+        // where the tile kernel is the right route anyway.
+        const bool     split_k = !moe_slice && !sk_off && !q4 && !mx && !q6k && !affine && !iqx && nrb < 32u &&
+                             (n_tok > 1 || sk_all);
         const uint32_t split_s = split_k ? 4u : 1u;
         // scratch() is keyed by size and every distinct size costs a full 768 MiB
         // page (the driver rounds allocations), so an exact per-shape
@@ -5356,7 +5379,7 @@ static bool gaudi_compute_mul_mat(ggml::gaudi::launcher &             l,
             split_k ? (((size_t) n * n_tok * split_s * sizeof(float)) + 0xFFFFF) & ~(size_t) 0xFFFFF : 0;
         uint64_t partials_va = partials_bytes != 0 ? l.scratch(partials_bytes) : 0;
         bool     use_splitk  = split_k && partials_va != 0;
-        if (use_splitk && quant_cache_on() &&
+        if (use_splitk && d6_on &&
             state.quant_cache.range_overlaps_planes(x, k, n_tok, affine, partials_va, partials_va + partials_bytes)) {
             // The split-K partials scratch request returned a range that
             // aliases one of the cached/just-stored activation planes. Skip
@@ -6365,9 +6388,26 @@ static bool gaudi_compute_mul_mat_id(ggml::gaudi::launcher &             l,
         n_used > 0x7FFFFFFF) {
         return false;
     }
-    const bool is_f8 = as->type == GGML_TYPE_F8_E4M3;
-    if (!(is_f8 || as->type == GGML_TYPE_F32 || as->type == GGML_TYPE_F16 || as->type == GGML_TYPE_BF16)) {
+    const bool is_f8    = as->type == GGML_TYPE_F8_E4M3;
+    const bool is_quant = moe::quant_weight_type(as->type);
+    if (!(is_f8 || is_quant || as->type == GGML_TYPE_F32 || as->type == GGML_TYPE_F16 ||
+          as->type == GGML_TYPE_BF16)) {
         return false;
+    }
+    if (is_quant) {
+        // h1408: quantized 3-D expert weights ride the dense quantized routes
+        // through a per-expert host repack (gaudi_moe_expert_repack), which
+        // reads the device weight bytes: the weight must be device-resident
+        // and its rows/slices dense with the expert stride as->nb[2].
+        if (as->data == nullptr || as->buffer == nullptr || ggml_backend_buffer_is_host(as->buffer) ||
+            !moe::quant_weight_k_ok(as->type, K) || as->nb[0] != ggml_type_size(as->type) ||
+            as->nb[1] != ggml_row_size(as->type, K) ||
+            as->nb[2] < static_cast<size_t>(N) * static_cast<size_t>(as->nb[1])) {
+            GGML_LOG_ERROR("ggml-gaudi: moe-id: quantized weight %s refused (type %s, K %lld, device %d)\n",
+                           as->name, ggml_type_name(as->type), (long long) K,
+                           (int) (as->buffer != nullptr && !ggml_backend_buffer_is_host(as->buffer)));
+            return false;
+        }
     }
     if (as->ne[3] != 1 || b->ne[3] != 1 || b->ne[0] != K || ids->ne[1] != n_tok || ids->ne[2] != 1 ||
         ids->ne[3] != 1) {
@@ -6513,6 +6553,22 @@ static bool gaudi_compute_mul_mat_id(ggml::gaudi::launcher &             l,
                 sizes.push_back(static_cast<uint32_t>(bucket.size()));
             } else if (as->type == GGML_TYPE_F8_E4M3) {
                 sizes = moe::plan_chunks_f8(static_cast<uint32_t>(bucket.size()), (uint32_t) N, (uint32_t) K);
+            } else if (is_quant) {
+                // h1408: the dense quantized route takes every column of the
+                // bucket in one launch (the token tiles / split-K handle any
+                // n_tok), so one chunk per active expert; a chunk's c is the
+                // expert's token count. Cap the columns per launch: the TPC
+                // grid's token axis is 16-bit, so n_tok == 65536 wrapped to 0
+                // (the battery's Q8_0 n_mats=16 n_used=16 n=65536 case showed
+                // an unwritten output); larger buckets are split into chunks
+                // of kMoeMaxChunkColumns, each a normal gather/route/scatter.
+                constexpr uint32_t kMoeMaxChunkColumns = 8192u;
+                uint32_t           rem                 = static_cast<uint32_t>(bucket.size());
+                while (rem > 0) {
+                    const uint32_t c = rem > kMoeMaxChunkColumns ? kMoeMaxChunkColumns : rem;
+                    sizes.push_back(c);
+                    rem -= c;
+                }
             } else {
                 const ggml_type wt = as->type;
                 const bool      bf16_seam = mme_seam_is_bf16(mme_dt, wt);
@@ -6735,6 +6791,11 @@ static bool gaudi_compute_mul_mat_id(ggml::gaudi::launcher &             l,
             }
         } else {
             ggml_tensor w_t = {};
+            // h1408: per-expert repack for quantized weights. The dense
+            // quantized route reads the repacked planes through the slice
+            // tensor's `extra` (natural_hit: src == w_t.data), so the
+            // tensor's own per-expert entry is copied into this stack extra.
+            gaudi_tensor_extra moe_ex = {};
             const size_t wts = ggml_type_size(as->type);
             w_t.type         = as->type;
             w_t.ne[0]        = K;
@@ -6742,12 +6803,21 @@ static bool gaudi_compute_mul_mat_id(ggml::gaudi::launcher &             l,
             w_t.ne[2]        = 1;
             w_t.ne[3]        = 1;
             w_t.nb[0]        = wts;
-            w_t.nb[1]        = static_cast<size_t>(K) * wts;
+            w_t.nb[1]        = ggml_row_size(as->type, K);
             w_t.nb[2]        = w_t.nb[1] * static_cast<size_t>(N);
             w_t.nb[3]        = w_t.nb[2];
             w_t.data         = static_cast<char *>(as->data) + static_cast<size_t>(ch.expert) * as->nb[2];
             w_t.buffer       = as->buffer;
             std::snprintf(w_t.name, sizeof(w_t.name), "moeid.w");
+            if (is_quant) {
+                if (state.arena == nullptr ||
+                    !ggml::gaudi::gaudi_moe_expert_repack(*state.arena, fd, as, ch.expert, &moe_ex)) {
+                    GGML_LOG_ERROR("ggml-gaudi: moe-id: expert %u repack failed (type %s)\n", ch.expert,
+                                   ggml_type_name(as->type));
+                    return false;
+                }
+                w_t.extra = &moe_ex;
+            }
 
             ggml_tensor x_t = {};
             x_t.type        = GGML_TYPE_F32;
@@ -6813,7 +6883,7 @@ static bool gaudi_compute_mul_mat_id(ggml::gaudi::launcher &             l,
                     route_ok = true;
                 }
             } else {
-                route_ok = gaudi_compute_mul_mat(l, &d_t, state);
+                route_ok = gaudi_compute_mul_mat(l, &d_t, state, /*moe_slice=*/true);
             }
             if (!route_ok) {
                 GGML_LOG_ERROR("ggml-gaudi: moe-id: expert %u dense route failed (type %s, c %u)\n", ch.expert,
@@ -8003,7 +8073,7 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher &             l,
             }
         case GGML_OP_MUL_MAT:
             // Moved out of the switch: see gaudi_compute_mul_mat above.
-            return gaudi_compute_mul_mat(l, dst, state);
+            return gaudi_compute_mul_mat(l, dst, state, /*moe_slice=*/false);
         case GGML_OP_MUL_MAT_ID:
             // h1407: MoE candidate A (host grouping, per-expert dense routes).
             return gaudi_compute_mul_mat_id(l, dst, state);
