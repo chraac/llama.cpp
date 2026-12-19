@@ -87,6 +87,11 @@ class prepared_pass_table {
         // into the cast SOB). 1 for every K=1 cast (the arm words stay
         // byte-identical); a 24-partition strip producer sets 24. Must be >= 1.
         uint32_t             cast_sod = 1;
+        // h1403 (W8): the MME -> TPC fence fan-out destinations (linear TPC
+        // indices, in the fenced epilogue launch's partition order) when
+        // GAUDI_MME_REQ_TPC_FANOUT is set: one monitor payload write per TPC
+        // fence register. Empty for every other record, byte for byte.
+        std::vector<uint8_t> fence_tpc;
     };
 
     // One finished pass of a graph: the chunk list exactly as batch_flush()
@@ -333,6 +338,36 @@ inline const char * prepared_mme_refusal(const prepared_pass_table::pass & p) {
         }
         if ((m.mme_req & ~GAUDI_MME_REQ_KNOWN_MASK) != 0) {
             return "mme record has unknown requirement bits";
+        }
+        // h1403 (W8): the fan-out record carries its TPC fence destinations;
+        // they are a bounded distinct set (0..23), only with the fan-out bit,
+        // never with the cumulative chain, and the record is the pass's only
+        // MME record (the fan-out monitor ids are a fixed range).
+        if ((m.mme_req & GAUDI_MME_REQ_TPC_FANOUT) != 0u) {
+            if (m.fence_tpc.empty()) {
+                return "mme fan-out record carries no TPC destinations";
+            }
+            if (m.fence_tpc.size() > gaudi_mme_fanout_max_tpc) {
+                return "mme fan-out record has too many TPC destinations";
+            }
+            for (size_t d = 0; d < m.fence_tpc.size(); d++) {
+                if (m.fence_tpc[d] >= gaudi_mme_fanout_max_tpc) {
+                    return "mme fan-out record names a TPC outside 0..23";
+                }
+                for (size_t e = 0; e < d; e++) {
+                    if (m.fence_tpc[e] == m.fence_tpc[d]) {
+                        return "mme fan-out record repeats a TPC destination";
+                    }
+                }
+            }
+            if ((m.mme_req & GAUDI_MME_REQ_CUMULATIVE) != 0u) {
+                return "mme fan-out and cumulative chains are mutually exclusive";
+            }
+            if (p.mmes.size() != 1) {
+                return "mme fan-out record must be the pass's only MME record";
+            }
+        } else if (!m.fence_tpc.empty()) {
+            return "mme record carries fan-out destinations without the fan-out bit";
         }
         if (i > 0 && m.after_chunks < prev_anchor) {
             return "mme records are not in non-decreasing anchor order";

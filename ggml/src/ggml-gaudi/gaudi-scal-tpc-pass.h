@@ -260,15 +260,21 @@ struct scal_pass_mme {
     // scheduler LBW_WRITE; the addresses are dcore0 OBJS-block 32-bit LBUs.
     struct mme_lbw { uint32_t addr; uint32_t val; };
     static constexpr uint32_t mme_max_lbw = 8;
+    // h1403 (W8): the one-time arming program can also configure fan-out
+    // monitor payload banks: 2 cast monitors + up to 24 TPC destination banks.
+    static constexpr uint32_t mme_max_mon = 32;
     mme_lbw  reset[mme_max_lbw] = {};  // e.g. 0x400 (MME) and 0x401 (cast) -> 0
     uint32_t n_reset            = 0;
-    mme_lbw  arm[mme_max_lbw]   = {};  // one arm word per monitor, per op
+    mme_lbw  arm[mme_max_lbw]   = {};  // one arm word per ARMED monitor, per op
     uint32_t n_arm              = 0;
     // The one-time arming (config + payload address lo/hi + data + arm, once):
     // a dcore0 monitor id, the consumer QMAN fence register it credits, and its
-    // arm word (also re-written per op above).
-    struct mme_mon { uint32_t id; uint64_t pay; uint32_t arm_word; };
-    mme_mon  mon[mme_max_lbw] = {};
+    // arm word (also re-written per op above). `config` is the mon_config word
+    // (0 for a single-write monitor; (count-1)<<5 for a multi-write fan-out
+    // group's armed monitor). An entry with arm_word == 0 is a payload bank only
+    // (configured once, never armed, no per-op re-arm).
+    struct mme_mon { uint32_t id; uint64_t pay; uint32_t arm_word; uint32_t config = 0; };
+    mme_mon  mon[mme_max_mon] = {};
     uint32_t n_mon            = 0;
     bool     arm_due          = false;  // submit the one-time arming program before this pass
 };
@@ -315,16 +321,38 @@ inline scal_pass_mme prepared_mme_to_scal(const Rec & rec, uint32_t ri) {
                         sm_objs::mon_arm_for_sob(cast_sob, cast_sod, false) };
     }
     if ((rec.mme_req & GAUDI_MME_REQ_MME_MONITOR) != 0u) {
-        m.mon[nm++] = { mon_base + 2u, 0x1000007ffc00a2dcull,
-                        sm_objs::mon_arm_for_sob(mme_sob, 2u, false) };
+        if ((rec.mme_req & GAUDI_MME_REQ_TPC_FANOUT) != 0u) {
+            // h1403 (W8): one payload write per TPC fence register; a monitor
+            // performs up to 4 consecutive payload-bank writes (config wr_num),
+            // so destination d uses bank id fanout_base + d and every d % 4 == 0
+            // is its group's armed monitor. The tail group has count = n - d.
+            const uint32_t n_dst = (uint32_t) rec.fence_tpc.size();
+            for (uint32_t d = 0; d < n_dst && nm < scal_pass_mme::mme_max_mon; d++) {
+                const bool     armed = (d % gaudi_mme_fanout_group) == 0u;
+                const uint32_t cnt   = armed ? (n_dst - d < gaudi_mme_fanout_group ? n_dst - d : gaudi_mme_fanout_group) : 0u;
+                scal_pass_mme::mme_mon e{};
+                e.id       = gaudi_mme_fanout_mon_base(0u) + d;
+                e.pay      = gaudi_mme_tpc_fence3_addr(rec.fence_tpc[d]);
+                e.arm_word = armed ? sm_objs::mon_arm_for_sob(mme_sob, 2u, false) : 0u;
+                e.config   = armed ? ((cnt - 1u) << 5) : 0u;  // mon_config wr_num at [6:5]
+                m.mon[nm++] = e;
+            }
+        } else {
+            m.mon[nm++] = { mon_base + 2u, 0x1000007ffc00a2dcull,
+                            sm_objs::mon_arm_for_sob(mme_sob, 2u, false) };
+        }
     }
     m.n_mon = nm;
     if ((rec.mme_req & GAUDI_MME_REQ_REARM) != 0u) {
-        m.n_arm = nm;
-        for (uint32_t mi = 0; mi < m.n_arm; mi++) {
-            m.arm[mi].addr =
+        // only the ARMED monitors are re-armed per op (payload banks are not)
+        for (uint32_t mi = 0; mi < nm; mi++) {
+            if (m.mon[mi].arm_word == 0u) {
+                continue;
+            }
+            m.arm[m.n_arm].addr =
                 (uint32_t) (smsync::mon_addr(0, m.mon[mi].id, smsync::mon_reg::arm) & 0xFFFFFFFFull);
-            m.arm[mi].val = m.mon[mi].arm_word;
+            m.arm[m.n_arm].val = m.mon[mi].arm_word;
+            m.n_arm++;
         }
     }
     m.arm_due = false;

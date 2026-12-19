@@ -256,9 +256,9 @@ bool scal_tpc_pass_build(const scal_pass_chunk * chunks, size_t n, const scal_pa
                 return refusef(err, "mme list %u: anchor %u is past the pass's %zu chunks", r, m.after_chunks, n);
             }
             if (m.n_reset > scal_pass_mme::mme_max_lbw || m.n_arm > scal_pass_mme::mme_max_lbw ||
-                m.n_mon > scal_pass_mme::mme_max_lbw) {
-                return refusef(err, "mme list %u: too many LBW writes/monitors (max %u each)", r,
-                               scal_pass_mme::mme_max_lbw);
+                m.n_mon > scal_pass_mme::mme_max_mon) {
+                return refusef(err, "mme list %u: too many LBW writes/monitors (max %u LBW, %u monitors)", r,
+                               scal_pass_mme::mme_max_lbw, scal_pass_mme::mme_max_mon);
             }
             if ((m.mme_req & ~GAUDI_MME_REQ_KNOWN_MASK) != 0) {
                 return refusef(err, "mme list %u: unknown requirement bits 0x%x", r, m.mme_req);
@@ -1612,12 +1612,16 @@ void scal_pass_timing_dump() {
 uint32_t scal_tpc_pass_build_arm(const scal_pass_mme::mme_mon * mon, uint32_t n, uint8_t * out,
                                  uint32_t capacity) {
     if (out == nullptr || (reinterpret_cast<uintptr_t>(out) & 3u) != 0 || mon == nullptr || n == 0 ||
-        n > scal_pass_mme::mme_max_lbw) {
+        n > scal_pass_mme::mme_max_mon) {
         return 0;
     }
     uint32_t w = 0;
     for (uint32_t i = 0; i < n; i++) {
         // scal's Monitor::configure order: config, payload addr lo, hi, data, arm.
+        // h1403 (W8): the config word carries the fan-out group's wr_num (0 for
+        // a single-write monitor, byte-identical to the pre-change value); a
+        // payload-bank-only entry (arm_word == 0) writes config + address + data
+        // and is NOT armed.
         const uint32_t addr[5] = {
             (uint32_t) (smsync::mon_addr(0, mon[i].id, smsync::mon_reg::config) & 0xFFFFFFFFull),
             (uint32_t) (smsync::mon_addr(0, mon[i].id, smsync::mon_reg::pay_addrl) & 0xFFFFFFFFull),
@@ -1626,13 +1630,14 @@ uint32_t scal_tpc_pass_build_arm(const scal_pass_mme::mme_mon * mon, uint32_t n,
             (uint32_t) (smsync::mon_addr(0, mon[i].id, smsync::mon_reg::arm) & 0xFFFFFFFFull),
         };
         const uint32_t val[5] = {
-            0u,                                     // config: long_sob 0, cq_en 0, lbw_en 0
+            mon[i].config,                          // config: long_sob 0, cq_en 0, lbw_en 0, wr_num
             (uint32_t) (mon[i].pay & 0xFFFFFFFFull),// payload address low
             (uint32_t) (mon[i].pay >> 32),          // payload address high
             1u,                                     // payload data: credit 1
             mon[i].arm_word,
         };
-        for (uint32_t r = 0; r < 5; r++) {
+        const uint32_t nw = mon[i].arm_word != 0u ? 5u : 4u;
+        for (uint32_t r = 0; r < nw; r++) {
             const uint32_t nb = ecb::sched_write_lbw(out + w, capacity - w, addr[r], val[r]);
             if (nb != SCAL_PASS_LBW_WRITE_BYTES) {
                 return 0;
@@ -2045,59 +2050,105 @@ bool scal_tpc_pass_submit(int fd, const scal_pass_chunk * chunks, size_t n, cons
         if (!m.arm_due) {
             continue;
         }
-        uint8_t        arm_prog[256] = {};
-        uint32_t       w             = 0;
-        bool           rst_ok        = true;
-        for (size_t rr = 0; rr < o.mmes.size() && rst_ok; rr++) {
+        // Deduplicated reset writes, emitted at the head of the first arming
+        // program (a watched SOB must be 0 before any monitor is armed, h1394).
+        std::vector<scal_pass_mme::mme_lbw> resets;
+        for (size_t rr = 0; rr < o.mmes.size(); rr++) {
             const scal_pass_mme & mr = o.mmes[rr];
             for (uint32_t i = 0; i < mr.n_reset; i++) {
                 bool dup = false;
-                for (size_t rp = 0; rp < rr && !dup; rp++) {
-                    for (uint32_t j = 0; j < o.mmes[rp].n_reset; j++) {
-                        if (o.mmes[rp].reset[j].addr == mr.reset[i].addr) {
-                            dup = true;
-                            break;
-                        }
-                    }
-                }
-                for (uint32_t j = 0; j < i && !dup; j++) {
-                    if (mr.reset[j].addr == mr.reset[i].addr) {
+                for (const scal_pass_mme::mme_lbw & e : resets) {
+                    if (e.addr == mr.reset[i].addr) {
                         dup = true;
+                        break;
                     }
                 }
-                if (dup) {
-                    continue;
+                if (!dup) {
+                    resets.push_back(mr.reset[i]);
                 }
-                const uint32_t nb =
-                    ecb::sched_write_lbw(arm_prog + w, (uint32_t) (sizeof(arm_prog) - w), mr.reset[i].addr,
-                                         mr.reset[i].val);
-                if (nb != SCAL_PASS_LBW_WRITE_BYTES) {
-                    rst_ok = false;
-                    break;
-                }
-                w += nb;
             }
         }
-        const uint32_t an =
-            rst_ok ? scal_tpc_pass_build_arm(m.mon, m.n_mon, arm_prog + w, (uint32_t) (sizeof(arm_prog) - w))
-                   : 0u;
-        if (an == 0) {
+        // h1403 (W8): the arming writes may not fit ONE 256-B program once the
+        // fan-out payload banks are included (an armed slot is 5 LBW = 60 B, a
+        // payload bank 4 LBW = 48 B; a 4-destination group is 17 LBW = 204 B).
+        // Split into consecutive programs on the same stream, resets first and
+        // before every arm; a group is never split (its payload banks must be
+        // configured before its armed monitor can fire).
+        std::string aerr;
+        bool        submit_failed = false;
+        auto        submit_arm_prog = [&](const uint8_t * buf, uint32_t len) -> bool {
+            const bool aok = route == scal_pass_route::vendor ? ss->submit_vendor_program(buf, len, &aerr) :
+                                                                 ss->submit_packet(buf, len, &aerr);
+            if (!aok) {
+                submit_failed = true;
+            }
+            return aok;
+        };
+        uint8_t  arm_prog[256] = {};
+        uint32_t w             = 0;
+        bool     ok            = true;
+        auto     flush_prog    = [&]() -> bool {
+            if (w == 0) {
+                return true;
+            }
+            if (!submit_arm_prog(arm_prog, w)) {
+                return false;
+            }
+            std::memset(arm_prog, 0, sizeof(arm_prog));
+            w = 0;
+            return true;
+        };
+        for (const scal_pass_mme::mme_lbw & rs : resets) {
+            if (ecb::sched_write_lbw(arm_prog + w, (uint32_t) (sizeof(arm_prog) - w), rs.addr, rs.val) !=
+                SCAL_PASS_LBW_WRITE_BYTES) {
+                ok = false;
+                break;
+            }
+            w += SCAL_PASS_LBW_WRITE_BYTES;
+        }
+        uint32_t gi = 0;
+        while (ok && gi < m.n_mon) {
+            uint32_t gj = gi + 1;
+            if (m.mon[gi].arm_word != 0u) {
+                while (gj < m.n_mon && m.mon[gj].arm_word == 0u) {
+                    gj++;
+                }
+            }
+            uint32_t g_need = 0;
+            for (uint32_t t = gi; t < gj; t++) {
+                g_need += (m.mon[t].arm_word != 0u ? 5u : 4u) * SCAL_PASS_LBW_WRITE_BYTES;
+            }
+            if (w > 0 && w + g_need > sizeof(arm_prog)) {
+                if (!flush_prog()) {
+                    ok = false;
+                    break;
+                }
+            }
+            const uint32_t an = scal_tpc_pass_build_arm(m.mon + gi, gj - gi, arm_prog + w,
+                                                         (uint32_t) (sizeof(arm_prog) - w));
+            if (an == 0) {
+                ok = false;
+                break;
+            }
+            w += an;
+            gi = gj;
+        }
+        if (ok && !flush_prog()) {
+            ok = false;
+        }
+        if (!ok) {
+            if (submit_failed) {
+                if (o.mmes.size() == 1) {
+                    return refusef(err, "mme list: one-time arming submit failed: %s",
+                                   aerr.empty() ? "(no reason reported)" : aerr.c_str());
+                }
+                return refusef(err, "mme list %zu: one-time arming submit failed: %s", r,
+                               aerr.empty() ? "(no reason reported)" : aerr.c_str());
+            }
             if (o.mmes.size() == 1) {
                 return refuse(err, "mme list: one-time arming program build failed");
             }
             return refusef(err, "mme list %zu: one-time arming program build failed", r);
-        }
-        w += an;
-        std::string aerr;
-        const bool  aok = route == scal_pass_route::vendor ? ss->submit_vendor_program(arm_prog, w, &aerr) :
-                                                             ss->submit_packet(arm_prog, w, &aerr);
-        if (!aok) {
-            if (o.mmes.size() == 1) {
-                return refusef(err, "mme list: one-time arming submit failed: %s",
-                               aerr.empty() ? "(no reason reported)" : aerr.c_str());
-            }
-            return refusef(err, "mme list %zu: one-time arming submit failed: %s", r,
-                           aerr.empty() ? "(no reason reported)" : aerr.c_str());
         }
     }
     for (uint32_t p = 0; p < plan.n_programs; p++) {

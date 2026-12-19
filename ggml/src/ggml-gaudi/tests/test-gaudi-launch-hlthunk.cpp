@@ -2682,4 +2682,202 @@ TEST_F(HlthunkLauncherTest, BatchArenaReservationBytesMatchTheAutoFlushGuard) {
     env_writer::setenv("GGML_GAUDI_BATCH", "0", 1);
 }
 
+// h1403 (W8): the MME -> TPC fence fan-out record. One armed monitor performs
+// up to 4 payload writes (mon config wr_num = count-1) from consecutive
+// payload banks, one per active TPC's CP_FENCE3_RDATA[4] register; monitor ids
+// 1312..1335 are reserved for the chain (disjoint from 1300..1311). Only armed
+// entries carry a per-op re-arm word: 2 cast + ceil(n/4) fan-out <= 8 LBW.
+TEST(GaudiMmeFanout, MonitorGroupsAndArmWords) {
+    using namespace ggml::gaudi;
+    prepared_pass_table::mme_record rec{};
+    rec.present                               = true;
+    rec.raw.present                           = 1;
+    rec.raw.cb_bytes                          = 776;
+    rec.raw.cb_dev_va                         = 0x100000820ull;
+    rec.raw.recipe_base_offset                = 0x820;
+    rec.raw.recipe_base_index                 = 0;
+    rec.raw.target_value                      = 5;
+    rec.raw.cmpt_group_index                  = 0;
+    rec.raw.static_chunks                     = 2;
+    rec.raw.static_ecb_list_eng_offset_chunks = 1;
+    rec.after_chunks                          = 48;
+    rec.fenced                                = true;
+    rec.mme_req = GAUDI_MME_REQ_CAST_MONITORS | GAUDI_MME_REQ_MME_MONITOR | GAUDI_MME_REQ_RESETS |
+                  GAUDI_MME_REQ_REARM | GAUDI_MME_REQ_TPC_FANOUT;
+    rec.cast_sod  = 24;
+    rec.fence_tpc = { 0, 1, 6, 7, 23 };
+    const scal_pass_mme m = prepared_mme_to_scal(rec, 0);
+    EXPECT_EQ(m.n_mon, 7u) << "2 cast monitors + 5 destination banks";
+    EXPECT_EQ(m.n_arm, 4u) << "2 cast + 2 armed fan-out monitors (groups of 4)";
+    EXPECT_EQ(m.mon[0].id, 1300u);
+    EXPECT_EQ(m.mon[1].id, 1301u);
+    EXPECT_EQ(m.mon[2].id, 1312u);
+    EXPECT_EQ(m.mon[2].pay, gaudi_mme_tpc_fence3_addr(0u));
+    EXPECT_EQ(m.mon[2].pay, 0x1000007ffc00a2dcull) << "TPC0 is the shipped single-part payload";
+    EXPECT_EQ(m.mon[2].config, 3u << 5) << "wr_num=3: four payload writes";
+    EXPECT_EQ(m.mon[2].arm_word, sm_objs::mon_arm_for_sob(0x400u, 2u, false));
+    for (uint32_t d = 1; d < 4u; d++) {
+        EXPECT_EQ(m.mon[2 + d].id, 1312u + d);
+        EXPECT_EQ(m.mon[2 + d].pay, gaudi_mme_tpc_fence3_addr(rec.fence_tpc[d]));
+        EXPECT_EQ(m.mon[2 + d].config, 0u);
+        EXPECT_EQ(m.mon[2 + d].arm_word, 0u) << "a payload bank is never armed";
+    }
+    EXPECT_EQ(gaudi_mme_tpc_fence3_addr(6u), 0x1000007ffc20a2dcull) << "dcore1/tpc0";
+    EXPECT_EQ(m.mon[6].id, 1316u) << "second group's armed monitor";
+    EXPECT_EQ(m.mon[6].pay, gaudi_mme_tpc_fence3_addr(23u));
+    EXPECT_EQ(m.mon[6].pay, 0x1000007ffc65a2dcull) << "dcore3/tpc5";
+    EXPECT_EQ(m.mon[6].config, 0u) << "tail group count 1 -> wr_num 0";
+    EXPECT_EQ(m.mon[6].arm_word, sm_objs::mon_arm_for_sob(0x400u, 2u, false));
+    // only the armed monitors are re-armed per op, in record order
+    EXPECT_EQ(m.arm[0].addr, (uint32_t) (smsync::mon_addr(0, 1300u, smsync::mon_reg::arm) & 0xFFFFFFFFull));
+    EXPECT_EQ(m.arm[1].addr, (uint32_t) (smsync::mon_addr(0, 1301u, smsync::mon_reg::arm) & 0xFFFFFFFFull));
+    EXPECT_EQ(m.arm[2].addr, (uint32_t) (smsync::mon_addr(0, 1312u, smsync::mon_reg::arm) & 0xFFFFFFFFull));
+    EXPECT_EQ(m.arm[3].addr, (uint32_t) (smsync::mon_addr(0, 1316u, smsync::mon_reg::arm) & 0xFFFFFFFFull));
+    EXPECT_EQ(m.arm[2].val, m.mon[2].arm_word);
+    EXPECT_EQ(m.arm[3].val, m.mon[6].arm_word);
+
+    // the one-time arming builder: an armed slot is 5 LBW (config, addr lo/hi,
+    // data, arm), a payload bank 4 LBW (no arm).
+    uint8_t arm_out[256] = {};
+    EXPECT_EQ(scal_tpc_pass_build_arm(m.mon + 2, 4, arm_out, sizeof(arm_out)), 17u * SCAL_PASS_LBW_WRITE_BYTES);
+    EXPECT_EQ(scal_tpc_pass_build_arm(m.mon + 6, 1, arm_out, sizeof(arm_out)), 5u * SCAL_PASS_LBW_WRITE_BYTES);
+
+    // the full 24-TPC fan-out: 2 + 24 entries, 2 + 6 = 8 re-arm LBWs (the cap).
+    rec.fence_tpc.clear();
+    for (uint32_t t = 0; t < 24u; t++) {
+        rec.fence_tpc.push_back((uint8_t) t);
+    }
+    scal_pass_mme m24 = prepared_mme_to_scal(rec, 0);
+    EXPECT_EQ(m24.n_mon, 26u);
+    EXPECT_EQ(m24.n_arm, 8u);
+    for (uint32_t g = 0; g < 6u; g++) {
+        EXPECT_EQ(m24.mon[2 + 4u * g].id, gaudi_mme_fanout_mon_base(g));
+        EXPECT_EQ(m24.mon[2 + 4u * g].config, 3u << 5);
+        EXPECT_EQ(m24.mon[2 + 4u * g].arm_word, sm_objs::mon_arm_for_sob(0x400u, 2u, false));
+        for (uint32_t j = 1; j < 4u; j++) {
+            EXPECT_EQ(m24.mon[2 + 4u * g + j].arm_word, 0u);
+            EXPECT_EQ(m24.mon[2 + 4u * g + j].pay, gaudi_mme_tpc_fence3_addr(4u * g + j));
+        }
+    }
+    EXPECT_EQ(gaudi_mme_fanout_mon_base(5u) + 3u, 1335u);
+
+    // the merged scheduler program with a full fan-out record fits one 256-B
+    // chunk: header 48 + resets 2*12 + arms 8*12 + (3 TPC lists + 1 MME)*12.
+    m24.arm_due = false;
+    m24.after_chunks = 48u;
+    std::vector<scal_pass_chunk> chunks;
+    for (uint32_t l = 0; l < 3u; l++) {
+        for (uint32_t t = 0; t < 24u; t++) {
+            chunks.push_back({ 0x10000000ull + (uint64_t) chunks.size() * 0x800ull, 256u, gaudi2_tpc_qid(t, 0), 0u });
+        }
+    }
+    scal_pass_opts o{};
+    o.recipe_base_va = 0x10000000ull;
+    o.mmes.push_back(m24);
+    std::vector<uint8_t> area(8192u, 0), prog(256u, 0);
+    scal_tpc_pass_plan   plan{};
+    std::string          err;
+    ASSERT_TRUE(scal_tpc_pass_build(chunks.data(), chunks.size(), o, area.data(), (uint32_t) area.size(),
+                                    0x10000000u, prog.data(), (uint32_t) prog.size(), &plan, &err))
+        << err;
+    EXPECT_EQ(plan.n_lists, 4u) << "3 TPC lists (amax, quant, epilogue) + 1 MME dispatch";
+    EXPECT_EQ(plan.n_descriptors, 72u);
+    EXPECT_EQ(plan.program_bytes, 216u);
+}
+
+// h1403 (W8): the fan-out record's L10 validation and round trip.
+TEST(GaudiPassTable, FanoutRecordValidationAndRoundTrip) {
+    using namespace ggml::gaudi;
+    prepared_pass_table::pass p;
+    p.chunks.resize(2);
+    p.chunks[0] = { 0x90000040ull, 24u, 20u };
+    p.chunks[1] = { 0x90000060ull, 24u, 21u };
+    p.mmes.resize(1);
+    auto & m                      = p.mmes[0];
+    m.present                     = true;
+    m.raw.present                 = 1;
+    m.raw.cb_bytes                = 776;
+    m.raw.cb_dev_va               = 0x90005000ull;
+    m.raw.recipe_base_offset      = 0x820;
+    m.raw.target_value            = 5;
+    m.raw.cmpt_group_index        = 0;
+    m.after_chunks                = 2;
+    m.cb0.assign(776, 0x11);
+    m.cb1.assign(776, 0x22);
+    m.fenced = true;
+    m.mme_req = GAUDI_MME_REQ_CAST_MONITORS | GAUDI_MME_REQ_MME_MONITOR | GAUDI_MME_REQ_RESETS |
+                GAUDI_MME_REQ_REARM | GAUDI_MME_REQ_TPC_FANOUT;
+    m.cast_sod  = 24;
+    m.fence_tpc = { 0, 3, 7 };
+    ASSERT_TRUE(prepared_mme_valid(p));
+    EXPECT_EQ(prepared_mme_store_refusal(p, true, true), nullptr);
+
+    prepared_pass_table   table;
+    constexpr uint64_t    key   = 0xF1403;
+    constexpr uint64_t    sram  = 0x90000000ull;
+    std::vector<uint64_t> words = { 0x41 };
+    prepared_pass_table::entry e;
+    e.gen = 1;
+    e.base = sram;
+    e.gen_repack = 0;
+    e.words = words;
+    e.passes.push_back(p);
+    ASSERT_EQ(table.insert(key, std::move(e), false, true), -1);
+    const prepared_pass_table::entry * hit = table.find(key, words, 1, sram, 0, sram, 0x10000);
+    ASSERT_NE(hit, nullptr);
+    ASSERT_EQ(hit->passes[0].mmes.size(), 1u);
+    EXPECT_EQ(hit->passes[0].mmes[0].fence_tpc, (std::vector<uint8_t>{ 0, 3, 7 }));
+    std::vector<prepared_pass_table::mme_record> pending;
+    bool                                         cast_a = true, fence_a = true;
+    int                                          copies = 0;
+    std::string                                  why;
+    ASSERT_TRUE(mme_replay_apply(hit->passes[0], pending, cast_a, fence_a,
+                                 [&](uint64_t, const std::vector<uint8_t> &) { copies++; return true; }, &why))
+        << why;
+    ASSERT_EQ(pending.size(), 1u);
+    EXPECT_EQ(pending[0].mme_req & GAUDI_MME_REQ_TPC_FANOUT, GAUDI_MME_REQ_TPC_FANOUT);
+    EXPECT_EQ(pending[0].fence_tpc, (std::vector<uint8_t>{ 0, 3, 7 }));
+    EXPECT_EQ(copies, 2);
+
+    auto refusal = [](const prepared_pass_table::pass & x) {
+        const char * w = prepared_mme_refusal(x);
+        return w == nullptr ? std::string() : std::string(w);
+    };
+    {
+        prepared_pass_table::pass bad = p;
+        bad.mmes[0].fence_tpc.clear();
+        EXPECT_NE(refusal(bad).find("no TPC destinations"), std::string::npos) << refusal(bad);
+    }
+    {
+        prepared_pass_table::pass bad = p;
+        bad.mmes[0].fence_tpc         = { 0, 0 };
+        EXPECT_NE(refusal(bad).find("repeats"), std::string::npos) << refusal(bad);
+    }
+    {
+        prepared_pass_table::pass bad = p;
+        bad.mmes[0].fence_tpc         = { 24 };
+        EXPECT_NE(refusal(bad).find("outside 0..23"), std::string::npos) << refusal(bad);
+    }
+    {
+        prepared_pass_table::pass bad = p;
+        bad.mmes[0].fence_tpc.assign(25, 0);
+        EXPECT_NE(refusal(bad).find("too many"), std::string::npos) << refusal(bad);
+    }
+    {
+        prepared_pass_table::pass bad = p;
+        bad.mmes[0].mme_req &= ~GAUDI_MME_REQ_TPC_FANOUT;
+        EXPECT_NE(refusal(bad).find("without the fan-out bit"), std::string::npos) << refusal(bad);
+    }
+    {
+        prepared_pass_table::pass bad = p;
+        bad.mmes[0].mme_req |= GAUDI_MME_REQ_CUMULATIVE;
+        EXPECT_NE(refusal(bad).find("mutually exclusive"), std::string::npos) << refusal(bad);
+    }
+    {
+        prepared_pass_table::pass bad = p;
+        bad.mmes.push_back(p.mmes[0]);
+        EXPECT_NE(refusal(bad).find("only MME record"), std::string::npos) << refusal(bad);
+    }
+}
+
 } // namespace

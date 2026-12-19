@@ -1785,6 +1785,24 @@ class hlthunk_launcher final : public launcher {
                 mme_cast_sod_   = gaudi_mme_cast_sod_for_parts((uint32_t) part_list.size());
                 mme_cast_armed_ = false;  // consumed by this launch's partitions
             }
+            // h1403 (W8): the MME -> TPC fence fan-out capture. The armed
+            // launch's ACTIVE partitions (part_list already drops zero-item
+            // tails) name the TPCs whose QMAN fence registers the MME monitors
+            // must credit. Captured before the build block so a build-cache hit
+            // cannot skip it; the head fence packet is emitted on the same flag.
+            const bool mme_fence_fanout_this = mme_fence_next_fanout_;
+            const bool mme_fence_launch = mme_fence_next_tpc_ || mme_fence_next_fanout_;
+            if (mme_fence_next_fanout_) {
+                mme_fence_tpcs_.clear();
+                for (const partition & pp : part_list) {
+                    const uint32_t t = gaudi2_tpc_index_for_qid(pp.qid);
+                    if (t != GAUDI2_TPC_INDEX_INVALID && t < gaudi_mme_fanout_max_tpc) {
+                        mme_fence_tpcs_.push_back((uint8_t) t);
+                    }
+                }
+                mme_fence_next_fanout_ = false;
+                mme_fence_fanout_done_ = !mme_fence_tpcs_.empty();
+            }
 
             h579_mark(ggml::gaudi::h579::l_pre_plan);
             if (h579_on) {
@@ -1888,7 +1906,8 @@ class hlthunk_launcher final : public launcher {
                 // a hit could return a prefixed program where a plain one (or
                 // vice versa) is required. It is opt-in anyway; disable it while
                 // this form is active so the per-engine set stays authoritative.
-                const bool       cache_on = build_cache_on && batch_op_delay_ == 0 && !(batch_ && launch_form_ == 5);
+                const bool       cache_on = build_cache_on && batch_op_delay_ == 0 && !(batch_ && launch_form_ == 5) &&
+                                      !mme_fence_launch;
                 cb_key_rec       key_rec;
                 uint64_t         key = 0;
                 const built_cb * hit = nullptr;
@@ -1968,7 +1987,7 @@ class hlthunk_launcher final : public launcher {
                     // engine fence the MME monitors credit (id 3, target 1, dec 1).
                     // build_program's layout offsets then include the 8-B head, so
                     // the per-partition patches stay right. One-shot per launch.
-                    const bool tpc_fence = mme_fence_next_tpc_;
+                    const bool tpc_fence = mme_fence_launch;
                     if (tpc_fence) {
                         prog.fence(3, 1, 1, cb::barrier::msg);
                     }
@@ -2029,7 +2048,39 @@ class hlthunk_launcher final : public launcher {
                     // the previous chunk on THIS partition's queue, 0 if none
                     // (the first chunk on the queue in this pass). Taken before
                     // the push so the per-queue order is the chunk order.
-                    const uint64_t    carry  = (pub_behalf_ && pub_op_) ? pub_take(p.qid) : 0;
+                    uint64_t          carry  = (pub_behalf_ && pub_op_) ? pub_take(p.qid) : 0;
+                    // h1403 (W8): a fan-out-fenced CB stalls at its head
+                    // packet_fence until the MME completes, so its kernel
+                    // prologue cannot publish the predecessor's word. A carry
+                    // from an op OTHER than the immediately preceding launch may
+                    // be awaited by an earlier op (the activation quant waits on
+                    // amax's partitions; on a TPC the epilogue shares with amax
+                    // but quant does not, amax's word is otherwise publishable
+                    // only here -> deadlock). Capture an empty wait_idx program
+                    // that publishes it BEFORE the fenced CB; it folds into the
+                    // same CB as the head program (the separate-chunk form would
+                    // split the TPC's list and blow the 256-B scheduler budget).
+                    // A carry from the immediately preceding op cannot be awaited
+                    // by an earlier op (deps are backward-only), so the shipped
+                    // one-part widen paths keep their exact chunk bytes.
+                    std::vector<uint8_t> fence_pub_cb;
+                    uint64_t             fence_pub_key  = 0;
+                    uint8_t              fence_pub_pref = 0;
+                    if (batch_ && mme_fence_fanout_this && carry != 0 && wait_idx_kernel_ != nullptr) {
+                        uint32_t pend_op = UINT32_MAX;
+                        const auto itp   = batch_pub_op_.find(p.qid);
+                        if (itp != batch_pub_op_.end()) {
+                            pend_op = itp->second;
+                        }
+                        if (pend_op + 1u != batch_op) {
+                            std::vector<uint32_t> no_idx;
+                            if (!batch_push_wait_idx(p.qid, gaudi2_qid_dcore(p.qid), no_idx, carry, &fence_pub_cb,
+                                                     &fence_pub_key, &fence_pub_pref)) {
+                                return -1;
+                            }
+                            carry = 0;
+                        }
+                    }
                     uint8_t *         dst    = nullptr;
                     if (batch_) {
                         // build into scratch so the bytes can be hashed for the
@@ -2102,6 +2153,15 @@ class hlthunk_launcher final : public launcher {
                             (!wait_by_part.empty() && i < wait_by_part.size() && !wait_by_part[i].empty()) ?
                                 &wait_by_part[i] :
                                 nullptr;
+                        uint64_t wait_key =
+                            wait_cb != nullptr && i < wait_key_by_part.size() ? wait_key_by_part[i] : 0;
+                        bool wait_pref =
+                            wait_cb != nullptr && i < wait_prefixed_by_part.size() && wait_prefixed_by_part[i] != 0;
+                        if (wait_cb == nullptr && !fence_pub_cb.empty()) {
+                            wait_cb   = &fence_pub_cb;
+                            wait_key  = fence_pub_key;
+                            wait_pref = fence_pub_pref != 0;
+                        }
                         const bool fold = wait_cb != nullptr && (uint32_t) (wait_cb->size() + cb_size) <= 0x2000;
                         uint64_t   pkey = tmpl_key;
                         if (img_arena_) {
@@ -2115,7 +2175,7 @@ class hlthunk_launcher final : public launcher {
                                 // the folded CB also embeds the wait program, so
                                 // its content key carries the wait's O(1) key
                                 // (the merged bytes are still verified on a hit)
-                                pkey = arena_mix(pkey, wait_key_by_part[i]);
+                                pkey = arena_mix(pkey, wait_key);
                             }
                         }
                         // h34: perturb the key (collision probe)
@@ -2132,7 +2192,6 @@ class hlthunk_launcher final : public launcher {
                         // program, so the chunk is "prefixed" if either program
                         // in it was built with the prefix (the list-cache
                         // identity must carry the layout either way).
-                        const bool wait_pref = i < wait_prefixed_by_part.size() && wait_prefixed_by_part[i] != 0;
                         if (fold) {
                             std::vector<uint8_t> merged(wait_cb->size() + cb_size);
                             memcpy(merged.data(), wait_cb->data(), wait_cb->size());
@@ -2180,6 +2239,7 @@ class hlthunk_launcher final : public launcher {
                     // pass's tail signal chunk does).
                     if (pub_behalf_ && pub_op_) {
                         pub_put(p.qid, pub_va);
+                        batch_pub_op_[p.qid] = batch_op;
                     }
                     // (chunk carrier: the publish word is pushed later, when and
                     // only if an op in this pass turns out to wait on it)
@@ -2649,6 +2709,9 @@ class hlthunk_launcher final : public launcher {
         mme_cast_sod_      = 1;
         mme_cumulative_    = false;
         mme_cumulative_plant_ = false;
+        mme_fence_next_fanout_ = false;
+        mme_fence_fanout_done_ = false;
+        mme_fence_tpcs_.clear();
     }
 
     // h1394: arm the cumulative-SOB chain for the MME records queued into the
@@ -2703,6 +2766,20 @@ class hlthunk_launcher final : public launcher {
         // DIAG bit 1: no widen fence (no head packet).
         if ((mme_diag_ & 1u) == 0u) {
             mme_fence_next_tpc_ = true;
+        }
+        return true;
+    }
+
+    // h1403 (W8): the fan-out widen. Same head fence packet on the next
+    // launch, but the record's MME monitor set is built from the ACTIVE
+    // partitions' TPC indices (captured in launch()) instead of the fixed
+    // TPC0 credit, so an N-partition epilogue on N TPCs is ordered.
+    bool mme_fence_widen_fanout() {
+        if (!mme_in_pass_mode()) {
+            return false;
+        }
+        if ((mme_diag_ & 1u) == 0u) {
+            mme_fence_next_fanout_ = true;
         }
         return true;
     }
@@ -3416,6 +3493,11 @@ class hlthunk_launcher final : public launcher {
     // per queue: the completion word of the last chunk pushed on it that no
     // later chunk has published yet. 0 = nothing pending.
     std::unordered_map<uint32_t, uint64_t> batch_pub_pending_;
+    // h1403 (W8): the op that produced each pending word (for the fan-out
+    // fence's publish-before-fence decision: a carry from the immediately
+    // preceding op cannot be awaited by an earlier op, so the fenced CB may
+    // publish it normally; a stale-by-one carry may be, and is pre-published).
+    std::unordered_map<uint32_t, uint32_t> batch_pub_op_;
     uint64_t                               behalf_chunks_ = 0;  // census: chunks that carried a publish
     uint64_t              sig_tail_chunks_ = 0;  // census: tail signal chunks (pub_chunks_ counts them too)
     // h29 item 2 census: the dependency graph's shape (see the teardown line)
@@ -3584,6 +3666,15 @@ class hlthunk_launcher final : public launcher {
     uint32_t              mme_cast_sod_             = 1;
     uint32_t              mme_cast_sob_             = 0;
     bool                  mme_fence_next_tpc_       = false;
+    // h1403 (W8): the fan-out widen. `mme_fence_next_fanout_` makes the next
+    // launch head with the same engine fence packet and capture its ACTIVE
+    // partitions' TPC indices into `mme_fence_tpcs_`; the next flush attaches
+    // them to the pass's last MME record (GAUDI_MME_REQ_TPC_FANOUT). The
+    // armed-destination list lets a geometry change re-configure the monitors.
+    bool                  mme_fence_next_fanout_    = false;
+    bool                  mme_fence_fanout_done_    = false;
+    std::vector<uint8_t>  mme_fence_tpcs_;
+    std::vector<uint8_t>  mme_fanout_armed_tpcs_;
     std::unordered_set<uint32_t> mme_monitors_armed_;
     // h1391: the last L10 MME-store refusal name logged, so a refused graph
     // names itself once instead of once per token.
@@ -6932,6 +7023,7 @@ class hlthunk_launcher final : public launcher {
             }
         }
         batch_pub_pending_.clear();
+        batch_pub_op_.clear();
         return true;
     }
 
@@ -7763,10 +7855,29 @@ class hlthunk_launcher final : public launcher {
                                                                                mme_cumulative_plant) :
                                                prepared_mme_to_scal(pass_cache_mme_cur_[ri], ri);
                 m.arm_due       = false;
-                for (uint32_t mi = 0; mi < m.n_mon; mi++) {
-                    if (mme_monitors_armed_.count(m.mon[mi].id) == 0) {
-                        m.arm_due = true;
-                        break;
+                const bool fanout =
+                    !cumulative && (pass_cache_mme_cur_[ri].mme_req & GAUDI_MME_REQ_TPC_FANOUT) != 0u;
+                if (fanout) {
+                    // h1403 (W8): the fan-out monitors must be re-configured
+                    // whenever the epilogue's destination set changes (their
+                    // payload banks are written once per id). Re-arm on a
+                    // geometry change or when an armed id was never scoped.
+                    bool need = mme_fanout_armed_tpcs_ != pass_cache_mme_cur_[ri].fence_tpc;
+                    if (!need) {
+                        for (uint32_t mi = 0; mi < m.n_mon; mi++) {
+                            if (m.mon[mi].arm_word != 0u && mme_monitors_armed_.count(m.mon[mi].id) == 0) {
+                                need = true;
+                                break;
+                            }
+                        }
+                    }
+                    m.arm_due = need;
+                } else {
+                    for (uint32_t mi = 0; mi < m.n_mon; mi++) {
+                        if (mme_monitors_armed_.count(m.mon[mi].id) == 0) {
+                            m.arm_due = true;
+                            break;
+                        }
                     }
                 }
                 opts.mmes.push_back(m);
@@ -7799,13 +7910,20 @@ class hlthunk_launcher final : public launcher {
         // here; the cursor is cleared by the store site or the next flush.
         if (submitted) {
             // h1391: record every monitor id whose one-time arming program went
-            // out before this pass (K=1: the one triple, as before).
-            for (const scal_pass_mme & m : opts.mmes) {
+            // out before this pass (K=1: the one triple, as before). h1403: a
+            // fan-out record also records the destination list its monitors
+            // were just configured with.
+            for (uint32_t ri = 0; ri < opts.mmes.size(); ri++) {
+                const scal_pass_mme & m = opts.mmes[ri];
                 if (!m.arm_due) {
                     continue;
                 }
                 for (uint32_t mi = 0; mi < m.n_mon; mi++) {
                     mme_monitors_armed_.insert(m.mon[mi].id);
+                }
+                if (ri < pass_cache_mme_cur_.size() &&
+                    (pass_cache_mme_cur_[ri].mme_req & GAUDI_MME_REQ_TPC_FANOUT) != 0u) {
+                    mme_fanout_armed_tpcs_ = pass_cache_mme_cur_[ri].fence_tpc;
                 }
             }
         }
@@ -7857,6 +7975,19 @@ class hlthunk_launcher final : public launcher {
         if (!pending_mme_.empty()) {
             pass_cache_mme_cur_ = std::move(pending_mme_);
             pending_mme_.clear();
+        }
+        // h1403 (W8): attach the fan-out fence destinations captured by the
+        // armed epilogue launch to the pass's last MME record. A replay's
+        // restored records already carry the bit and the list; the live capture
+        // is empty there.
+        if (mme_fence_fanout_done_) {
+            if (!pass_cache_mme_cur_.empty()) {
+                auto & rec = pass_cache_mme_cur_.back();
+                rec.mme_req |= GAUDI_MME_REQ_TPC_FANOUT;
+                rec.fence_tpc.assign(mme_fence_tpcs_.begin(), mme_fence_tpcs_.end());
+            }
+            mme_fence_fanout_done_ = false;
+            mme_fence_tpcs_.clear();
         }
         // h1394: the cumulative-chain selection belongs to the pass just
         // captured; clear it so the next K=1 pass keeps the disjoint chain. The
@@ -8662,6 +8793,7 @@ class hlthunk_launcher final : public launcher {
         order_chunk_kind_.clear();  // §27.34: the stall dump owns its own copy
         order_chunk_arg_.clear();
         batch_pub_pending_.clear();
+        batch_pub_op_.clear();
         batch_ranges_.clear();  // S20: on submit it moved into inflight_ranges_
         batch_so_next_[0] = batch_so_next_[1] = batch_so_next_[2] = batch_so_next_[3] = 0;
         batch_ring_pos_ = (batch_ring_pos_ + 1) % batch_ring;
@@ -9127,6 +9259,11 @@ bool gaudi_launcher_mme_cast_signal(launcher & l, uint32_t sob32) {
 bool gaudi_launcher_mme_fence_widen(launcher & l) {
     hlthunk_launcher * h = dynamic_cast<hlthunk_launcher *>(&l);
     return h != nullptr && h->mme_fence_widen();
+}
+
+bool gaudi_launcher_mme_fence_widen_fanout(launcher & l) {
+    hlthunk_launcher * h = dynamic_cast<hlthunk_launcher *>(&l);
+    return h != nullptr && h->mme_fence_widen_fanout();
 }
 
 bool gaudi_launcher_mme_cumulative(launcher & l, bool on, bool plant) {

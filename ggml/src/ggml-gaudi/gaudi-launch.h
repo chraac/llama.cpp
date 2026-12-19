@@ -633,9 +633,33 @@ constexpr uint32_t GAUDI_MME_REQ_REARM         = 1u << 3;  // re-write every mon
 // h1394: every record of a K=2 pass uses the shared cumulative-SOB chain above
 // (all-or-none across the pass; K=1 never sets it and keeps the disjoint bytes).
 constexpr uint32_t GAUDI_MME_REQ_CUMULATIVE    = 1u << 4;
+// h1403 (W8): per-TPC MME -> TPC fence fan-out for the merged FP8 claim.
+// A TPC descriptor's packet_fence{id 3} compares the CB's OWN QMAN's
+// CP_FENCE3_RDATA[4] (the lower-CP context, offset 0x2dc; the shipped MME
+// monitor credits only TPC0's register 0x1000007ffc00a2dc). To release an
+// N-partition epilogue spanning N TPCs, the record's MME monitor set fans out:
+// each armed monitor watches the same MME SOB (gaudi_mme_sob_mme(ri), target 2)
+// and performs up to 4 payload writes (mon config wr_num = count-1) from
+// consecutive monitor payload banks, one per TPC's fence register. Monitor ids
+// 1312..1335 are reserved for this chain (disjoint from 1300..1311 used by
+// K=1/K>1/cumulative): destination d (0-based) uses bank id
+// gaudi_mme_fanout_mon_base(0) + d, and every d % 4 == 0 is the group's armed
+// monitor (its payload banks are d .. d+3 or the tail of the list).
+constexpr uint32_t GAUDI_MME_REQ_TPC_FANOUT    = 1u << 5;
 constexpr uint32_t GAUDI_MME_REQ_KNOWN_MASK    = GAUDI_MME_REQ_CAST_MONITORS | GAUDI_MME_REQ_MME_MONITOR |
                                                  GAUDI_MME_REQ_RESETS | GAUDI_MME_REQ_REARM |
-                                                 GAUDI_MME_REQ_CUMULATIVE;
+                                                 GAUDI_MME_REQ_CUMULATIVE | GAUDI_MME_REQ_TPC_FANOUT;
+constexpr uint32_t gaudi_mme_fanout_mon_base(uint32_t g) { return 1312u + 4u * g; }
+constexpr uint32_t gaudi_mme_fanout_max_tpc    = 24u;  // enabled TPC indices 0..23
+constexpr uint32_t gaudi_mme_fanout_group      = 4u;   // max writes per monitor (wr_num 2 bits)
+// CP_FENCE3_RDATA[4] of TPC tpc_index's QMAN: the register a TPC descriptor's
+// packet_fence{id 3} compares and the monitor payload writes. TPC0 is
+// 0x1000007ffc00a2dc (the shipped single-part widen's payload); each dcore is
+// 0x200000 apart and each TPC within a dcore 0x10000.
+constexpr uint64_t gaudi_mme_tpc_fence3_addr(uint32_t tpc_index) {
+    return 0x1000007ffc00a2dcull + (uint64_t) (tpc_index / 6u) * 0x200000ull +
+           (uint64_t) (tpc_index % 6u) * 0x10000ull;
+}
 
 // h1391 Item 1 fallback: a strip-per-pass route. One MME strip per pass: after
 // each strip's (cast -> MME -> widen -> trim) the claim flushes the pass, so

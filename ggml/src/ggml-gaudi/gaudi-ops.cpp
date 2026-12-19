@@ -4446,15 +4446,16 @@ bool mme_mul_mat_fp8_claim(ggml::gaudi::launcher & l,
         d.index_space[1]    = 1;
         d.n_inputs          = 4;
         d.n_outputs         = 1;
-        // h1403 card fix: the merged pass arms mme_fence_widen(), whose 8-B
-        // head packet is ONE engine-fence wait (id 3, target 1, dec 1) credited
-        // once by the MME monitor; the shipped post-MME launches (the f16 GEMM
-        // widen and the strip store) run 1 partition for exactly this reason.
-        // A multi-partition fenced launch leaves every partition but the one
-        // that took the credit spinning on the fence (the device stalls and the
-        // pass never retires). The non-merged fallback has no fence and keeps
-        // the full fan-out.
-        d.parts_hint        = declared ? 1u : fp8::kClaimParts;
+        // h1403 (W8): the merged pass orders the epilogue behind the MME with
+        // the fan-out widen (gaudi_launcher_mme_fence_widen_fanout): each
+        // active epilogue partition's CB heads with packet_fence{id 3, target
+        // 1, dec 1} on its OWN TPC QMAN, and the record's MME monitor set
+        // credits every active TPC's fence register (up to 4 payload writes
+        // per armed monitor). The full fan-out is what makes the epilogue
+        // bandwidth-bound; a single-credit fence deadlocks any multi-partition
+        // launch. The non-merged fallback has no fence and keeps the same
+        // fan-out.
+        d.parts_hint        = fp8::kClaimParts;
         d.n_tok             = n_tok;
         d.deps_declared     = declared;
         d.items_are_streams = true;
@@ -4473,10 +4474,9 @@ bool mme_mul_mat_fp8_claim(ggml::gaudi::launcher & l,
             return false;
         }
         // h1400 rule: reserve the whole pass's image-arena append up front at
-        // the clean pass boundary (amax + quant + 1-part epilogue; the MME CBs
-        // live in slot-3 scratch, not the image arena).
-        uint64_t need = (uint64_t) l.batch_arena_op_bytes(fp8::kClaimParts) * (dyn ? 2u : 1u) +
-                        (uint64_t) l.batch_arena_op_bytes(1u);
+        // the clean pass boundary (amax + quant + full-fan-out epilogue; the
+        // MME CBs live in slot-3 scratch, not the image arena).
+        uint64_t need = (uint64_t) l.batch_arena_op_bytes(fp8::kClaimParts) * (dyn ? 3u : 2u);
         if (l.ensure_batch_arena(need) != 0) {
             GGML_LOG_ERROR("ggml-gaudi: mme-mulmat seam: fp8 claim: arena reservation failed "
                            "(need %llu B)\n", (unsigned long long) need);
@@ -4518,7 +4518,7 @@ bool mme_mul_mat_fp8_claim(ggml::gaudi::launcher & l,
                 return false;
             }
         }
-        if (!gaudi_launcher_mme_fence_widen(l)) {
+        if (!gaudi_launcher_mme_fence_widen_fanout(l)) {
             gaudi_launcher_clear_pending_mme(l);
             GGML_LOG_ERROR("ggml-gaudi: mme-mulmat seam: fp8 claim: epilogue fence not armed\n");
             return false;

@@ -624,6 +624,11 @@ void gaudi_launcher_clear_pending_mme(launcher & l);
 // head with the engine fence packet the MME monitors credit (id 3, target 1).
 bool gaudi_launcher_mme_cast_signal(launcher & l, uint32_t sob32);
 bool gaudi_launcher_mme_fence_widen(launcher & l);
+// h1403 (W8): the fan-out widen. The next launch's per-partition CBs head
+// with the same engine fence packet, and the pass's MME record credits one
+// fence register per ACTIVE partition's TPC (up to 4 payload writes per
+// armed monitor) instead of TPC0 alone, so an N-partition epilogue is ordered.
+bool gaudi_launcher_mme_fence_widen_fanout(launcher & l);
 // h1394: select the cumulative-SOB chain (shared cast SOB 0x401 / MME SOB
 // 0x400, cumulative monitor targets; see gaudi-launch.h) for the MME records
 // queued into the next pass. Only K=2 records are supported; the flag attaches
