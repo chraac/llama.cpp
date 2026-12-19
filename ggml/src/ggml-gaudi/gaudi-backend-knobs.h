@@ -18,6 +18,7 @@
 // Header-only so any file in the backend can ask for a backend knob.
 
 #include "gaudi-ops.h"  // knob_getenv
+#include "gaudi-fp8.h"   // h1403: GGML_GAUDI_FP8 parse + contract
 
 #include <cstddef>  // std::size_t, SIZE_MAX
 #include <cstdint>
@@ -175,6 +176,12 @@ class backend_knobs {
     // opt-out.
     bool mme_mul_mat() const { return mme_mul_mat_; }
 
+    // GGML_GAUDI_FP8 (h1403): the native FP8 E4M3 MUL_MAT path (acceptance,
+    // weight plane, claim, NATIVE_FP8 feature). STRICT opt-in: unset/empty/
+    // exactly "0" are OFF; exactly "1" is ON; anything else is invalid, reads
+    // as OFF and warns once in the constructor. Default OFF on landing.
+    bool fp8() const { return fp8_; }
+
     // GGML_GAUDI_CLAIM_EXTRA: the broad claim family. ON when set and
     // non-empty (empty is the OFF arm).
     bool claim_extra() const { return claim_extra_; }
@@ -271,6 +278,15 @@ class backend_knobs {
         iq4_xs_off_         = off("GGML_GAUDI_IQ4_XS");
         f16_gemm_           = strict_on("GGML_GAUDI_F16_GEMM");
         mme_mul_mat_        = not_zero("GGML_GAUDI_MME_MUL_MAT");
+        {
+            const char * v = knob_getenv("GGML_GAUDI_FP8");
+            const fp8::knob_parse_result r = fp8::knob_parse(v);
+            fp8_ = r.enabled;
+            if (!r.ok) {
+                GGML_LOG_WARN("ggml-gaudi: ignoring GGML_GAUDI_FP8=\"%s\" (want \"0\" or \"1\"); "
+                              "native FP8 is off\n", v);
+            }
+        }
         claim_extra_        = on("GGML_GAUDI_CLAIM_EXTRA");
         claim_scale_off_    = off("GGML_GAUDI_CLAIM_SCALE");
         claim_scale_on_     = strict_on("GGML_GAUDI_CLAIM_SCALE");
@@ -340,6 +356,7 @@ class backend_knobs {
     bool        iq4_xs_off_       = false;
     bool        f16_gemm_         = false;
     bool        mme_mul_mat_      = true;
+    bool        fp8_              = false;
     bool        claim_extra_      = false;
     bool        claim_scale_off_  = false;
     bool        claim_scale_on_   = false;

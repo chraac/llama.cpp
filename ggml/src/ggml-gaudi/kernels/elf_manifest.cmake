@@ -97,6 +97,13 @@ set(ELF_MANIFEST_ROWS
     # or kxn_strip rung (GAUDI_DQ4B_KERNEL / GAUDI_KXN_DQ_KERNEL), no glue blob,
     # no sim test by design.
     "dequant_q4_0_f16_blk128_dhoist|1|0|-||-1||||1"
+    # h1403: the native FP8 E4M3 production kernel set (activation amax
+    # partials, static/dynamic fp8_143 quantizer, scaled MME C bf16 epilogue).
+    # Own ELFs (h1383); direct-ELF sim twin tests/fp8_kernels_test.cpp, no glue.
+    "fp8_amax_f32|1|0|-|fp8_kernels|-1||||1"
+    "fp8_epilogue_f32|1|0|-|fp8_kernels|-1||||1"
+    "fp8_quant_dyn_f32|1|0|-|fp8_kernels|-1||||1"
+    "fp8_quant_f32|1|0|-|fp8_kernels|-1||||1"
     "flash_attn_ext_f32|1|1|generic|flash_attn_ext_f32|18|ggml_flash_attn_ext_f32_gaudi2|instantiate_flash_attn_ext_f32||1"
     "flash_attn_ext_f32_cephes|0|1|generic|flash_attn_ext_f32|57|ggml_flash_attn_ext_f32_cephes|instantiate_flash_attn_ext_f32|GGML_GAUDI2_KERNEL_FATTN_F32_CEPHES|1"
     "flash_attn_ext_f32_chains2|0|1|generic|flash_attn_ext_f32|59|ggml_flash_attn_ext_f32_chains2|instantiate_flash_attn_ext_f32|GGML_GAUDI2_KERNEL_FATTN_F32_CHAINS2|1"

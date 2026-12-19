@@ -31,6 +31,7 @@
 #include "gaudi-ecb-list.h"   // h596: SCHED_GROUP_MME_COMPUTE / RECIPE_IDX_PATCHING
 #include "gaudi-env.h"        // h1327: the environment as a self-checking hash table
 #include "gaudi-f16-copy.h"   // h1363: the resident f16 copy (claim + load hook)
+#include "gaudi-fp8.h"        // h1403: native FP8 E4M3 claim (contract + mapping)
 #include "gaudi-host-map.h"
 #include "gaudi-kxn-strip.h"  // h1392: the Q4_0 KxN strip decomposition + guard order
 #include "gaudi-mme-desc.h"   // h596: the `abt` emitter + the claim seam's plan
@@ -4271,6 +4272,323 @@ bool mme_mul_mat_kxn_claim(ggml::gaudi::launcher & l,
     return true;
 }
 
+// ---------------------------------------------------------------------------
+// h1403 — the native FP8 (E4M3) MUL_MAT claim (GGML_GAUDI_FP8, default OFF).
+//
+// Contract and mapping: gaudi-fp8.h. Sequence (one claimed op, one pass; the
+// h1357 rule):
+//   [dynamic amax only] ggml_fp8_amax_f32: x {K*n_tok} -> partial {64} f32
+//   ggml_fp8_quant[_dyn]_f32: x -> fp8_143 A {K, n_tok} (static scale: the
+//       src[3] scalar tensor; dynamic: amax = max(partials), x_scale =
+//       amax * (1/240), written to scratch)
+//   MME fp8_143_c_bf16 `abt` pair: A fp8 {K, n_tok} x B fp8 {N, K} -> C bf16
+//       {N, n_tok} (the weight plane is rule-A mapped at set_tensor)
+//   ggml_fp8_epilogue_f32: dst = C * ((w_scale * row_mult) * x_scale)
+// Ordering: quant's cast signal (SOB 0x401) -> MME cast monitors; MME fence ->
+// epilogue. Amax -> quant is the launcher's automatic scratch range RAW edge.
+// Scratch slots: 25 A, 26 C, 27 amax partials, 28 dynamic x_scale (the strip
+// route owns 20..24). All guards run before any side effect (scratch slot,
+// pass flush, arena reserve, launch, queue); a refusal leaves the op to fall
+// through unchanged.
+// ---------------------------------------------------------------------------
+static ggml::gaudi::gaudi_tensor_view fp8_tensor_view(uint64_t va, uint32_t d0, uint32_t d1, uint32_t es) {
+    ggml::gaudi::gaudi_tensor_view v = {};
+    v.device_addr                    = va;
+    v.dims[0]                        = d0;
+    v.dims[1]                        = d1;
+    v.element_size                   = es;
+    return v;
+}
+
+bool mme_mul_mat_fp8_claim(ggml::gaudi::launcher & l,
+                           const ggml_tensor *     w,
+                           ggml_tensor *           dst,
+                           uint32_t                n,
+                           uint32_t                k,
+                           uint32_t                n_tok) {
+    using namespace ggml::gaudi;
+    const bool trace = ops_knobs::instance().claim_trace();
+    if (!ops_knobs::instance().fp8()) {
+        return false;
+    }
+    if (w == nullptr || w->type != GGML_TYPE_F8_E4M3) {
+        return false;
+    }
+    // Contract: the same predicate supports_op uses (scale forms, dense 2-D
+    // weight/activation/dst, the MME generator's fits_one_activation).
+    const char * refusal = fp8::mul_mat_refusal(dst);
+    if (refusal != nullptr) {
+        if (trace) {
+            GGML_LOG_INFO("ggml-gaudi: mme-mulmat seam: fp8 claim refused %s (%s)\n",
+                          dst != nullptr && dst->name != nullptr ? dst->name : "(unnamed)", refusal);
+        }
+        return false;
+    }
+    if (!l.real_device()) {
+        return false;
+    }
+    const int fd = l.device_fd();
+    if (fd < 0 || n == 0 || k == 0 || n_tok == 0) {
+        return false;
+    }
+    const ggml_tensor * x = dst->src[1];
+    // Weight: device-resident with its rule-A plane installed at set_tensor.
+    if (w->buffer == nullptr || ggml_backend_buffer_is_host(w->buffer) || w->data == nullptr) {
+        if (trace) {
+            GGML_LOG_INFO("ggml-gaudi: mme-mulmat seam: fp8 claim refused %s (weight is not on a device "
+                          "buffer)\n", dst->name);
+        }
+        return false;
+    }
+    fp8::plane_view pv;
+    if (!fp8_plane_cached(w, &pv) || pv.n != n || pv.k != k) {
+        if (trace) {
+            GGML_LOG_INFO("ggml-gaudi: mme-mulmat seam: fp8 claim refused %s (no fp8_143 weight plane "
+                          "for %s)\n", dst->name, w->name != nullptr ? w->name : "(unnamed)");
+        }
+        return false;
+    }
+    const ggml_tensor * sa = ggml_get_src_scale(dst, 0);
+    const ggml_tensor * sb = ggml_get_src_scale(dst, 1);
+    const bool          sa_scalar = ggml_is_scalar(sa);
+    const bool          dyn       = (sb == nullptr);
+    const uint64_t      x_va      = gaudi_tensor_addr(x, fd);
+    const uint64_t      dst_va    = gaudi_tensor_addr(dst, fd);
+    const uint64_t      ws_va     = gaudi_tensor_addr(sa, fd);
+    uint64_t            xs_tensor_va = 0;
+    if (!dyn) {
+        xs_tensor_va = gaudi_tensor_addr(sb, fd);
+    }
+    if (x_va == 0 || dst_va == 0 || ws_va == 0 || (!dyn && xs_tensor_va == 0)) {
+        if (trace) {
+            GGML_LOG_INFO("ggml-gaudi: mme-mulmat seam: fp8 claim refused %s (an operand has no device "
+                          "address)\n", dst->name);
+        }
+        return false;
+    }
+    const uint64_t total = (uint64_t) k * (uint64_t) n_tok;
+    if (dyn && total >= (1ull << 30)) {
+        if (trace) {
+            GGML_LOG_INFO("ggml-gaudi: mme-mulmat seam: fp8 claim refused %s (activation too large for "
+                          "the amax index range)\n", dst->name);
+        }
+        return false;
+    }
+
+    // -- all pure guards passed: scratch slots are the first side effect -----
+    const size_t a_bytes  = (size_t) k * (size_t) n_tok;  // 1 B/element fp8_143
+    const size_t c_bytes  = (size_t) (((n + 127u) / 128u) * 128u) * (size_t) n_tok * 2u;
+    const size_t p_bytes  = (size_t) fp8::kAmaxPartials * sizeof(float);
+    const size_t xs_bytes = 256u;
+    const uint64_t a_va   = l.scratch_slot(fp8::kScratchASlot, a_bytes);
+    const uint64_t c_va   = l.scratch_slot(fp8::kScratchCSlot, c_bytes);
+    uint64_t       p_va   = 0;
+    uint64_t       xs_va  = 0;
+    if (dyn) {
+        p_va  = l.scratch_slot(fp8::kScratchPartialSlot, p_bytes);
+        xs_va = l.scratch_slot(fp8::kScratchXScaleSlot, xs_bytes);
+    }
+    if (a_va == 0 || c_va == 0 || (dyn && (p_va == 0 || xs_va == 0))) {
+        GGML_LOG_ERROR("ggml-gaudi: mme-mulmat seam: fp8 claim: scratch slots unavailable\n");
+        return false;
+    }
+    const uint32_t cast_sob32 =
+        (uint32_t) (smsync::sob_addr(0u, gaudi_mme_sob_cast(0)) & 0xFFFFFFFFull);
+    const uint32_t mme_sob32 =
+        (uint32_t) (smsync::sob_addr(gaudi2_qid_dcore(GAUDI2_QID_DCORE0_MME_0_0), gaudi_mme_sob_mme(0)) &
+                    0xFFFFFFFFull);
+    const bool merged = ops_knobs::instance().mme_in_pass() && gaudi_launcher_mme_in_pass_ready(l);
+
+    auto build_amax = [&]() {
+        gaudi_launch_desc d = {};
+        d.kernel_name       = "ggml_fp8_amax_f32";
+        d.index_space[0]    = fp8::kAmaxPartials;
+        d.index_space[1]    = 1;
+        d.n_inputs          = 1;
+        d.n_outputs         = 1;
+        d.parts_hint        = fp8::kClaimParts;
+        d.n_tok             = n_tok;
+        d.items_are_streams = true;
+        d.tensors[0]        = fp8_tensor_view(x_va, (uint32_t) total, 0, 4);
+        d.tensors[1]        = fp8_tensor_view(p_va, fp8::kAmaxPartials, 0, 4);
+        return d;
+    };
+    auto build_quant = [&]() {
+        gaudi_launch_desc d = {};
+        d.index_space[0]    = ((k + 255u) / 256u) * n_tok;
+        d.index_space[1]    = 1;
+        d.parts_hint        = fp8::kClaimParts;
+        d.n_tok             = n_tok;
+        d.items_are_streams = true;
+        if (dyn) {
+            d.kernel_name = "ggml_fp8_quant_dyn_f32";
+            d.n_inputs    = 2;
+            d.n_outputs   = 2;
+            d.tensors[0]  = fp8_tensor_view(x_va, k, n_tok, 4);
+            d.tensors[1]  = fp8_tensor_view(p_va, fp8::kAmaxPartials, 0, 4);
+            d.tensors[2]  = fp8_tensor_view(a_va, k, n_tok, 1);
+            d.tensors[3]  = fp8_tensor_view(xs_va, 1, 0, 4);
+        } else {
+            d.kernel_name = "ggml_fp8_quant_f32";
+            d.n_inputs    = 2;
+            d.n_outputs   = 1;
+            d.tensors[0]  = fp8_tensor_view(x_va, k, n_tok, 4);
+            d.tensors[1]  = fp8_tensor_view(xs_tensor_va, 1, 0, 4);
+            d.tensors[2]  = fp8_tensor_view(a_va, k, n_tok, 1);
+        }
+        return d;
+    };
+    auto build_epilogue = [&](bool declared) {
+        gaudi_launch_desc d = {};
+        d.kernel_name       = "ggml_fp8_epilogue_f32";
+        d.index_space[0]    = ((n + 127u) / 128u) * ((n_tok + fp8::kEpilogueTokenBlock - 1u) /
+                                                      fp8::kEpilogueTokenBlock);
+        d.index_space[1]    = 1;
+        d.n_inputs          = 4;
+        d.n_outputs         = 1;
+        d.parts_hint        = fp8::kClaimParts;
+        d.n_tok             = n_tok;
+        d.deps_declared     = declared;
+        d.items_are_streams = true;
+        d.tensors[0]        = fp8_tensor_view(c_va, n, n_tok, 2);
+        d.tensors[1]        = fp8_tensor_view(ws_va, sa_scalar ? 1u : n, 0, 4);
+        d.tensors[2]        = fp8_tensor_view(pv.row_mult_va, n, 0, 4);
+        d.tensors[3]        = fp8_tensor_view(dyn ? xs_va : xs_tensor_va, 1, 0, 4);
+        d.tensors[4]        = fp8_tensor_view(dst_va, n, n_tok, 4);
+        return d;
+    };
+
+    if (merged) {
+        // h1357: the claimed op gets a pass of its own.
+        if (l.flush_pass() != 0) {
+            GGML_LOG_ERROR("ggml-gaudi: mme-mulmat seam: fp8 claim: pass flush before the claim failed\n");
+            return false;
+        }
+        // h1400 rule: reserve the whole pass's image-arena append up front at
+        // the clean pass boundary (amax + quant + epilogue; the MME CBs live
+        // in slot-3 scratch, not the image arena).
+        uint64_t need = 2u * (uint64_t) l.batch_arena_op_bytes(fp8::kClaimParts);
+        if (dyn) {
+            need += (uint64_t) l.batch_arena_op_bytes(fp8::kClaimParts);
+        }
+        if (l.ensure_batch_arena(need) != 0) {
+            GGML_LOG_ERROR("ggml-gaudi: mme-mulmat seam: fp8 claim: arena reservation failed "
+                           "(need %llu B)\n", (unsigned long long) need);
+            return false;
+        }
+        if (dyn) {
+            gaudi_launch_desc d = build_amax();
+            if (l.launch(d) != 0) {
+                GGML_LOG_ERROR("ggml-gaudi: mme-mulmat seam: fp8 claim: amax launch failed\n");
+                return false;
+            }
+        }
+        if (!gaudi_launcher_mme_cast_signal(l, cast_sob32)) {
+            GGML_LOG_ERROR("ggml-gaudi: mme-mulmat seam: fp8 claim: cast signal not armed\n");
+            return false;
+        }
+        {
+            gaudi_launch_desc d = build_quant();
+            if (l.launch(d) != 0) {
+                GGML_LOG_ERROR("ggml-gaudi: mme-mulmat seam: fp8 claim: activation quant launch failed\n");
+                return false;
+            }
+        }
+        {
+            const mme::desc_shape  shape = { n_tok, n, k };
+            const mme::seam_operands ops = { a_va, pv.plane_va, c_va, mme_sob32, /*bind_sob=*/true };
+            gaudi_raw_dispatch       raw{};
+            std::string              err;
+            if (!mme_prepare_fp16_abt(l, shape, ops, &raw, mme::desc_dtype::fp8_143_c_bf16, &err,
+                                      gaudi_launcher_mme_buffers_fenced(l), trace)) {
+                gaudi_launcher_clear_pending_mme(l);
+                GGML_LOG_ERROR("ggml-gaudi: mme-mulmat seam: fp8 claim: prepare: %s\n",
+                               err.empty() ? "(no reason)" : err.c_str());
+                return false;
+            }
+            if (!gaudi_launcher_queue_mme(l, raw)) {
+                gaudi_launcher_clear_pending_mme(l);
+                GGML_LOG_ERROR("ggml-gaudi: mme-mulmat seam: fp8 claim: queue-in-pass refused\n");
+                return false;
+            }
+        }
+        if (!gaudi_launcher_mme_fence_widen(l)) {
+            gaudi_launcher_clear_pending_mme(l);
+            GGML_LOG_ERROR("ggml-gaudi: mme-mulmat seam: fp8 claim: epilogue fence not armed\n");
+            return false;
+        }
+        {
+            gaudi_launch_desc d = build_epilogue(/*declared=*/true);
+            if (l.launch(d) != 0) {
+                gaudi_launcher_clear_pending_mme(l);
+                GGML_LOG_ERROR("ggml-gaudi: mme-mulmat seam: fp8 claim: epilogue launch failed\n");
+                return false;
+            }
+        }
+        if (l.flush_pass() != 0) {
+            gaudi_launcher_clear_pending_mme(l);
+            GGML_LOG_ERROR("ggml-gaudi: mme-mulmat seam: fp8 claim: pass flush after the claim failed\n");
+            return false;
+        }
+    } else {
+        // Non-merged fallback (GGML_GAUDI_MME_IN_PASS=0 or a launcher without
+        // the pass-program transport): host-drained stages, blocking MME submit.
+        if (dyn) {
+            gaudi_launch_desc d = build_amax();
+            if (l.launch(d) != 0) {
+                GGML_LOG_ERROR("ggml-gaudi: mme-mulmat seam: fp8 claim: amax launch failed\n");
+                return false;
+            }
+            if (l.synchronize() != 0) {
+                GGML_LOG_ERROR("ggml-gaudi: mme-mulmat seam: fp8 claim: amax drain failed\n");
+                return false;
+            }
+        }
+        {
+            gaudi_launch_desc d = build_quant();
+            if (l.launch(d) != 0) {
+                GGML_LOG_ERROR("ggml-gaudi: mme-mulmat seam: fp8 claim: activation quant launch failed\n");
+                return false;
+            }
+        }
+        if (l.drain_claim_cast() != 0) {
+            GGML_LOG_ERROR("ggml-gaudi: mme-mulmat seam: fp8 claim: activation quant did not drain\n");
+            return false;
+        }
+        {
+            const mme::desc_shape  shape = { n_tok, n, k };
+            const mme::seam_operands ops = { a_va, pv.plane_va, c_va, mme_sob32, /*bind_sob=*/true };
+            uint64_t               wall = 0;
+            std::string            err;
+            if (!mme_submit_fp16_abt(l, shape, ops, &wall, &err, mme::desc_dtype::fp8_143_c_bf16,
+                                     /*skip_sob_wait=*/false, trace)) {
+                GGML_LOG_ERROR("ggml-gaudi: mme-mulmat seam: fp8 claim: submit: %s\n",
+                               err.empty() ? "(no reason)" : err.c_str());
+                return false;
+            }
+        }
+        {
+            gaudi_launch_desc d = build_epilogue(/*declared=*/false);
+            if (l.launch(d) != 0) {
+                GGML_LOG_ERROR("ggml-gaudi: mme-mulmat seam: fp8 claim: epilogue launch failed\n");
+                return false;
+            }
+        }
+        if (l.flush_pass() != 0) {
+            GGML_LOG_ERROR("ggml-gaudi: mme-mulmat seam: fp8 claim: pass flush failed\n");
+            return false;
+        }
+    }
+    if (trace) {
+        GGML_LOG_INFO("ggml-gaudi: mme-mulmat seam: fp8 ENGAGED %s (N=%u K=%u n_tok=%u, A 0x%llx B 0x%llx "
+                      "C 0x%llx, scale %s/%s, %u/%u rows remapped)\n",
+                      dst->name, n, k, n_tok, (unsigned long long) a_va, (unsigned long long) pv.plane_va,
+                      (unsigned long long) c_va, sa_scalar ? "scalar" : "per-channel",
+                      dyn ? "dynamic amax/240" : "input_scale", pv.remapped_rows, n);
+    }
+    return true;
+}
+
 // The MUL_MAT dispatch, moved out of ggml_gaudi_compute_forward's switch so
 // that the switch stays a dispatch table (the user's request, 2026-12-12).
 // Same parameters as the caller; the body's `return` statements are its own.
@@ -4305,6 +4623,12 @@ static bool gaudi_compute_mul_mat(ggml::gaudi::launcher &             l,
     // claim and then the TPC path.
     if (ops_knobs::instance().q4_kxn_mode() != ggml::gaudi::kxn_mode::off &&
         mme_mul_mat_kxn_claim(l, w, dst, n, k, n_tok)) {
+        return true;
+    }
+    // h1403: the native FP8 E4M3 claim (GGML_GAUDI_FP8, default OFF). Refuses
+    // immediately unless the weight is F8_E4M3, so the other weight types are
+    // untouched.
+    if (mme_mul_mat_fp8_claim(l, w, dst, n, k, n_tok)) {
         return true;
     }
     if (mme_mul_mat_claim(l, w, dst, n, k, n_tok)) {

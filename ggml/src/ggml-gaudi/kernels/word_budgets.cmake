@@ -61,6 +61,17 @@ set(WORD_BUDGETS
     # PACK=1 quantizer (the fused pack seam; stays OFF by default as of h270).
     # One innermost loop .LBB0_4 (line 108) = 843 cw; the retired PACK=0
     # control measured 762 cw in the same h270 round and was removed at h1390.
+    # h1403: the native FP8 E4M3 production kernels. Derived 2026-12-19 from
+    # the build's own tpcasm (tpc-clang 2.7.33):
+    #   fp8_amax_f32       26 cw  (the 256-element max loop)
+    #   fp8_quant_f32      53 cw  (one 256-element convert+store item)
+    #   fp8_quant_dyn_f32  57 cw  (same + partial load / reduce / x_scale store)
+    #   fp8_epilogue_f32   26 cw  (the 4-token unrolled load/convert/store body;
+    #                              the 14-cw second loop is the <4-token tail)
+    "fp8_amax_f32              26"
+    "fp8_quant_f32             53"
+    "fp8_quant_dyn_f32         57"
+    "fp8_epilogue_f32          26"
     "quantize_q8_1_pack        843"
 
     # h1234: the same PACK=1 body plus the plane-scale splice (one f32 shuffle

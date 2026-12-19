@@ -138,6 +138,14 @@ struct gaudi_tensor_extra {
     // the host-built `abt` image ([N][K] K-contiguous). The claim picks the
     // descriptor sense from this flag, so the two builders cannot disagree.
     bool         f16copy_ab  = false;
+    // h1403: the F8_E4M3 weight's OCP -> Gaudi2 fp8_143 plane (same byte size
+    // as the weight, `abt` B sense) and its per-row scale factor vector. Built
+    // at set_tensor under GGML_GAUDI_FP8; allocs[0] = plane, allocs[1] = the
+    // f32 [N] row_mult vector (1.0 or 2.0 per rule A). Same lifetime/stale
+    // check as the other planes.
+    repack_entry fp8plane;
+    bool         has_fp8plane      = false;
+    uint32_t     fp8_remapped_rows = 0;
 };
 
 // Gaudi2 rounds EVERY hlthunk_device_memory_alloc up to the DRAM page size
@@ -558,6 +566,17 @@ uint64_t gaudi_arena_touch(ggml::gaudi::gaudi_arena & ar, int fd);
 // Defined in gaudi-ops.cpp; declared here so the host guard/ordering test
 // (tests/test-gaudi-kxn-strip.cpp) drives the production seam.
 bool mme_mul_mat_kxn_claim(ggml::gaudi::launcher & l,
+                           const struct ggml_tensor * w,
+                           struct ggml_tensor * dst,
+                           uint32_t n,
+                           uint32_t k,
+                           uint32_t n_tok);
+
+// h1403: the native FP8 E4M3 MUL_MAT claim (GGML_GAUDI_FP8, default OFF):
+// activation quant (static input scale or dynamic amax/240) -> MME fp8_143
+// with C bf16 -> scaled epilogue store. Declared here so the host test drives
+// the production seam's refusals without a card.
+bool mme_mul_mat_fp8_claim(ggml::gaudi::launcher & l,
                            const struct ggml_tensor * w,
                            struct ggml_tensor * dst,
                            uint32_t n,

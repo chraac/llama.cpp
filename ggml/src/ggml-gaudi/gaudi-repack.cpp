@@ -1796,6 +1796,9 @@ void gaudi_gemv_repack_forget(ggml::gaudi::gaudi_arena & ar, const struct ggml_t
     // h1363: the resident f16 copy shares the same lifetime/stale check.
     entry_clear(ar, ex->f16copy, ex->has_f16copy, -1);
     ex->f16copy_ab = false;
+    // h1403: the F8_E4M3 weight's fp8_143 plane (+ row_mult vector).
+    entry_clear(ar, ex->fp8plane, ex->has_fp8plane, -1);
+    ex->fp8_remapped_rows = 0;
 }
 
 // D17: free_buffer releases everything its tensors' extras own (the buffer's
@@ -1806,6 +1809,8 @@ void gaudi_repack_extra_clear(ggml::gaudi::gaudi_arena & ar, ggml::gaudi::gaudi_
     entry_clear(ar, ex.blk128, ex.has_blk128, -1);
     entry_clear(ar, ex.f16copy, ex.has_f16copy, -1);
     ex.f16copy_ab = false;
+    entry_clear(ar, ex.fp8plane, ex.has_fp8plane, -1);
+    ex.fp8_remapped_rows = 0;
 }
 
 #else

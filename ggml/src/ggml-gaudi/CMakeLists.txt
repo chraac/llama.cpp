@@ -20,6 +20,8 @@ ggml_add_backend_library(${TARGET_NAME}
     gaudi-repack.h
     gaudi-f16-copy.cpp
     gaudi-f16-copy.h
+    gaudi-fp8.cpp
+    gaudi-fp8.h
     gaudi-q8-kernel-name.h
     gaudi-launch.h
     gaudi-quant-cache.h
@@ -280,10 +282,11 @@ if (GGML_GAUDI_TESTS)
         # routed sources for raw GGML_GAUDI_* getenv sites; a planted raw
         # getter must be flagged (the census bites). Card-free.
         add_executable(test-gaudi-knobs tests/test-gaudi-knobs.cpp
-            tests/test-gaudi-kxn-strip.cpp)
+            tests/test-gaudi-kxn-strip.cpp tests/test-gaudi-fp8.cpp)
         target_include_directories(test-gaudi-knobs PRIVATE
             ${CMAKE_CURRENT_SOURCE_DIR}
-            ${CMAKE_CURRENT_SOURCE_DIR}/..)  # h1392: ggml-backend-impl.h for the fake buffer types
+            ${CMAKE_CURRENT_SOURCE_DIR}/..
+            ${CMAKE_CURRENT_SOURCE_DIR}/../../include)  # h1392: ggml-backend-impl.h for the fake buffer types
         target_compile_definitions(test-gaudi-knobs PRIVATE
             GAUDI_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
         target_link_libraries(test-gaudi-knobs PRIVATE GTest::gtest_main ggml)

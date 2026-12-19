@@ -32,6 +32,7 @@
 #include "gaudi-d4-kernel-name.h"  // d4_pair_kernel_name, copy_packed_kernel_name, the xd predicates
 #include "gaudi-kxn-strip.h"       // kxn_mode, kKxnAutoMinTok
 #include "gaudi-ops.h"             // knob_getenv
+#include "gaudi-fp8.h"             // h1403: GGML_GAUDI_FP8 parse
 
 #include "../ggml-impl.h"  // GGML_LOG_WARN (ggml.h declares the function, not the macro)
 
@@ -147,6 +148,10 @@ class ops_knobs {
     // h1357: DEFAULT ON like mme_mul_mat: the claim's MME dispatch rides the
     // pass's scheduler program unless GGML_GAUDI_MME_IN_PASS is exactly "0".
     bool             mme_in_pass() const { return mme_in_pass_; }
+    // h1403: GGML_GAUDI_FP8, the native FP8 E4M3 MUL_MAT claim gate. STRICT
+    // opt-in parsed once: unset/empty/exactly "0" are OFF, exactly "1" is ON,
+    // anything else is invalid -> OFF with one warning. Default OFF on landing.
+    bool             fp8() const { return fp8_; }
     // h1392: the Q4_0 multi-token KxN on-the-fly strip route, three-state and
     // DEFAULT AUTO: unset, empty or exactly "auto" is auto_ (strips only when
     // n_tok >= kKxnAutoMinTok = 256, the h1397e card crossing where the
@@ -356,6 +361,15 @@ class ops_knobs {
         // literal "0" is the opt-out (not_zero, not on).
         mme_mul_mat_ = not_zero("GGML_GAUDI_MME_MUL_MAT");
         mme_in_pass_ = not_zero("GGML_GAUDI_MME_IN_PASS");
+        {
+            const char * v = str("GGML_GAUDI_FP8");
+            const fp8::knob_parse_result r = fp8::knob_parse(v);
+            fp8_ = r.enabled;
+            if (!r.ok) {
+                GGML_LOG_WARN("ggml-gaudi: ignoring GGML_GAUDI_FP8=\"%s\" (want \"0\" or \"1\"); "
+                              "native FP8 is off\n", v);
+            }
+        }
         // h1392: Q4_KXN: three-state, default AUTO. Unset, empty or exactly
         // "auto" is auto_ (strips only from kKxnAutoMinTok = 256 tokens);
         // exactly "0" is off; any other non-empty text is force (strips for
@@ -522,6 +536,7 @@ class ops_knobs {
     bool             mme_cg_               = false;
     bool             mme_mul_mat_          = true;
     bool             mme_in_pass_          = true;
+    bool             fp8_                  = false;
     kxn_mode         q4_kxn_mode_         = kxn_mode::auto_;
     uint32_t         q4_kxn_strip_rows_   = 0u;
     const char *     gemv_sp_kernel_       = nullptr;

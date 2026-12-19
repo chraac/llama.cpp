@@ -34,6 +34,7 @@
 
 #include "gaudi-backend-knobs.h"
 #include "gaudi-f16-copy.h"
+#include "gaudi-fp8.h"
 #include "gaudi-host-cpu-timer.h"
 #include "gaudi-hlthunk-shim.h"
 #include "gaudi-hlthunk-session.h"
@@ -577,6 +578,11 @@ struct ggml_backend_gaudi_buffer_impl {
         // a rewritten tensor invalidates any K5 weight repack made from it
         if (!from_buffer(buffer)->host && from_buffer(buffer)->arena != nullptr) {
             gaudi_gemv_repack_forget(*from_buffer(buffer)->arena, tensor);
+            // h1403: every write invalidates an F8_E4M3 weight's fp8_143 plane;
+            // a full rewrite rebuilds it below.
+            if (tensor->type == GGML_TYPE_F8_E4M3) {
+                ggml::gaudi::fp8_plane_forget(*from_buffer(buffer)->arena, tensor);
+            }
             // h1363: with GGML_GAUDI_Q4_F16_COPY on, build the resident f16
             // copy here, from the bytes that just arrived on the host (never
             // inside dispatch), behind a size threshold and a free-memory
@@ -611,6 +617,39 @@ struct ggml_backend_gaudi_buffer_impl {
                             GGML_LOG_WARN("ggml-gaudi: GGML_GAUDI_Q4_F16_COPY: no f16 copy for %s "
                                           "(free memory, host allocation or device build/upload failed); "
                                           "continuing on the existing path\n",
+                                          tensor->name);
+                        }
+                    }
+                }
+            }
+            // h1403 Item 1: with GGML_GAUDI_FP8 on, an F8_E4M3 weight gets the
+            // rule-A mapped fp8_143 device plane (same byte size as the weight,
+            // MME `abt` sense: the ggml [K,N] K-contiguous image is already that
+            // order) plus its f32 [N] row_mult vector (1.0 or 2.0 per row).
+            // Built from the host bytes that just arrived; any failure leaves
+            // the tensor without a plane and supports_op/claim refuse it.
+            if (ggml::gaudi::backend_knobs::instance().fp8() && tensor->type == GGML_TYPE_F8_E4M3 &&
+                tensor->extra != nullptr && data != nullptr && offset == 0 && size == ggml_nbytes(tensor)) {
+                ggml::gaudi::fp8::plane_spec spec;
+                if (ggml::gaudi::fp8::plane_spec_of(tensor, &spec)) {
+                    size_t free_bytes  = 0;
+                    size_t total_bytes = 0;
+                    ggml_gaudi_device_memory(from_buffer(buffer)->fd, &free_bytes, &total_bytes);
+                    const size_t need_bytes =
+                        spec.bytes + spec.row_mult_bytes + ggml::gaudi::fp8::kPlaneMemoryMarginBytes;
+                    bool plane_failed = free_bytes < need_bytes;
+                    if (!plane_failed) {
+                        plane_failed = ggml::gaudi::fp8_plane_materialise(*from_buffer(buffer)->arena,
+                                                                          from_buffer(buffer)->fd, tensor, data,
+                                                                          size) == 0;
+                    }
+                    if (plane_failed) {
+                        static bool fp8_warned = false;
+                        if (!fp8_warned) {
+                            fp8_warned = true;
+                            GGML_LOG_WARN("ggml-gaudi: GGML_GAUDI_FP8: no fp8_143 plane for %s (free memory, "
+                                          "host allocation or device upload failed); the weight keeps its "
+                                          "CPU fallback\n",
                                           tensor->name);
                         }
                     }
@@ -1953,6 +1992,33 @@ struct ggml_backend_gaudi_device_impl {
             const struct ggml_tensor * x   = op->src[1];
             if (w == nullptr || x == nullptr) {
                 return false;
+            }
+            // h1403: native FP8 E4M3 MUL_MAT (ggml_mul_mat_ext with src[2]=weight
+            // scale, src[3]=optional input scale), behind opt-in GGML_GAUDI_FP8
+            // (default OFF). Contract: ggml::gaudi::fp8::mul_mat_refusal (shared
+            // with the claim). Placement: an unallocated harness tensor is
+            // admitted (the loader's placement probe also leaves w->data null);
+            // a placed weight must be device-resident with its rule-A fp8_143
+            // plane already installed by set_tensor. Scale tensors may live in
+            // a device or host buffer (gaudi_tensor_addr maps host on demand).
+            if (w->type == GGML_TYPE_F8_E4M3) {
+                if (!kb.fp8() || gaudi_hlthunk_is_stub()) {
+                    return false;
+                }
+                if (ggml::gaudi::fp8::mul_mat_refusal(op) != nullptr) {
+                    return false;
+                }
+                if (w->buffer != nullptr && ggml_backend_buffer_is_host(w->buffer)) {
+                    return false;
+                }
+                if (w->data != nullptr) {
+                    ggml::gaudi::fp8::plane_view pv;
+                    if (!ggml::gaudi::fp8_plane_cached(w, &pv) || pv.n != (uint32_t) w->ne[1] ||
+                        pv.k != (uint32_t) w->ne[0]) {
+                        return false;
+                    }
+                }
+                return true;
             }
             // h1203: the upstream "scaled mm" / src1-precision semantics
             // (ggml_mul_mat_ext, PR #28898) are NOT honoured by these kernels.
@@ -3360,8 +3426,23 @@ struct ggml_backend_gaudi_reg_context {
             return (void *) gaudi_device_fd_proc;
         }
 
+        // h1403: the backend feature list. NATIVE_FP8 is advertised only while
+        // GGML_GAUDI_FP8 is ON (the knob is parsed once in backend_knobs), so
+        // test-backend-ops' relaxed 5e-3 NMSE gate for F8 cases applies only to
+        // the fp8 arm; the flagless default reports an empty list.
+        if (strcmp(name, "ggml_backend_get_features") == 0) {
+            return (void *) gaudi_get_features;
+        }
+
         // reserved for future use
         return nullptr;
+    }
+
+    static ggml_backend_feature * gaudi_get_features(ggml_backend_reg_t reg) {
+        GGML_UNUSED(reg);
+        static ggml_backend_feature fp8_on[]  = { { "NATIVE_FP8", "1" }, { nullptr, nullptr } };
+        static ggml_backend_feature fp8_off[] = { { nullptr, nullptr } };
+        return ggml::gaudi::backend_knobs::instance().fp8() ? fp8_on : fp8_off;
     }
 
     static const ggml_backend_reg_i iface;
