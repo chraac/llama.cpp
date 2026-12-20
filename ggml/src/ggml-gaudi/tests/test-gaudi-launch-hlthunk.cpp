@@ -3118,4 +3118,537 @@ TEST(GaudiScalPass, GroupedMultiProgramMmePass) {
     }
 }
 
+// ---------------------------------------------------------------------------
+// h1414: the build-skip CB cache under the default form, vendor_init and the
+// fence-head variants. These cases drive the real launcher and read the
+// emitted CB bytes from GGML_GAUDI_CB_DUMP (the stub journal carries opcodes,
+// not payload bytes); the cache's counters/entry count come from the launcher's
+// test hooks. Every launcher gets GGML_GAUDI_SO_FIXED so the per-op path's SO
+// slot does not advance between launches (the hit the cache is built to serve)
+// and explicitly sets the cache on/off through the hook (independent of the
+// process's GGML_GAUDI_BUILD_CACHE parse).
+// ---------------------------------------------------------------------------
+
+static bool bc_read_cb(const std::string & dir, uint32_t seq, std::vector<uint8_t> & out) {
+    return read_file_bytes(cb_dump_path(dir, seq, 0, "bin"), out);
+}
+
+static gaudi_launch_desc bc_desc(uint64_t base = 0xA0000000ull) {
+    gaudi_launch_desc d = add_desc_u32();
+    for (int i = 0; i < 3; i++) {
+        d.tensors[i].device_addr = base + (uint64_t) i * 0x100000;
+    }
+    return d;
+}
+
+static void bc_prep_env() {
+    env_writer::setenv("GGML_GAUDI_BATCH", "0", 1);  // the stub's 1 MiB SRAM cannot host a pass image
+    env_writer::setenv("GGML_GAUDI_TPC_PARTS", "1", 1);
+    env_writer::setenv("GGML_GAUDI_SO_FIXED", "0xFC1006D8", 1);
+}
+
+static void bc_restore_env() {
+    env_writer::unsetenv("GGML_GAUDI_SO_FIXED");
+    env_writer::unsetenv("GGML_GAUDI_TPC_PARTS");
+    env_writer::setenv("GGML_GAUDI_BATCH", "0", 1);
+    env_writer::unsetenv("GGML_GAUDI_TPC_LAUNCH_FORM");
+    tpc::tpc_launch_form_reset_for_test();
+}
+
+// A temp directory of symlinks to every kernel ELF in `src`, and no
+// tpc_func_lut*.bin: a launcher whose loader resolves there builds its CBs
+// without the 8 LUT WReg32s (luts == nullptr).
+struct bc_nolut_dir {
+    std::string dir;
+    bc_nolut_dir() {
+        char tmpl[64];
+        snprintf(tmpl, sizeof(tmpl), "/tmp/gaudi-bc-nolut-XXXXXX");
+        if (char * p = mkdtemp(tmpl)) {
+            dir = p;
+        }
+    }
+    ~bc_nolut_dir() {
+        if (dir.empty()) {
+            return;
+        }
+        if (DIR * d = opendir(dir.c_str())) {
+            while (struct dirent * e = readdir(d)) {
+                if (e->d_name[0] == '.') {
+                    continue;
+                }
+                unlink((dir + "/" + e->d_name).c_str());
+            }
+            closedir(d);
+        }
+        rmdir(dir.c_str());
+    }
+    bool link_objs(const std::string & src) {
+        DIR * d = opendir(src.c_str());
+        if (d == nullptr) {
+            return false;
+        }
+        bool ok = true;
+        while (struct dirent * e = readdir(d)) {
+            const std::string name = e->d_name;
+            if (name.size() < 3 || name.compare(name.size() - 2, 2, ".o") != 0) {
+                continue;
+            }
+            if (symlink((src + "/" + name).c_str(), (dir + "/" + name).c_str()) != 0) {
+                ok = false;
+                break;
+            }
+        }
+        closedir(d);
+        return ok;
+    }
+};
+
+// (c) the knob parse: opt-in (absent, empty or exactly "0" = OFF).
+TEST(GaudiBuildCache, KnobParseOptIn) {
+    using ggml::gaudi::build_cache_knob_on;
+    EXPECT_FALSE(build_cache_knob_on(nullptr)) << "unset must be OFF (opt-in)";
+    EXPECT_FALSE(build_cache_knob_on("")) << "empty (compose forwards unset as \"\") must be OFF";
+    EXPECT_FALSE(build_cache_knob_on("0"));
+    EXPECT_TRUE(build_cache_knob_on("1"));
+    EXPECT_TRUE(build_cache_knob_on("00"));
+    EXPECT_TRUE(build_cache_knob_on("false"));
+}
+
+// (a) default form: first launch = miss, second = hit; the hit bytes and the
+// dump sidecar layout equal a cache-off fresh build; a different tensor
+// address misses and produces different bytes; the original hits again.
+TEST_F(HlthunkLauncherTest, GaudiBuildCacheHitBytesMatchFreshUnderDefaultForm) {
+    bc_prep_env();
+    env_writer::unsetenv("GGML_GAUDI_TPC_LAUNCH_FORM");
+    tpc::tpc_launch_form_reset_for_test();
+    const gaudi_launch_desc d0 = bc_desc();
+    gaudi_launch_desc       d1 = d0;
+    d1.tensors[0].device_addr += 0x01000000ull;  // one operand moves
+
+    std::vector<uint8_t> a0, a1, b0, c0;
+    cb_dump_txt          t_hit{};
+    uint64_t             hits = 0, misses = 0, clears = 0;
+    uint32_t             entries = 0;
+    {
+        cb_dump_env dump("bcon");
+        ASSERT_FALSE(dump.dir.empty());
+        std::unique_ptr<launcher> l{ create_launcher(launch_mode::HLTHUNK) };
+        ASSERT_NE(l, nullptr);
+        l->set_build_cache_for_test(true, 16384);
+
+        ASSERT_EQ(l->launch(d0), 0);  // seq 0: miss
+        ASSERT_EQ(l->launch(d0), 0);  // seq 1: hit
+        ASSERT_TRUE(bc_read_cb(dump.dir, 0, a0));
+        ASSERT_TRUE(bc_read_cb(dump.dir, 1, a1));
+        ASSERT_TRUE(parse_cb_dump_txt(cb_dump_path(dump.dir, 1, 0, "txt"), t_hit));
+        l->build_cache_stats_for_test(&hits, &misses, &entries, &clears);
+        EXPECT_EQ(misses, 1u);
+        EXPECT_EQ(hits, 1u);
+        EXPECT_EQ(entries, 1u);
+        EXPECT_EQ(clears, 0u);
+        EXPECT_EQ(a0, a1) << "the hit must return the fresh CB bytes";
+
+        // Cache off on the SAME launcher: a fresh build with the same kernel
+        // and LUT VAs must equal the cached bytes.
+        l->set_build_cache_for_test(false, 16384);
+        ASSERT_EQ(l->launch(d0), 0);  // seq 2: cache off -> fresh build
+        ASSERT_TRUE(bc_read_cb(dump.dir, 2, b0));
+        EXPECT_EQ(b0, a0) << "cache-off fresh bytes must equal the cache-on miss/hit bytes";
+        cb_dump_txt t_off{};
+        ASSERT_TRUE(parse_cb_dump_txt(cb_dump_path(dump.dir, 2, 0, "txt"), t_off));
+        EXPECT_EQ(t_off.records, t_hit.records);
+        EXPECT_EQ(t_off.off_pub, t_hit.off_pub);
+        EXPECT_EQ(t_off.pub_va, t_hit.pub_va);
+        EXPECT_EQ(t_off.carry, t_hit.carry);
+        ASSERT_EQ(t_off.t.size(), t_hit.t.size());
+        for (size_t i = 0; i < t_off.t.size(); i++) {
+            EXPECT_EQ(t_off.t[i].base, t_hit.t[i].base) << "tensor record " << i;
+            EXPECT_EQ(t_off.t[i].config, t_hit.t[i].config);
+            EXPECT_EQ(t_off.t[i].dim0, t_hit.t[i].dim0);
+        }
+        l->build_cache_stats_for_test(&hits, &misses, &entries, &clears);
+        EXPECT_EQ(hits, 1u);
+        EXPECT_EQ(misses, 1u);
+        EXPECT_EQ(entries, 1u);
+
+        l->set_build_cache_for_test(true, 16384);
+        ASSERT_EQ(l->launch(d1), 0);  // seq 3: different tensor address -> miss
+        ASSERT_TRUE(bc_read_cb(dump.dir, 3, c0));
+        EXPECT_NE(c0, a0) << "a different operand address must build different bytes";
+        ASSERT_EQ(l->launch(d0), 0);  // seq 4: d0 again -> hit
+        std::vector<uint8_t> a4;
+        ASSERT_TRUE(bc_read_cb(dump.dir, 4, a4));
+        EXPECT_EQ(a4, a0) << "the original descriptor must still hit its own bytes";
+        l->build_cache_stats_for_test(&hits, &misses, &entries, &clears);
+        EXPECT_EQ(misses, 2u);
+        EXPECT_EQ(hits, 2u);
+        EXPECT_EQ(entries, 2u);
+    }
+    bc_restore_env();
+}
+
+// (a) vendor_init (form 5): the per-engine prefix alternates launch by launch.
+// The first launch on an unseen engine is prefixed (miss), the second is plain
+// (miss: different prefix state, different bytes), a repeat is a plain hit, a
+// fresh pass makes the prefixed record hit again, and the hit path marks the
+// engine so the next launch is the plain hit. Compared byte-for-byte with the
+// cache-off arm. (The per-engine tracking is forced on a non-batch launcher:
+// the CI stub has no SRAM for a batch pass; the code path is the same.)
+TEST_F(HlthunkLauncherTest, GaudiBuildCacheVendorInitPrefixAlternatesAndIsKeyed) {
+    bc_prep_env();
+    env_writer::setenv("GGML_GAUDI_TPC_LAUNCH_FORM", "vendor_init", 1);
+    tpc::tpc_launch_form_reset_for_test();
+    ASSERT_EQ(tpc::tpc_launch_form().form, 5u);
+    const gaudi_launch_desc d = bc_desc();
+
+    std::vector<uint8_t> P, U;
+    uint64_t             hits = 0, misses = 0, clears = 0;
+    uint32_t             entries = 0;
+    {
+        cb_dump_env dump("bcv5on");
+        ASSERT_FALSE(dump.dir.empty());
+        std::unique_ptr<launcher> l{ create_launcher(launch_mode::HLTHUNK) };
+        ASSERT_NE(l, nullptr);
+        l->set_build_cache_for_test(true, 16384);
+        l->set_per_engine_prefix_for_test(true);
+
+        ASSERT_EQ(l->launch(d), 0);  // seq 0: unseen engine -> prefixed, miss
+        ASSERT_EQ(l->launch(d), 0);  // seq 1: engine seen -> plain, miss
+        ASSERT_EQ(l->launch(d), 0);  // seq 2: plain -> hit
+        ASSERT_TRUE(bc_read_cb(dump.dir, 0, P));
+        ASSERT_TRUE(bc_read_cb(dump.dir, 1, U));
+        std::vector<uint8_t> u2;
+        ASSERT_TRUE(bc_read_cb(dump.dir, 2, u2));
+        l->build_cache_stats_for_test(&hits, &misses, &entries, &clears);
+        EXPECT_EQ(misses, 2u) << "a different prefix state must miss";
+        EXPECT_EQ(hits, 1u);
+        EXPECT_EQ(entries, 2u);
+        ASSERT_EQ(P.size(), U.size() + 16u * sizeof(packet_wreg32))
+            << "the prefixed template is the plain one plus the 16-packet prefix";
+        EXPECT_NE(P, U);
+        EXPECT_EQ(u2, U) << "the second plain launch must hit the plain template";
+
+        tpc::tpc_prefetch_pass_reset_for_test();  // a fresh pass: every engine is unseen again
+        ASSERT_EQ(l->launch(d), 0);  // seq 3: prefixed again -> must HIT the stored prefixed bytes
+        std::vector<uint8_t> p3;
+        ASSERT_TRUE(bc_read_cb(dump.dir, 3, p3));
+        EXPECT_EQ(p3, P) << "the prefixed record must still be keyed and hit";
+        l->build_cache_stats_for_test(&hits, &misses, &entries, &clears);
+        EXPECT_EQ(hits, 2u);
+        EXPECT_EQ(misses, 2u);
+
+        // The hit on seq 3 must have marked the engine: the next launch is plain.
+        ASSERT_EQ(l->launch(d), 0);  // seq 4: plain -> hit U, not P
+        std::vector<uint8_t> p4;
+        ASSERT_TRUE(bc_read_cb(dump.dir, 4, p4));
+        EXPECT_EQ(p4, U) << "a cache hit must advance the per-engine pass set like a build";
+        l->build_cache_stats_for_test(&hits, &misses, &entries, &clears);
+        EXPECT_EQ(hits, 3u);
+        EXPECT_EQ(misses, 2u);
+        EXPECT_EQ(entries, 2u);
+
+        // Cache off on the SAME launcher: the fresh prefixed and plain builds
+        // must match the cache-on bytes.
+        l->set_build_cache_for_test(false, 16384);
+        tpc::tpc_prefetch_pass_reset_for_test();
+        ASSERT_EQ(l->launch(d), 0);  // seq 5: cache off, fresh prefixed
+        ASSERT_EQ(l->launch(d), 0);  // seq 6: cache off, fresh plain
+        std::vector<uint8_t> p_off, u_off;
+        ASSERT_TRUE(bc_read_cb(dump.dir, 5, p_off));
+        ASSERT_TRUE(bc_read_cb(dump.dir, 6, u_off));
+        EXPECT_EQ(p_off, P) << "cache-off prefixed bytes must equal the cache-on miss";
+        EXPECT_EQ(u_off, U) << "cache-off plain bytes must equal the cache-on miss/hit";
+        l->build_cache_stats_for_test(&hits, &misses, &entries, &clears);
+        EXPECT_EQ(hits, 3u);
+        EXPECT_EQ(misses, 2u);
+        EXPECT_EQ(entries, 2u);
+    }
+    bc_restore_env();
+}
+
+// (a)+(b) fence-head variants: id 2 (cast-chain) and id 3 (widen), with
+// differing targets and both heads on one launch, are part of the record
+// identity: each variant misses and yields its own bytes, a repeat hits, and
+// the cache-off arm emits the same bytes for every variant.
+TEST_F(HlthunkLauncherTest, GaudiBuildCacheFenceHeadVariantsAreKeyed) {
+    bc_prep_env();
+    env_writer::unsetenv("GGML_GAUDI_TPC_LAUNCH_FORM");
+    tpc::tpc_launch_form_reset_for_test();
+    const gaudi_launch_desc d = bc_desc();
+
+    std::vector<uint8_t> H2, H3, H2t2, Hboth;
+    uint64_t             hits = 0, misses = 0, clears = 0;
+    uint32_t             entries = 0;
+    {
+        cb_dump_env dump("bcheadon");
+        ASSERT_FALSE(dump.dir.empty());
+        std::unique_ptr<launcher> l{ create_launcher(launch_mode::HLTHUNK) };
+        ASSERT_NE(l, nullptr);
+        l->set_build_cache_for_test(true, 16384);
+
+        l->set_next_fence_head_for_test(0, 2, 1, 1);  // seq 0: id 2, target 1
+        ASSERT_EQ(l->launch(d), 0);
+        l->set_next_fence_head_for_test(1, 3, 1, 1);  // seq 1: id 3, target 1
+        ASSERT_EQ(l->launch(d), 0);
+        l->set_next_fence_head_for_test(0, 2, 1, 2);  // seq 2: id 2, target 2
+        ASSERT_EQ(l->launch(d), 0);
+        l->set_next_fence_head_for_test(0, 2, 1, 1);  // seq 3: repeat seq 0 -> hit
+        ASSERT_EQ(l->launch(d), 0);
+        l->set_next_fence_head_for_test(0, 2, 1, 1);  // seq 4: both heads -> miss
+        l->set_next_fence_head_for_test(1, 3, 1, 1);
+        ASSERT_EQ(l->launch(d), 0);
+        l->set_next_fence_head_for_test(0, 2, 1, 1);  // seq 5: both again -> hit
+        l->set_next_fence_head_for_test(1, 3, 1, 1);
+        ASSERT_EQ(l->launch(d), 0);
+
+        ASSERT_TRUE(bc_read_cb(dump.dir, 0, H2));
+        ASSERT_TRUE(bc_read_cb(dump.dir, 1, H3));
+        ASSERT_TRUE(bc_read_cb(dump.dir, 2, H2t2));
+        std::vector<uint8_t> r3, h4, r5;
+        ASSERT_TRUE(bc_read_cb(dump.dir, 3, r3));
+        ASSERT_TRUE(bc_read_cb(dump.dir, 4, h4));
+        ASSERT_TRUE(bc_read_cb(dump.dir, 5, r5));
+        Hboth = h4;
+        EXPECT_EQ(H3.size(), H2.size()) << "both single-head variants carry one 8 B head";
+        EXPECT_NE(H3, H2) << "id 2 and id 3 must not share bytes";
+        EXPECT_EQ(H2t2.size(), H2.size());
+        EXPECT_NE(H2t2, H2) << "a different fence target must not share bytes";
+        EXPECT_EQ(r3, H2) << "the id 2/target 1 launch must hit its own record";
+        ASSERT_GE(H2.size(), 16u);
+        ASSERT_GE(Hboth.size(), 24u);
+        EXPECT_EQ(H2.size() % 64u, 0u) << "the CB is 64-B aligned";
+        EXPECT_EQ(Hboth.size() % 64u, 0u);
+        EXPECT_LE(Hboth.size(), H2.size() + 64u) << "two heads add 16 pre-align bytes";
+        EXPECT_NE(Hboth, H2);
+        EXPECT_EQ(r5, Hboth) << "the two-head launch must hit its own record";
+        // The head packets are the first bytes: H2 starts with the id 2 packet,
+        // Hboth with the id 2 packet then the id 3 packet, and the programme
+        // after the heads is the same body (its first min() bytes match).
+        EXPECT_EQ(0, memcmp(Hboth.data(), H2.data(), 8)) << "two-head starts with the id 2 packet";
+        EXPECT_EQ(0, memcmp(Hboth.data() + 8, H3.data(), 8)) << "then the id 3 packet";
+        EXPECT_NE(0, memcmp(H2.data(), H3.data(), 8)) << "id 2 and id 3 head packets differ";
+        EXPECT_EQ(0, memcmp(H2.data() + 8, Hboth.data() + 16, std::min(H2.size() - 8, Hboth.size() - 16)))
+            << "the body after the head(s) is the same program";
+
+        l->build_cache_stats_for_test(&hits, &misses, &entries, &clears);
+        EXPECT_EQ(misses, 4u);
+        EXPECT_EQ(hits, 2u);
+        EXPECT_EQ(entries, 4u);
+
+        // Cache off on the SAME launcher: every variant's fresh bytes must
+        // equal the cached bytes for that variant.
+        l->set_build_cache_for_test(false, 16384);
+        l->set_next_fence_head_for_test(0, 2, 1, 1);  // seq 6
+        ASSERT_EQ(l->launch(d), 0);
+        l->set_next_fence_head_for_test(1, 3, 1, 1);  // seq 7
+        ASSERT_EQ(l->launch(d), 0);
+        l->set_next_fence_head_for_test(0, 2, 1, 2);  // seq 8
+        ASSERT_EQ(l->launch(d), 0);
+        l->set_next_fence_head_for_test(0, 2, 1, 1);  // seq 9
+        l->set_next_fence_head_for_test(1, 3, 1, 1);
+        ASSERT_EQ(l->launch(d), 0);
+        std::vector<uint8_t> o0, o1, o2, o3;
+        ASSERT_TRUE(bc_read_cb(dump.dir, 6, o0));
+        ASSERT_TRUE(bc_read_cb(dump.dir, 7, o1));
+        ASSERT_TRUE(bc_read_cb(dump.dir, 8, o2));
+        ASSERT_TRUE(bc_read_cb(dump.dir, 9, o3));
+        EXPECT_EQ(o0, H2);
+        EXPECT_EQ(o1, H3);
+        EXPECT_EQ(o2, H2t2);
+        EXPECT_EQ(o3, Hboth);
+    }
+    bc_restore_env();
+}
+
+// (a) an op chunk with and without LUTs: both configurations hit their own
+// bytes on the cache and match the cache-off fresh build; the LUT chunk is the
+// no-LUT chunk plus the 8 LUT WReg32 packets.
+TEST_F(HlthunkLauncherTest, GaudiBuildCacheOpChunkWithAndWithoutLuts) {
+    const std::string lut_full = std::string(GAUDI_KERNEL_ELF_DIR) + "/tpc_func_lut.bin";
+    const std::string lut_32   = std::string(GAUDI_KERNEL_ELF_DIR) + "/tpc_func_lut32.bin";
+    if (access(lut_full.c_str(), R_OK) != 0 && access(lut_32.c_str(), R_OK) != 0) {
+        GTEST_SKIP() << "no tpc_func_lut*.bin staged in " << GAUDI_KERNEL_ELF_DIR;
+    }
+    bc_nolut_dir nolut;
+    ASSERT_FALSE(nolut.dir.empty());
+    ASSERT_TRUE(nolut.link_objs(GAUDI_KERNEL_ELF_DIR)) << "cannot link the kernel ELFs into the temp dir";
+
+    bc_prep_env();
+    env_writer::unsetenv("GGML_GAUDI_TPC_LAUNCH_FORM");
+    tpc::tpc_launch_form_reset_for_test();
+    const gaudi_launch_desc d = bc_desc();
+
+    std::vector<uint8_t> with_lut, without_lut;
+    {
+        // with LUTs: the staged kernel dir.
+        env_writer::setenv("GGML_GAUDI_KERNEL_PATH", GAUDI_KERNEL_ELF_DIR, 1);
+        env_writer::setenv("GGML_GAUDI_LUT_PARTIAL", "1", 1);  // probe-only if only the 32-bit payload is staged
+        std::vector<uint8_t> a, b, c;
+        {
+            cb_dump_env dump("bcluton");
+            ASSERT_FALSE(dump.dir.empty());
+            std::unique_ptr<launcher> l{ create_launcher(launch_mode::HLTHUNK) };
+            ASSERT_NE(l, nullptr);
+            l->set_build_cache_for_test(true, 16384);
+            ASSERT_EQ(l->launch(d), 0);  // seq 0: miss
+            ASSERT_EQ(l->launch(d), 0);  // seq 1: hit
+            uint64_t hits = 0, misses = 0, clears = 0;
+            uint32_t entries = 0;
+            l->build_cache_stats_for_test(&hits, &misses, &entries, &clears);
+            EXPECT_EQ(misses, 1u);
+            EXPECT_EQ(hits, 1u);
+            EXPECT_EQ(entries, 1u);
+            ASSERT_TRUE(bc_read_cb(dump.dir, 0, a));
+            ASSERT_TRUE(bc_read_cb(dump.dir, 1, b));
+            EXPECT_EQ(a, b) << "the LUT chunk must hit its own bytes";
+            l->set_build_cache_for_test(false, 16384);
+            ASSERT_EQ(l->launch(d), 0);  // seq 2: cache off, fresh build
+            ASSERT_TRUE(bc_read_cb(dump.dir, 2, c));
+            EXPECT_EQ(a, c) << "the cache-off LUT bytes must equal the cache-on hit";
+            l->build_cache_stats_for_test(&hits, &misses, &entries, &clears);
+            EXPECT_EQ(hits, 1u);
+            EXPECT_EQ(misses, 1u);
+        }
+        with_lut = a;
+        env_writer::unsetenv("GGML_GAUDI_LUT_PARTIAL");
+    }
+    {
+        // without LUTs: the symlink dir with no tpc_func_lut*.bin.
+        env_writer::setenv("GGML_GAUDI_KERNEL_PATH", nolut.dir.c_str(), 1);
+        std::vector<uint8_t> a, b, c;
+        {
+            cb_dump_env dump("bcnoluton");
+            ASSERT_FALSE(dump.dir.empty());
+            std::unique_ptr<launcher> l{ create_launcher(launch_mode::HLTHUNK) };
+            ASSERT_NE(l, nullptr);
+            l->set_build_cache_for_test(true, 16384);
+            ASSERT_EQ(l->launch(d), 0);  // seq 0: miss
+            ASSERT_EQ(l->launch(d), 0);  // seq 1: hit
+            uint64_t hits = 0, misses = 0, clears = 0;
+            uint32_t entries = 0;
+            l->build_cache_stats_for_test(&hits, &misses, &entries, &clears);
+            EXPECT_EQ(misses, 1u);
+            EXPECT_EQ(hits, 1u);
+            EXPECT_EQ(entries, 1u);
+            ASSERT_TRUE(bc_read_cb(dump.dir, 0, a));
+            ASSERT_TRUE(bc_read_cb(dump.dir, 1, b));
+            EXPECT_EQ(a, b) << "the no-LUT chunk must hit its own bytes";
+            l->set_build_cache_for_test(false, 16384);
+            ASSERT_EQ(l->launch(d), 0);  // seq 2: cache off, fresh build
+            ASSERT_TRUE(bc_read_cb(dump.dir, 2, c));
+            EXPECT_EQ(a, c);
+        }
+        without_lut = a;
+    }
+    ASSERT_EQ(with_lut.size(), without_lut.size() + 8u * sizeof(packet_wreg32))
+        << "the LUT chunk is the bare chunk plus 8 LUT WReg32 packets";
+    EXPECT_NE(with_lut, without_lut);
+    env_writer::setenv("GGML_GAUDI_KERNEL_PATH", GAUDI_KERNEL_ELF_DIR, 1);
+    bc_restore_env();
+}
+
+// (b) the stored record is the verdict, not the hash: a planted wrong byte in
+// any compared field of the stored record must make the next identical launch
+// MISS (hits stays 0), rebuild the correct bytes, and never reuse the record.
+TEST_F(HlthunkLauncherTest, GaudiBuildCachePlantedRecordByteForcesMiss) {
+    bc_prep_env();
+    env_writer::unsetenv("GGML_GAUDI_TPC_LAUNCH_FORM");
+    tpc::tpc_launch_form_reset_for_test();
+    const gaudi_launch_desc d = bc_desc();
+
+    const struct {
+        const char * tag;
+        uint32_t     what;  // 0 desc byte, 1 prefix state, 2 fence target, 3 fence id
+        bool         head;
+    } cases[] = {
+        { "desc", 0, false },
+        { "pref", 1, false },
+        { "ftgt", 2, true },
+        { "fid", 3, true },
+    };
+    for (const auto & c : cases) {
+        cb_dump_env dump(c.tag);
+        ASSERT_FALSE(dump.dir.empty());
+        std::unique_ptr<launcher> l{ create_launcher(launch_mode::HLTHUNK) };
+        ASSERT_NE(l, nullptr);
+        l->set_build_cache_for_test(true, 16384);
+        if (c.head) {
+            l->set_next_fence_head_for_test(0, 2, 1, 1);
+        }
+        ASSERT_EQ(l->launch(d), 0) << c.tag;  // seq 0: miss, 1 stored record
+        if (c.head) {
+            l->set_next_fence_head_for_test(0, 2, 1, 1);
+        }
+        ASSERT_TRUE(l->build_cache_corrupt_for_test(c.what)) << c.tag;
+        ASSERT_EQ(l->launch(d), 0) << c.tag;  // seq 1: must MISS and rebuild
+        uint64_t hits = 0, misses = 0, clears = 0;
+        uint32_t entries = 0;
+        l->build_cache_stats_for_test(&hits, &misses, &entries, &clears);
+        EXPECT_EQ(hits, 0u) << c.tag << ": the planted record was served on a hit";
+        EXPECT_EQ(misses, 2u) << c.tag;
+        EXPECT_EQ(entries, 1u) << c.tag << ": same hash bucket (the stats count distinct keys); "
+                                          "the verdict compare rejected the planted record and pushed a rebuild";
+        std::vector<uint8_t> cb0, cb1;
+        ASSERT_TRUE(bc_read_cb(dump.dir, 0, cb0)) << c.tag;
+        ASSERT_TRUE(bc_read_cb(dump.dir, 1, cb1)) << c.tag;
+        EXPECT_EQ(cb0, cb1) << c.tag << ": the rebuilt bytes must equal the fresh build";
+    }
+    bc_restore_env();
+}
+
+// (d) the capacity bound: reaching it clears the whole map (bounded growth),
+// and lookups after the clear stay correct (every re-launch rebuilds the same
+// bytes the pre-clear build produced).
+TEST_F(HlthunkLauncherTest, GaudiBuildCacheCapacityBoundClearsAndLookupsStayCorrect) {
+    bc_prep_env();
+    env_writer::unsetenv("GGML_GAUDI_TPC_LAUNCH_FORM");
+    tpc::tpc_launch_form_reset_for_test();
+    cb_dump_env dump("bccap");
+    ASSERT_FALSE(dump.dir.empty());
+    std::unique_ptr<launcher> l{ create_launcher(launch_mode::HLTHUNK) };
+    ASSERT_NE(l, nullptr);
+    const uint32_t bound = 3;
+    l->set_build_cache_for_test(true, bound);
+
+    gaudi_launch_desc ds[4];
+    for (int i = 0; i < 4; i++) {
+        ds[i] = bc_desc(0xA0000000ull + (uint64_t) i * 0x04000000ull);
+    }
+    ASSERT_EQ(l->launch(ds[0]), 0);  // seq 0: miss, entries 1
+    ASSERT_EQ(l->launch(ds[1]), 0);  // seq 1: miss, entries 2
+    ASSERT_EQ(l->launch(ds[2]), 0);  // seq 2: miss, entries 3 (the bound)
+    uint64_t hits = 0, misses = 0, clears = 0;
+    uint32_t entries = 0;
+    l->build_cache_stats_for_test(&hits, &misses, &entries, &clears);
+    EXPECT_EQ(entries, bound);
+    EXPECT_EQ(clears, 0u);
+
+    ASSERT_EQ(l->launch(ds[3]), 0);  // seq 3: at the bound -> clear, insert ds[3]
+    l->build_cache_stats_for_test(&hits, &misses, &entries, &clears);
+    EXPECT_EQ(clears, 1u) << "the bound must clear the map";
+    EXPECT_EQ(entries, 1u) << "only the new record remains after the clear";
+    EXPECT_EQ(misses, 4u);
+
+    ASSERT_EQ(l->launch(ds[3]), 0);  // seq 4: hit the new record
+    ASSERT_EQ(l->launch(ds[2]), 0);  // seq 5: was cleared -> miss, rebuilds
+    ASSERT_EQ(l->launch(ds[0]), 0);  // seq 6: was cleared -> miss, rebuilds
+    ASSERT_EQ(l->launch(ds[0]), 0);  // seq 7: hit
+    l->build_cache_stats_for_test(&hits, &misses, &entries, &clears);
+    EXPECT_EQ(hits, 2u);
+    EXPECT_EQ(misses, 6u);
+    EXPECT_EQ(entries, bound);
+    EXPECT_EQ(clears, 1u) << "the map never exceeded the bound, so no second clear";
+
+    std::vector<uint8_t> cb[8];
+    for (uint32_t i = 0; i < 8; i++) {
+        ASSERT_TRUE(bc_read_cb(dump.dir, i, cb[i])) << "seq " << i;
+    }
+    EXPECT_EQ(cb[4], cb[3]) << "the surviving record hits its own bytes";
+    EXPECT_EQ(cb[5], cb[2]) << "a cleared descriptor rebuilds byte-identically";
+    EXPECT_EQ(cb[6], cb[0]) << "a cleared descriptor rebuilds byte-identically";
+    EXPECT_EQ(cb[7], cb[0]) << "and then hits its rebuilt record";
+    EXPECT_NE(cb[0], cb[1]) << "non-vacuity: distinct descriptors differ";
+    bc_restore_env();
+}
+
 } // namespace

@@ -631,6 +631,39 @@ inline bool tpc_launch_form_is_vendor_init() {
     return lf.ok && lf.form == 5;
 }
 
+// h1414: the prefix decision's form/class/command predicate, shared by
+// build_program and the launcher's build-cache prefix state so the two cannot
+// drift. `claimed_first` is build_program's per-engine claim result under
+// form 5 (ignored for every other form and for an unnamed engine).
+inline bool program_prefetch_eligible(const tpc_launch_form_state & lf, uint32_t cmd, program_role role) {
+    bool prefetch = lf.form != 0 && (cmd & tpc_cmd_prefetch) != 0;
+    if ((lf.form == 3 && role != program_role::sync) || (lf.form == 4 && role != program_role::op)) {
+        prefetch = false;  // the class-scoped forms emit the prefix for one class only
+    }
+    return prefetch;
+}
+
+// h1414: what build_program WILL decide for an OP launch built with
+// tpc_cmd_from_knob and an engine already chosen by the launcher, WITHOUT
+// claiming it: `engine_supplied` is true when the caller will pass an engine
+// id (form 5 under batch); `engine_is_first` is whether that engine is not yet
+// in the per-pass set (i.e. claim() would return true). The short-circuit
+// matches build_program: no prefetch command means no claim.
+inline bool op_program_prefetch(bool engine_supplied, bool engine_is_first) {
+    const tpc_cmd_knob_state &    k  = tpc_cmd_op_state();
+    const tpc_launch_form_state & lf = tpc_launch_form();
+    if (!k.ok || !lf.ok) {
+        return false;
+    }
+    if (!program_prefetch_eligible(lf, k.value, program_role::op)) {
+        return false;
+    }
+    if (lf.form == 5 && engine_supplied) {
+        return engine_is_first;
+    }
+    return true;
+}
+
 // Test-only: clear the process-wide caches so one test process can walk every
 // GGML_GAUDI_TPC_LAUNCH_FORM value and the scal-pass arming in turn. No
 // production caller invokes it (the state is deliberately process-lifetime).
@@ -671,10 +704,10 @@ inline program_layout build_program(cb::builder & b, const tpc::desc & d, uint64
     // is what makes vendor_wait/vendor_op differ from vendor only in the
     // prefix's presence.
     const bool vendor_launch = lf.form != 0;
-    bool       prefetch      = vendor_launch && (cmd & tpc_cmd_prefetch) != 0;
-    if ((lf.form == 3 && role != program_role::sync) || (lf.form == 4 && role != program_role::op)) {
-        prefetch = false;  // the class-scoped forms emit the prefix for one class only
-    }
+    // h1414: the form/class/cmd half of the decision lives in
+    // program_prefetch_eligible so the launcher's build-cache prefix state
+    // (op_program_prefetch) uses the same predicate.
+    bool prefetch = program_prefetch_eligible(lf, cmd, role);
     // h1326 Item 1 (vendor_init): the prefix is the head of each TPC engine's
     // FIRST program in a pass and is omitted on every later program on that
     // engine, so a no-prefix program can never be first on its engine. The

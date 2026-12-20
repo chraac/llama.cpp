@@ -32,6 +32,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <mutex>
 #include <type_traits>
 #include <vector>
@@ -114,6 +115,15 @@ namespace ggml::gaudi {
 // `[gaudi-knobs]` census line). Declared here so this header reads
 // GGML_GAUDI_RAW_DISPATCH through the registry without dragging gaudi-ops.h in.
 const char * knob_getenv(const char * name);
+
+// h1414: the GGML_GAUDI_BUILD_CACHE parse, shared by the hlthunk launcher's
+// inline static (read ONCE per process) and the host test. The build-skip CB
+// cache is still OPT-IN (absent, empty or exactly "0" = OFF), the h162 parse:
+// the default flip is its own commit after the card gate. Pure: the caller
+// supplies the knob value.
+inline bool build_cache_knob_on(const char * v) {
+    return v != nullptr && v[0] != '\0' && std::strcmp(v, "0") != 0;
+}
 
 // tensor operand view. dims are logical, FCD (fastest-varying) first — the
 // Synapse/TPC convention; trailing dims are 0.
@@ -571,6 +581,49 @@ class launcher {
 
     // mock: dump recorded launches for debugging
     virtual void debug_dump() {}
+
+    // h1414: the build-skip CB cache's test hooks. The hlthunk launcher owns the
+    // cache; the base launcher has none, so these are no-ops. set enables it for
+    // THIS launcher and sets the entry bound; stats reports the monotonic
+    // counters and the current distinct-key count; corrupt flips one stored
+    // field of the first stored record so the next identical launch must miss
+    // (the record compare is the verdict): what 0 = a descriptor byte,
+    // 1 = prefix state, 2 = fence target (slot 0), 3 = fence id (slot 0).
+    virtual void set_build_cache_for_test(bool enabled, uint32_t max_entries) {
+        (void) enabled;
+        (void) max_entries;
+    }
+    virtual void build_cache_stats_for_test(uint64_t * hits, uint64_t * misses, uint32_t * entries,
+                                            uint64_t * clears) const {
+        if (hits != nullptr) {
+            *hits = 0;
+        }
+        if (misses != nullptr) {
+            *misses = 0;
+        }
+        if (entries != nullptr) {
+            *entries = 0;
+        }
+        if (clears != nullptr) {
+            *clears = 0;
+        }
+    }
+    virtual bool build_cache_corrupt_for_test(uint32_t what) {
+        (void) what;
+        return false;
+    }
+    // h1414 TEST ONLY: arm the next launch's CB head fence(s) with explicit
+    // parameters. slot 0 is the cast-chain head (production id 2), slot 1 the
+    // widen head (production id 3); id 0 clears that slot, dec/target default
+    // to 1 in production.
+    virtual void set_next_fence_head_for_test(uint32_t slot, uint8_t id, uint8_t dec, uint8_t target) {
+        (void) slot; (void) id; (void) dec; (void) target;
+    }
+    // h1414 TEST ONLY: run the vendor_init per-engine prefix tracking without a
+    // batch pass. The CI stub's 1 MiB SRAM refuses a batch pass image, so this
+    // lets the host test alternate the prefix state launch by launch on the
+    // real launcher path. Production never sets it (batch_ only).
+    virtual void set_per_engine_prefix_for_test(bool on) { (void) on; }
 
   private:
     struct scratch_track {

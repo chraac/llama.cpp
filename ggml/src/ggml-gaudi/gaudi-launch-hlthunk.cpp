@@ -1934,18 +1934,69 @@ class hlthunk_launcher final : public launcher {
                 // Address keys alias on shape in prefill (one buffer at
                 // ne1 = 2/4/7/42) and do not in decode; either way an aliased
                 // key costs this compare, then a miss.
-                // h1326 Item 1: the build-skip cache stores bytes that do not
-                // depend on the per-engine prefix decision, so under vendor_init
-                // a hit could return a prefixed program where a plain one (or
-                // vice versa) is required. It is opt-in anyway; disable it while
-                // this form is active so the per-engine set stays authoritative.
-                const bool       cache_on = build_cache_on && batch_op_delay_ == 0 && !(batch_ && launch_form_ == 5) &&
-                                      !mme_fence_launch && !mme_cast_chain_launch;
+                // h1326 Item 1: the build-skip cache used to store bytes that
+                // did not depend on the per-engine prefix decision, so under
+                // vendor_init a hit could return a prefixed program where a
+                // plain one (or vice versa) is required. h1414 keys the record
+                // on that decision and on the CB head fence packet(s), so the
+                // cache is usable under every launch form and for fence launches.
+                // batch_op_delay_ is a diagnostic that emits a leading wait
+                // packet, so it still opts out.
+                //
+                // h1414: the template's remaining build inputs, known before the
+                // lookup: the vendor_init prefix decision and the fence head(s).
+                // The prefix rule mirrors build_program's (same predicate in
+                // gaudi-tpc-desc.h): under form 5 with per-engine tracking the
+                // template carries the prefix iff some partition engine is still
+                // unseen this pass (op_engine = the first unseen qid, else
+                // part_list[0]); every other form names no engine and prefixes
+                // per the form.
+                const bool per_engine_prefix = per_engine_prefix_active();
+                uint32_t   op_engine         = tpc::tpc_engine_none;
+                bool       op_engine_first   = false;
+                if (per_engine_prefix) {
+                    for (const partition & pp : part_list) {
+                        if (!tpc::tpc_prefetch_pass_slot().contains(pp.qid)) {
+                            op_engine       = pp.qid;  // build_program claims it -> prefix
+                            op_engine_first = true;
+                            break;
+                        }
+                    }
+                    if (op_engine == tpc::tpc_engine_none) {
+                        op_engine = part_list[0].qid;  // all seen -> no prefix
+                    }
+                }
+                const uint8_t prefix_state = tpc::op_program_prefetch(per_engine_prefix, op_engine_first) ? 1u : 0u;
+                // h1337 Item 3: the widen head is packet_fence{id 3, target 1,
+                // dec 1} (the engine the MME monitors credit). h1412: the
+                // cast-chain head is packet_fence{id 2, target 1, dec 1} on the
+                // TPC's fence 2. Both are part of the bytes, so both are keyed.
+                uint8_t head_n               = 0;
+                uint8_t head_id[2]           = { 0, 0 };
+                uint8_t head_dec[2]          = { 0, 0 };
+                uint8_t head_target[2]       = { 0, 0 };
+                if (mme_cast_chain_launch) {
+                    head_id[0]     = 2;
+                    head_dec[0]    = mme_cast_chain_dec_;
+                    head_target[0] = mme_cast_chain_target_;
+                    head_n         = 1;
+                }
+                if (mme_fence_launch) {
+                    head_id[head_n]     = 3;
+                    head_dec[head_n]    = mme_fence_tpc_dec_;
+                    head_target[head_n] = mme_fence_tpc_target_;
+                    head_n++;
+                    mme_fence_next_tpc_ = false;  // consumed by this launch (hit or miss)
+                }
+                const bool       cache_on = build_cache_enabled_ && batch_op_delay_ == 0;
                 cb_key_rec       key_rec;
                 uint64_t         key = 0;
                 const built_cb * hit = nullptr;
                 if (cache_on) {
                     key_rec.build(pd, key_nt);
+                    key_rec.set_variant(prefix_state, (uint8_t) tpc::tpc_launch_form().form,
+                                        (uint8_t) tpc::tpc_cmd_op(), head_n, head_id, head_dec, head_target, msg_long,
+                                        luts);
                     key           = key_rec.hash(kernel->device_addr, luts, msg_long);
                     const auto it = build_cache_.find(key);
                     if (it != build_cache_.end()) {
@@ -1980,7 +2031,9 @@ class hlthunk_launcher final : public launcher {
                                 (unsigned) hit->bytes.size(), hit->key.bytes());
                     }
                 } else {
-                    build_cache_misses_++;
+                    if (cache_on) {
+                        build_cache_misses_++;  // lookups only: the counters stay 0 with the cache off
+                    }
                     // (no SOB reset packet here: the descriptor writes 0, so the
                     // object is never incremented and needs no per-launch reset —
                     // see desc.so.message. The old msg_short "set" was a no-op.)
@@ -1993,54 +2046,19 @@ class hlthunk_launcher final : public launcher {
                     if (batch_ && batch_op > 0 && batch_op_delay_ != 0) {
                         prog.wait(batch_op_delay_, 0, 0, cb::barrier::none);
                     }
-                    // h1326 Item 1 (vendor_init): ONE program template serves
-                    // every partition of this op, and the prefix is identical for
-                    // every engine (same kernel VA). The template carries the
-                    // prefix iff ANY of the op's partition engines is still
-                    // unseen this pass; a prefix on an already-prefetched engine
-                    // is the vendor form's cost, never a card hazard, so this
-                    // conservative rule can never leave a first-on-engine program
-                    // unprefixed. Every partition engine is then marked so later
-                    // ops see them (and the common uniform-engine pass emits the
-                    // prefix exactly once per engine, on the first op that names
-                    // it). A non-batch launch keeps the per-program prefix.
-                    uint32_t op_engine = tpc::tpc_engine_none;
-                    if (batch_ && launch_form_ == 5) {
-                        for (const partition & p : part_list) {
-                            if (!tpc::tpc_prefetch_pass_slot().contains(p.qid)) {
-                                op_engine = p.qid;  // build_program claims it -> prefix
-                                break;
-                            }
-                        }
-                        if (op_engine == tpc::tpc_engine_none) {
-                            op_engine = part_list[0].qid;  // all seen -> no prefix
-                        }
-                    }
-                    // h1337 Item 3: the widen's per-partition CB begins with the
-                    // engine fence the MME monitors credit (id 3, target 1, dec 1).
-                    // build_program's layout offsets then include the 8-B head, so
-                    // the per-partition patches stay right. One-shot per launch.
-                    const bool tpc_fence = mme_fence_launch;
-                    // h1412: the cast-chain consumer (quant / bf16 cast of a
-                    // grouped MoE record ri > 0) waits on its own TPC's fence 2,
-                    // credited when the previous record's cast SOB completes.
-                    if (mme_cast_chain_launch) {
-                        prog.fence(2, 1, 1, cb::barrier::msg);
-                    }
-                    if (tpc_fence) {
-                        prog.fence(3, 1, 1, cb::barrier::msg);
+                    // h1326 Item 1 (vendor_init): the prefix was decided above
+                    // (op_engine) before the cache lookup; build_program claims
+                    // it here. A non-batch launch keeps the per-program prefix.
+                    // h1414: the head fence packet(s) were captured above too;
+                    // build_program's layout offsets include the 8-B head(s),
+                    // so the per-partition patches stay right. One-shot per
+                    // launch.
+                    for (uint8_t hi = 0; hi < head_n; hi++) {
+                        prog.fence(head_id[hi], head_dec[hi], head_target[hi], cb::barrier::msg);
                     }
                     lay = tpc::build_program(prog, pd, kernel->device_addr, luts, /*pulses*/ 0,
                                              /*exec_eng_barrier*/ true, tpc::tpc_cmd_from_knob, tpc::program_role::op,
                                              op_engine);
-                    if (tpc_fence) {
-                        mme_fence_next_tpc_ = false;
-                    }
-                    if (batch_ && launch_form_ == 5) {
-                        for (const partition & p : part_list) {
-                            tpc::tpc_prefetch_pass_slot().mark(p.qid);
-                        }
-                    }
                     if (msg_long) {
                         // QMAN publish (the pre-2026-10-28 form): a msg_long packet
                         // after the execute. Kept for A/B only — a queue is FIFO for
@@ -2051,9 +2069,14 @@ class hlthunk_launcher final : public launcher {
                     prog.align_to(64);
                     if (cache_on) {
                         // bounded: a long session sees a fixed descriptor set, but
-                        // a mis-keyed client could grow it without limit
-                        if (build_cache_.size() > 4096) {
+                        // a mis-keyed client could grow it without limit. h1414:
+                        // 16,384 entries ~ 55 MiB (1,552 B key record + typical
+                        // 1,664 B CB + vector/map/allocator overhead ~ 3.4 KiB),
+                        // sized against a full-F8 MoE token's ~4,800 distinct
+                        // launches (120 ops x 40) and the Q4 op's 1,920 (120 x 16).
+                        if (build_cache_.size() >= build_cache_max_entries_) {
                             build_cache_.clear();
+                            build_cache_clears_++;
                         }
                         built_cb c;
                         c.key = key_rec;
@@ -2061,6 +2084,15 @@ class hlthunk_launcher final : public launcher {
                         c.lay         = lay;
                         c.msg_pub_off = msg_pub_off;
                         build_cache_[key].push_back(std::move(c));
+                    }
+                }
+                // h1326 Item 1: under vendor_init the per-engine pass set must
+                // advance on a cache hit exactly as it does on a miss (the
+                // build_program claim is skipped on a hit, so the mark runs for
+                // both here).
+                if (per_engine_prefix) {
+                    for (const partition & p : part_list) {
+                        tpc::tpc_prefetch_pass_slot().mark(p.qid);
                     }
                 }
                 h579_mark(ggml::gaudi::h579::l_pre_emit);
@@ -2944,6 +2976,8 @@ class hlthunk_launcher final : public launcher {
             return false;
         }
         mme_cast_chain_next_   = true;
+        mme_cast_chain_dec_    = 1;  // production values (h1414 configurable for test)
+        mme_cast_chain_target_ = 1;
         mme_cast_chain_record_ = true;
         return true;
     }
@@ -2955,6 +2989,8 @@ class hlthunk_launcher final : public launcher {
         // DIAG bit 1: no widen fence (no head packet).
         if ((mme_diag_ & 1u) == 0u) {
             mme_fence_next_tpc_ = true;
+            mme_fence_tpc_dec_    = 1;  // production values (h1414 configurable for test)
+            mme_fence_tpc_target_ = 1;
         }
         return true;
     }
@@ -2969,9 +3005,81 @@ class hlthunk_launcher final : public launcher {
         }
         if ((mme_diag_ & 1u) == 0u) {
             mme_fence_next_fanout_ = true;
+            mme_fence_tpc_dec_     = 1;
+            mme_fence_tpc_target_  = 1;
         }
         return true;
     }
+
+    // h1414: the build-skip CB cache's test hooks (declared on the launcher
+    // base; see gaudi-launch.h).
+    void set_build_cache_for_test(bool enabled, uint32_t max_entries) override {
+        build_cache_enabled_     = enabled;
+        build_cache_max_entries_ = max_entries;
+    }
+    void build_cache_stats_for_test(uint64_t * hits, uint64_t * misses, uint32_t * entries,
+                                    uint64_t * clears) const override {
+        if (hits != nullptr) {
+            *hits = build_cache_hits_;
+        }
+        if (misses != nullptr) {
+            *misses = build_cache_misses_;
+        }
+        if (entries != nullptr) {
+            *entries = (uint32_t) build_cache_.size();
+        }
+        if (clears != nullptr) {
+            *clears = build_cache_clears_;
+        }
+    }
+    bool build_cache_corrupt_for_test(uint32_t what) override {
+        for (auto & kv : build_cache_) {
+            if (kv.second.empty()) {
+                continue;
+            }
+            built_cb & c = kv.second.front();
+            switch (what) {
+                case 0:  // a descriptor record byte
+                    if (c.key.desc_bytes() == 0) {
+                        return false;
+                    }
+                    c.key.b[c.key.desc_bytes() - 1] ^= 0x01u;
+                    return true;
+                case 1:
+                    c.key.prefix_state ^= 0x01u;
+                    return true;
+                case 2:
+                    c.key.fence_target[0] ^= 0x01u;
+                    return true;
+                case 3:
+                    c.key.fence_id[0] ^= 0x01u;
+                    return true;
+                default:
+                    return false;
+            }
+        }
+        return false;
+    }
+    void set_next_fence_head_for_test(uint32_t slot, uint8_t id, uint8_t dec, uint8_t target) override {
+        if (slot == 0) {
+            if (id == 0) {
+                mme_cast_chain_next_ = false;
+            } else if (id == 2) {
+                mme_cast_chain_next_   = true;
+                mme_cast_chain_dec_    = dec;
+                mme_cast_chain_target_ = target;
+            }
+        } else if (slot == 1) {
+            if (id == 0) {
+                mme_fence_next_tpc_ = false;
+            } else if (id == 3) {
+                mme_fence_next_tpc_    = true;
+                mme_fence_tpc_dec_     = dec;
+                mme_fence_tpc_target_  = target;
+            }
+        }
+    }
+    void set_per_engine_prefix_for_test(bool on) override { per_engine_prefix_test_ = on; }
 
     // DIAG bit 2: the MME CBs are unfenced (the claim asks before prepare).
     bool mme_buffers_fenced() const { return mme_in_pass_mode() && (mme_diag_ & 2u) == 0u; }
@@ -3643,10 +3751,10 @@ class hlthunk_launcher final : public launcher {
                 (unsigned long long) arena_hits_, (unsigned long long) arena_misses_,
                 (unsigned long long) arena_resets_, (unsigned long long) arena_staged_b_, arena_used_, arena_bytes_);
         }
-        if (build_cache_on) {
-            GGML_LOG_INFO("ggml-gaudi: build cache: %llu hits, %llu misses, %zu distinct keys\n",
+        if (build_cache_enabled_) {
+            GGML_LOG_INFO("ggml-gaudi: build cache: %llu hits, %llu misses, %llu clears, %zu distinct keys\n",
                           (unsigned long long) build_cache_hits_, (unsigned long long) build_cache_misses_,
-                          build_cache_.size());
+                          (unsigned long long) build_cache_clears_, build_cache_.size());
         }
         timing::get().dump("hlthunk launcher");
     }
@@ -3867,6 +3975,13 @@ class hlthunk_launcher final : public launcher {
     // stamps the MME record queued right after it with GAUDI_MME_REQ_CAST_CHAIN.
     bool                  mme_cast_chain_next_     = false;
     bool                  mme_cast_chain_record_   = false;
+    // h1414: the fence head's dec/target values; production arms 1/1 (the
+    // emitted bytes are unchanged), the host test plants other values to prove
+    // the cache keys on them.
+    uint8_t               mme_cast_chain_dec_      = 1;
+    uint8_t               mme_cast_chain_target_   = 1;
+    uint8_t               mme_fence_tpc_dec_       = 1;
+    uint8_t               mme_fence_tpc_target_    = 1;
     // h1394: the next MME records queued into this pass use the cumulative-SOB
     // chain (shared 0x401/0x400, cumulative targets). Set by the claim/rung
     // through gaudi_launcher_mme_cumulative; consumed by the flush and cleared
@@ -4352,8 +4467,29 @@ class hlthunk_launcher final : public launcher {
     // the descriptor -- the bound tensor records, the SO object and the
     // non-tensor record -- packed contiguously so a hit is one memcmp. nt is
     // kept so the compare covers only the slots this launch bound.
+    //
+    // h1414: the build inputs beyond the descriptor that also shape the bytes:
+    // the vendor_init prefix decision, the resolved launch form and op tpc_cmd,
+    // the fence packet(s) the CB heads with (up to two, in emission order:
+    // cast-chain id 2 then widen id 3; production dec 1 / target 1), the
+    // msg_long publish flag and the LUT bases (null = the 8 LUT WReg32s are
+    // omitted). Every one of them is compared on a hit, so a hit can only
+    // return bytes built with the same prefix state, head(s), publish form and
+    // LUTs; the hash folds them in so a differing variant is normally a
+    // different bucket already.
     struct cb_key_rec {
         uint32_t                nt    = 0;
+        uint8_t                 prefix_state = 0;  // 1 = program carries the prefetch prefix
+        uint8_t                 launch_form  = 0;  // tpc_launch_form().form (0..5)
+        uint8_t                 tpc_cmd      = 0;  // resolved op tpc_cmd value (0x1F/0x0F)
+        uint8_t                 fence_n      = 0;  // 0..2 heads, in emission order
+        uint8_t                 fence_id[2]  = { 0, 0 };
+        uint8_t                 fence_dec[2] = { 0, 0 };
+        uint8_t                 fence_target[2] = { 0, 0 };
+        uint8_t                 msg_long_flag = 0;
+        uint8_t                 has_lut       = 0;
+        uint64_t                lut[4]        = { 0, 0, 0, 0 };
+        static constexpr size_t meta_bytes    = 48;  // the variant fields' footprint
         // 16 is tpc::desc's tensor array; key_nt can be n_tensors + 3 (<= 15)
         static constexpr size_t slots = sizeof(tpc::desc::tensors) / sizeof(tpc::tensor_desc);
         // no initializer on purpose: build() fills the used prefix and the
@@ -4368,23 +4504,57 @@ class hlthunk_launcher final : public launcher {
             memcpy(b + tb, &d.so, sizeof(d.so) + sizeof(d.k));
         }
 
-        size_t bytes() const {
+        void set_variant(uint8_t prefix, uint8_t form, uint8_t cmd, uint8_t head_n, const uint8_t ids[2],
+                         const uint8_t decs[2], const uint8_t targets[2], bool msg_long_in, const uint64_t * luts) {
+            prefix_state  = prefix;
+            launch_form   = form;
+            tpc_cmd       = cmd;
+            fence_n       = head_n;
+            msg_long_flag = msg_long_in ? 1u : 0u;
+            has_lut       = luts != nullptr ? 1u : 0u;
+            for (int i = 0; i < 2; i++) {
+                fence_id[i]     = i < (int) head_n ? ids[i] : 0;
+                fence_dec[i]    = i < (int) head_n ? decs[i] : 0;
+                fence_target[i] = i < (int) head_n ? targets[i] : 0;
+            }
+            for (int i = 0; i < 4; i++) {
+                lut[i] = luts != nullptr ? luts[i] : 0;
+            }
+        }
+
+        size_t desc_bytes() const {
             return (size_t) nt * sizeof(tpc::tensor_desc) + sizeof(tpc::sync_object) + sizeof(tpc::non_tensor_desc);
         }
 
-        bool operator==(const cb_key_rec & o) const { return nt == o.nt && memcmp(b, o.b, bytes()) == 0; }
+        size_t bytes() const { return meta_bytes + desc_bytes(); }
 
-        // the key: FNV-1a over the kernel VA, the LUT bases and each bound
-        // operand's address. Deliberately not injective -- see the call site.
-        uint64_t hash(uint64_t kernel_va, const uint64_t * lut, bool msg_long) const {
+        bool operator==(const cb_key_rec & o) const {
+            return nt == o.nt && prefix_state == o.prefix_state && launch_form == o.launch_form &&
+                   tpc_cmd == o.tpc_cmd && fence_n == o.fence_n && msg_long_flag == o.msg_long_flag &&
+                   has_lut == o.has_lut && memcmp(fence_id, o.fence_id, sizeof(fence_id)) == 0 &&
+                   memcmp(fence_dec, o.fence_dec, sizeof(fence_dec)) == 0 &&
+                   memcmp(fence_target, o.fence_target, sizeof(fence_target)) == 0 &&
+                   memcmp(lut, o.lut, sizeof(lut)) == 0 && memcmp(b, o.b, desc_bytes()) == 0;
+        }
+
+        // the key: FNV-1a over the kernel VA, the LUT bases, the variant fields
+        // and each bound operand's address. Deliberately not injective -- see
+        // the call site.
+        uint64_t hash(uint64_t kernel_va, const uint64_t * lut_ptr, bool msg_long) const {
             uint64_t h   = 0xcbf29ce484222325ull;
             auto     eat = [&h](uint64_t v) {
                 h = (h ^ v) * 0x100000001b3ull;
             };
             eat(kernel_va);
             eat(msg_long ? 1u : 0u);
+            eat(((uint64_t) prefix_state) | ((uint64_t) launch_form << 8) | ((uint64_t) tpc_cmd << 16) |
+                ((uint64_t) fence_n << 24) | ((uint64_t) msg_long_flag << 28) | ((uint64_t) has_lut << 29) |
+                ((uint64_t) fence_id[0] << 32) | ((uint64_t) fence_id[1] << 40) |
+                ((uint64_t) fence_dec[0] << 48) | ((uint64_t) fence_dec[1] << 56));
+            eat(((uint64_t) fence_target[0]) | ((uint64_t) fence_target[1] << 8));
             for (int i = 0; i < 4; i++) {
-                eat(lut != nullptr ? lut[i] : 0);
+                eat(lut_ptr != nullptr ? lut_ptr[i] : 0);
+                eat(lut[i]);
             }
             for (uint32_t i = 0; i < nt; i++) {
                 tpc::tensor_desc t;
@@ -4400,7 +4570,7 @@ class hlthunk_launcher final : public launcher {
     // descriptor is byte-identical, so the emitted CB is the same bytes every
     // time. A hit is verified against the stored record: a collision is a miss,
     // never a wrong CB (the h38 rule). Stores the post-align bytes, the layout
-    // and the publish offset. Opt-in via GGML_GAUDI_BUILD_CACHE.
+    // and the publish offset. ON by default; GGML_GAUDI_BUILD_CACHE=0 opts out.
     struct built_cb {
         cb_key_rec           key;
         std::vector<uint8_t> bytes;
@@ -4411,6 +4581,7 @@ class hlthunk_launcher final : public launcher {
     std::unordered_map<uint64_t, std::vector<built_cb>> build_cache_;
     uint64_t                                            build_cache_hits_      = 0;
     uint64_t                                            build_cache_misses_    = 0;
+    uint64_t                                            build_cache_clears_    = 0;
     bool                                                build_cache_announced_ = false;
 
     uint64_t                        arena_seed_     = 0;  // h34: GGML_GAUDI_ARENA_SEED (collision probe)
@@ -4479,12 +4650,35 @@ class hlthunk_launcher final : public launcher {
         return v == nullptr || v[0] == '\0' || strcmp(v, "cb") != 0;
     }();
 
-    // h162 item 1: the build-skip cache is opt-in (empty/absent/0 = off), so the
-    // shipped path is unchanged until the A/B names it.
+    // h162 item 1: the build-skip cache. h1414: DEFAULT ON — the knob follows
+    // the project's opt-out convention (unset / empty / anything but the
+    // literal "0" = ON; exactly "0" = OFF) and is read ONCE here; production
+    // copies the static into build_cache_enabled_ and never reads the
+    // environment on a launch path.
     inline static const bool build_cache_on = [] {
-        const char * v = ggml::gaudi::knob_getenv("GGML_GAUDI_BUILD_CACHE");
-        return v != nullptr && v[0] != '\0' && strcmp(v, "0") != 0;
+        return ggml::gaudi::build_cache_knob_on(ggml::gaudi::knob_getenv("GGML_GAUDI_BUILD_CACHE"));
     }();
+    // Bounds: a full-F8 MoE token issues ~4,800 distinct launches (120 ops x 40)
+    // and the Q4 op ~1,920 (120 ops x 16 launches: 8 experts x 2). 16,384 gives
+    // 3.4x / 8.5x headroom. Host RAM: the record is a 1,552 B key + a typical
+    // 1,664 B CB (+8 B fence head when fenced) + vector/map/allocator overhead
+    // ~= 3.4 KiB/entry, so ~55 MiB at the bound (and ~16 MiB for one full-F8
+    // token). The map can grow past one token's set when expert routing rotates
+    // (distinct (op, expert) pairs accumulate; ~76,800 for 120 ops x 128 experts
+    // x 5 launches) or when per-step addresses move (activations/KV views), so
+    // the bound stays: reaching it clears the whole map (safe, misses rebuild).
+    static constexpr uint32_t build_cache_max_entries_default = 16384;
+    bool                      build_cache_enabled_            = build_cache_on;
+    uint32_t                  build_cache_max_entries_        = build_cache_max_entries_default;
+    // h1414 TEST ONLY hook (set_per_engine_prefix_for_test): run the
+    // vendor_init per-engine prefix tracking without a batch pass. False in
+    // production; see per_engine_prefix_active().
+    bool                      per_engine_prefix_test_         = false;
+
+    // h1414: the per-engine prefix tracking is a batch-pass rule in production
+    // (vendor_init, form 5). The test override lets a non-batch host test on
+    // the SRAM-less CI stub exercise the same launcher path.
+    bool per_engine_prefix_active() const { return (batch_ || per_engine_prefix_test_) && launch_form_ == 5; }
 
     // L10: the prepared-pass cache is opt-in the same way (empty/absent/"0" =
     // OFF, the shipped path). Unlike the build cache it is not a per-op CB
