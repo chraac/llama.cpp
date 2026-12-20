@@ -363,7 +363,8 @@ static uint32_t engine_nr_stride() { return seam_engine_stride; }
 
 static bool plan_fp16_pair_impl(const desc_shape & shape, uint64_t cb_base_va, uint32_t recipe_base_offset,
                                 uint8_t * cb_buffer, size_t cb_buffer_bytes, seam_plan * out,
-                                std::string * error, desc_dtype dt, bool w_transposed) {    if (out == nullptr) {
+                                std::string * error, desc_dtype dt, bool w_transposed, bool trace) {
+    if (out == nullptr) {
         return false;
     }
     // value-initialise rather than memset: seam_plan holds desc_shape, whose
@@ -397,20 +398,24 @@ static bool plan_fp16_pair_impl(const desc_shape & shape, uint64_t cb_base_va, u
             return false;
         }
         out->cb_va[e] = cb_base_va + recipe_base_offset + (uint64_t) e * stride;
-        ecb::md5_hex(reinterpret_cast<const uint8_t *>(out->desc[e]), desc_bytes, out->md5[e]);
+        if (trace) {
+            ecb::md5_hex(reinterpret_cast<const uint8_t *>(out->desc[e]), desc_bytes, out->md5[e]);
+        }
         if (cb_buffer != nullptr) {
             std::memcpy(cb_buffer + recipe_base_offset + (size_t) e * stride, out->desc[e], desc_bytes);
         }
     }
 
-    std::snprintf(out->trace, sizeof(out->trace),
-                  "ggml-gaudi: mme-mulmat seam ENGAGED M=%u N=%u K=%u dt=%s "
-                  "cb0=0x%016llx md5_0=%s cb1=0x%016llx md5_1=%s "
-                  "static_chunks=%u eng_offset=%u ssc=%u",
-                  shape.m, shape.n, shape.k, desc_dtype_name(dt),
-                  (unsigned long long) out->cb_va[0], out->md5[0],
-                  (unsigned long long) out->cb_va[1], out->md5[1], out->static_chunks,
-                  out->static_ecb_list_eng_offset_chunks, out->single_static_chunk);
+    if (trace) {
+        std::snprintf(out->trace, sizeof(out->trace),
+                      "ggml-gaudi: mme-mulmat seam ENGAGED M=%u N=%u K=%u dt=%s "
+                      "cb0=0x%016llx md5_0=%s cb1=0x%016llx md5_1=%s "
+                      "static_chunks=%u eng_offset=%u ssc=%u",
+                      shape.m, shape.n, shape.k, desc_dtype_name(dt),
+                      (unsigned long long) out->cb_va[0], out->md5[0],
+                      (unsigned long long) out->cb_va[1], out->md5[1], out->static_chunks,
+                      out->static_ecb_list_eng_offset_chunks, out->single_static_chunk);
+    }
     return true;
 }
 
@@ -418,7 +423,8 @@ static bool plan_fp16_pair_impl(const desc_shape & shape, uint64_t cb_base_va, u
 // depend only on (m,n,k,dtype,w_transposed); the CB VAs and recipe base are
 // re-derived per call and operand addresses are bound afterwards.
 bool plan_fp16_pair_cached(const desc_shape & shape, uint64_t cb_base_va, uint32_t recipe_base_offset,
-                           seam_plan * out, std::string * error, desc_dtype dt, bool w_transposed) {
+                           seam_plan * out, std::string * error, desc_dtype dt, bool w_transposed,
+                           bool trace) {
     struct key {
         uint32_t m, n, k;
         int      dt;
@@ -445,7 +451,11 @@ bool plan_fp16_pair_cached(const desc_shape & shape, uint64_t cb_base_va, uint32
     seam_plan                                tmpl{};
     if (it == cache.end()) {
         std::string e;
-        if (!plan_fp16_pair_impl(shape, cb_base_va, recipe_base_offset, nullptr, 0, &tmpl, &e, dt, w_transposed)) {
+        // h1414: the stored template never carries trace work (md5/trace stay
+        // empty); the trace-on call computes them below from the template's
+        // descriptors, so a trace-off call cannot poison a later trace-on one.
+        if (!plan_fp16_pair_impl(shape, cb_base_va, recipe_base_offset, nullptr, 0, &tmpl, &e, dt, w_transposed,
+                                 /*trace=*/false)) {
             if (error != nullptr) {
                 *error = e;
             }
@@ -459,33 +469,38 @@ bool plan_fp16_pair_cached(const desc_shape & shape, uint64_t cb_base_va, uint32
     out->cb_va[0]          = cb_base_va + recipe_base_offset;
     out->cb_va[1]          = out->cb_va[0] + (uint64_t) engine_nr_stride();
     out->recipe_base_offset = recipe_base_offset;
-    std::snprintf(out->trace, sizeof(out->trace),
-                  "ggml-gaudi: mme-mulmat seam ENGAGED M=%u N=%u K=%u dt=%s "
-                  "cb0=0x%016llx md5_0=%s cb1=0x%016llx md5_1=%s "
-                  "static_chunks=%u eng_offset=%u ssc=%u",
-                  shape.m, shape.n, shape.k, desc_dtype_name(dt), (unsigned long long) out->cb_va[0], out->md5[0],
-                  (unsigned long long) out->cb_va[1], out->md5[1], out->static_chunks,
-                  out->static_ecb_list_eng_offset_chunks, out->single_static_chunk);
+    if (trace) {
+        for (uint32_t e = 0; e < engine_nr; ++e) {
+            ecb::md5_hex(reinterpret_cast<const uint8_t *>(out->desc[e]), desc_bytes, out->md5[e]);
+        }
+        std::snprintf(out->trace, sizeof(out->trace),
+                      "ggml-gaudi: mme-mulmat seam ENGAGED M=%u N=%u K=%u dt=%s "
+                      "cb0=0x%016llx md5_0=%s cb1=0x%016llx md5_1=%s "
+                      "static_chunks=%u eng_offset=%u ssc=%u",
+                      shape.m, shape.n, shape.k, desc_dtype_name(dt), (unsigned long long) out->cb_va[0],
+                      out->md5[0], (unsigned long long) out->cb_va[1], out->md5[1], out->static_chunks,
+                      out->static_ecb_list_eng_offset_chunks, out->single_static_chunk);
+    }
     return true;
 }
 
 bool plan_fp16_ab_pair(const desc_shape & shape, uint64_t cb_base_va, uint32_t recipe_base_offset,
                        uint8_t * cb_buffer, size_t cb_buffer_bytes, seam_plan * out,
-                       std::string * error, desc_dtype dt) {
+                       std::string * error, desc_dtype dt, bool trace) {
     return plan_fp16_pair_impl(shape, cb_base_va, recipe_base_offset, cb_buffer, cb_buffer_bytes, out, error, dt,
-                               /*w_transposed=*/false);
+                               /*w_transposed=*/false, trace);
 }
 
 bool plan_fp16_abt_pair(const desc_shape & shape, uint64_t cb_base_va, uint32_t recipe_base_offset,
                         uint8_t * cb_buffer, size_t cb_buffer_bytes, seam_plan * out,
-                        std::string * error, desc_dtype dt) {
+                        std::string * error, desc_dtype dt, bool trace) {
     return plan_fp16_pair_impl(shape, cb_base_va, recipe_base_offset, cb_buffer, cb_buffer_bytes, out, error, dt,
-                               /*w_transposed=*/true);
+                               /*w_transposed=*/true, trace);
 }
 
 // h597 — bind the operand bases. The offsets come from offsetof on the vendored
 // struct (never re-declared), so a layout drift is a compile-time failure.
-static void bind_seam_operands_impl(seam_plan * plan, const seam_operands & ops) {
+static void bind_seam_operands_impl(seam_plan * plan, const seam_operands & ops, bool trace) {
     using D = Gaudi2::Mme::Desc;
     const uint32_t dw_cout1 = static_cast<uint32_t>(offsetof(D, baseAddrCOut1) / 4);
     const uint32_t dw_cout0 = static_cast<uint32_t>(offsetof(D, baseAddrCOut0) / 4);
@@ -515,18 +530,28 @@ static void bind_seam_operands_impl(seam_plan * plan, const seam_operands & ops)
         if (ops.bind_sob) {
             std::memcpy(&d[dw_sob], &ops.sob32, 4);
         }
-        ecb::md5_hex(reinterpret_cast<const uint8_t *>(d), desc_bytes, plan->md5[e]);
+        if (trace) {
+            ecb::md5_hex(reinterpret_cast<const uint8_t *>(d), desc_bytes, plan->md5[e]);
+        }
     }
-    std::snprintf(plan->trace, sizeof(plan->trace),
-                  "ggml-gaudi: mme-mulmat seam BOUND M=%u N=%u K=%u A=0x%llx B=0x%llx C=0x%llx C1=0x%llx "
-                  "sob=0x%08x cb0=0x%016llx md5_0=%s cb1=0x%016llx md5_1=%s ssc=%u",
-                  plan->shape.m, plan->shape.n, plan->shape.k, (unsigned long long) ops.a,
-                  (unsigned long long) ops.b, (unsigned long long) ops.c, (unsigned long long) cout1,
-                  ops.sob32, (unsigned long long) plan->cb_va[0], plan->md5[0],
-                  (unsigned long long) plan->cb_va[1], plan->md5[1], plan->single_static_chunk);
+    if (trace) {
+        std::snprintf(plan->trace, sizeof(plan->trace),
+                      "ggml-gaudi: mme-mulmat seam BOUND M=%u N=%u K=%u A=0x%llx B=0x%llx C=0x%llx C1=0x%llx "
+                      "sob=0x%08x cb0=0x%016llx md5_0=%s cb1=0x%016llx md5_1=%s ssc=%u",
+                      plan->shape.m, plan->shape.n, plan->shape.k, (unsigned long long) ops.a,
+                      (unsigned long long) ops.b, (unsigned long long) ops.c, (unsigned long long) cout1,
+                      ops.sob32, (unsigned long long) plan->cb_va[0], plan->md5[0],
+                      (unsigned long long) plan->cb_va[1], plan->md5[1], plan->single_static_chunk);
+    } else {
+        // h1414: deterministic "no trace computed" state, so a plan bound with
+        // the trace off never exposes a stale md5/trace from an earlier bind.
+        plan->md5[0][0] = '\0';
+        plan->md5[1][0] = '\0';
+        plan->trace[0]  = '\0';
+    }
 }
 
-bool bind_seam_operands(seam_plan * plan, const seam_operands & ops, std::string * error) {
+bool bind_seam_operands(seam_plan * plan, const seam_operands & ops, std::string * error, bool trace) {
     if (plan == nullptr) {
         return false;
     }
@@ -542,7 +567,7 @@ bool bind_seam_operands(seam_plan * plan, const seam_operands & ops, std::string
         }
         return false;
     }
-    bind_seam_operands_impl(plan, ops);
+    bind_seam_operands_impl(plan, ops, trace);
     return true;
 }
 

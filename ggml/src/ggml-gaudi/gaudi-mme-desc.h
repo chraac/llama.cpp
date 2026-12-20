@@ -151,13 +151,22 @@ struct seam_plan {
 // cb_buffer_bytes to cover recipe_base_offset + seam_engine_stride + desc_bytes.
 // Pass cb_buffer == nullptr for a pure plan (no writes). Returns false on a
 // generator rejection or a too-small buffer; `error` receives the diagnostic.
+//
+// h1414: `trace` gates the optional work behind the engagement trace line:
+// the per-engine md5s and the formatted `plan.trace` string are computed only
+// when it is true (`false` leaves `trace` and both md5 strings empty). The
+// numeric plan (descriptors, VAs, carrier fields) is identical either way.
+// The hot claim paths pass their one cached trace flag (GGML_GAUDI_CLAIM_TRACE
+// read once per op) so a trace-off run skips the md5 and the snprintf.
 bool plan_fp16_ab_pair(const desc_shape & shape, uint64_t cb_base_va, uint32_t recipe_base_offset,
                        uint8_t * cb_buffer, size_t cb_buffer_bytes, seam_plan * out,
-                       std::string * error = nullptr, desc_dtype dt = desc_dtype::fp16);
+                       std::string * error = nullptr, desc_dtype dt = desc_dtype::fp16,
+                       bool trace = true);
 
 bool plan_fp16_abt_pair(const desc_shape & shape, uint64_t cb_base_va, uint32_t recipe_base_offset,
                         uint8_t * cb_buffer, size_t cb_buffer_bytes, seam_plan * out,
-                        std::string * error = nullptr, desc_dtype dt = desc_dtype::fp16);
+                        std::string * error = nullptr, desc_dtype dt = desc_dtype::fp16,
+                        bool trace = true);
 
 // ---------------------------------------------------------------------------
 // h597 — the submit half's device-free pieces.
@@ -192,10 +201,13 @@ struct seam_operands {
 };
 
 // Patch the operand bases and the SOB address into both engine descriptors and
-// recompute their md5s and the trace line, so the printed identity is the bytes
-// that are actually dispatched. A zero operand base, or any of them not 4-byte
+// (h1414: only when `trace` is true) recompute their md5s and the trace line, so
+// the printed identity is the bytes that are actually dispatched. With
+// `trace == false` the descriptors are patched identically and the md5/trace
+// strings are left empty. A zero operand base, or any of them not 4-byte
 // aligned, is refused (the MME would fault at a VA the host cannot see).
-bool bind_seam_operands(seam_plan * plan, const seam_operands & ops, std::string * error = nullptr);
+bool bind_seam_operands(seam_plan * plan, const seam_operands & ops, std::string * error = nullptr,
+                        bool trace = true);
 
 // h1338: the weight-size gate. At one token the claim is worth its host cost
 // only where the weight stream dominates: the 2026-12-11 sweep on the merged
@@ -340,14 +352,14 @@ inline bool mme_submit_fp16_sense(launcher & l, const mme::desc_shape & shape, c
     {
         const bool planned = w_transposed
                                  ? plan_fp16_abt_pair(shape, cb_base, recipe_base_offset, /*cb_buffer=*/nullptr, 0, &plan,
-                                                      error, dtype)
+                                                      error, dtype, trace)
                                  : plan_fp16_ab_pair(shape, cb_base, recipe_base_offset, /*cb_buffer=*/nullptr, 0, &plan,
-                                                     error, dtype);
+                                                     error, dtype, trace);
         if (!planned) {
             return fail("descriptor plan failed");
         }
     }
-    if (!bind_seam_operands(&plan, ops, error)) {
+    if (!bind_seam_operands(&plan, ops, error, trace)) {
         return fail("operand binding refused");
     }
     // h597 — the both-engines control (§11.108). GGML_GAUDI_MME_ENG1=0
@@ -514,8 +526,11 @@ bool gaudi_launcher_mme_images(launcher & l, const uint8_t * cb0, uint32_t cb0_b
 // the descriptor words depend only on (m,n,k,dtype,w_transposed), the operand
 // addresses are bound afterwards. Device-free, mutex-guarded.
 namespace mme {
+// h1414: `trace` gates the per-call md5 + trace formatting (see the pair
+// planners above); the cached template itself never carries trace work.
 bool plan_fp16_pair_cached(const desc_shape & shape, uint64_t cb_base_va, uint32_t recipe_base_offset,
-                           seam_plan * out, std::string * error, desc_dtype dt, bool w_transposed);
+                           seam_plan * out, std::string * error, desc_dtype dt, bool w_transposed,
+                           bool trace = true);
 }
 
 inline bool mme_prepare_fp16_sense(launcher & l, const mme::desc_shape & shape, const mme::seam_operands & ops,
@@ -560,19 +575,19 @@ inline bool mme_prepare_fp16_sense(launcher & l, const mme::desc_shape & shape, 
         bool planned = false;
         if (fast_moe) {
             planned = mme::plan_fp16_pair_cached(shape, cb_base, recipe_base_offset, &plan, error, dtype,
-                                                 w_transposed);
+                                                 w_transposed, trace);
         } else {
             planned = w_transposed
                           ? plan_fp16_abt_pair(shape, cb_base, recipe_base_offset, /*cb_buffer=*/nullptr, 0, &plan,
-                                               error, dtype)
+                                               error, dtype, trace)
                           : plan_fp16_ab_pair(shape, cb_base, recipe_base_offset, /*cb_buffer=*/nullptr, 0, &plan,
-                                              error, dtype);
+                                              error, dtype, trace);
         }
         if (!planned) {
             return fail("descriptor plan failed");
         }
     }
-    if (!bind_seam_operands(&plan, ops, error)) {
+    if (!bind_seam_operands(&plan, ops, error, trace)) {
         return fail("operand binding refused");
     }
     uint8_t cb0[mme_fenced_cb_bytes];

@@ -2340,6 +2340,111 @@ TEST(GaudiMmeDesc, CachedPlanMatchesFresh) {
     EXPECT_EQ(p2.cb_bytes, fresh.cb_bytes);
 }
 
+// h1414: the md5 and the trace-string formatting behind the engagement trace
+// line run only when the trace that prints them is on. Off: the numeric plan
+// (descriptors, VAs, carrier fields) is identical and both md5 strings and the
+// trace string stay empty (no formatter ran); on: md5s and trace lines are
+// byte-identical to the pre-gate form. Pinned on the pair planner, the operand
+// binder and the cached planner (whose template never carries trace work, so
+// toggling the trace between calls cannot leak one arm's trace into the other).
+TEST(GaudiMmeDesc, TraceGateSkipsMd5AndFormatWhenOff) {
+    using namespace ggml::gaudi::mme;
+    const desc_shape    shape   = { 3, 32, 32 };
+    const desc_dtype    dt      = desc_dtype::fp8_143_c_bf16;  // the cached MoE arm
+    const uint64_t      cb_base = 0x7f0000000000ull;
+    const uint32_t      off     = 0x820;
+    const seam_operands ops     = { 0x100000ull, 0x200000ull, 0x300000ull, 0xFC101000u, true };
+    std::string         err;
+
+    // (a) the pair planner: trace off vs on.
+    seam_plan p_off{}, p_on{};
+    ASSERT_TRUE(plan_fp16_abt_pair(shape, cb_base, off, nullptr, 0, &p_off, &err, dt, /*trace=*/false)) << err;
+    ASSERT_TRUE(plan_fp16_abt_pair(shape, cb_base, off, nullptr, 0, &p_on, &err, dt, /*trace=*/true)) << err;
+    EXPECT_EQ(std::memcmp(p_off.desc, p_on.desc, sizeof(p_off.desc)), 0);
+    EXPECT_EQ(p_off.cb_va[0], p_on.cb_va[0]);
+    EXPECT_EQ(p_off.cb_va[1], p_on.cb_va[1]);
+    EXPECT_EQ(p_off.cb_bytes, p_on.cb_bytes);
+    EXPECT_EQ(p_off.recipe_base_offset, p_on.recipe_base_offset);
+    EXPECT_EQ(p_off.static_chunks, p_on.static_chunks);
+    EXPECT_EQ(p_off.static_ecb_list_eng_offset_chunks, p_on.static_ecb_list_eng_offset_chunks);
+    EXPECT_EQ(p_off.single_static_chunk, p_on.single_static_chunk);
+    EXPECT_STREQ(p_off.trace, "") << "trace off must leave the trace string empty";
+    EXPECT_STREQ(p_off.md5[0], "") << "trace off must not run the md5";
+    EXPECT_STREQ(p_off.md5[1], "");
+
+    char want_md5[engine_nr][33] = {};
+    for (uint32_t e = 0; e < engine_nr; ++e) {
+        ggml::gaudi::ecb::md5_hex(reinterpret_cast<const uint8_t *>(p_on.desc[e]), desc_bytes, want_md5[e]);
+        EXPECT_STREQ(p_on.md5[e], want_md5[e]) << "engine " << e;
+    }
+    char want_engaged[512];
+    std::snprintf(want_engaged, sizeof(want_engaged),
+                  "ggml-gaudi: mme-mulmat seam ENGAGED M=%u N=%u K=%u dt=%s "
+                  "cb0=0x%016llx md5_0=%s cb1=0x%016llx md5_1=%s "
+                  "static_chunks=%u eng_offset=%u ssc=%u",
+                  shape.m, shape.n, shape.k, "fp8_143_c_bf16", (unsigned long long) p_on.cb_va[0], p_on.md5[0],
+                  (unsigned long long) p_on.cb_va[1], p_on.md5[1], p_on.static_chunks,
+                  p_on.static_ecb_list_eng_offset_chunks, p_on.single_static_chunk);
+    EXPECT_STREQ(p_on.trace, want_engaged) << "trace-on line must stay byte-identical";
+
+    // (b) the operand binder: off keeps the patched bytes, skips md5/format.
+    seam_plan b_off = p_off;
+    seam_plan b_on  = p_on;
+    ASSERT_TRUE(bind_seam_operands(&b_off, ops, &err, /*trace=*/false)) << err;
+    ASSERT_TRUE(bind_seam_operands(&b_on, ops, &err, /*trace=*/true)) << err;
+    EXPECT_EQ(std::memcmp(b_off.desc, b_on.desc, sizeof(b_off.desc)), 0)
+        << "binding must patch the same descriptor bytes either way";
+    EXPECT_STREQ(b_off.trace, "");
+    EXPECT_STREQ(b_off.md5[0], "");
+    EXPECT_STREQ(b_off.md5[1], "");
+    EXPECT_NE(b_on.trace[0], '\0') << "non-vacuity: the trace-on bind filled the trace";
+    for (uint32_t e = 0; e < engine_nr; ++e) {
+        ggml::gaudi::ecb::md5_hex(reinterpret_cast<const uint8_t *>(b_on.desc[e]), desc_bytes, want_md5[e]);
+        EXPECT_STREQ(b_on.md5[e], want_md5[e]);
+    }
+    const uint64_t cout1 = ops.c + 2ull * shape.n;  // fp8_143_c_bf16: 2 B/elem
+    char           want_bound[512];
+    std::snprintf(want_bound, sizeof(want_bound),
+                  "ggml-gaudi: mme-mulmat seam BOUND M=%u N=%u K=%u A=0x%llx B=0x%llx C=0x%llx C1=0x%llx "
+                  "sob=0x%08x cb0=0x%016llx md5_0=%s cb1=0x%016llx md5_1=%s ssc=%u",
+                  shape.m, shape.n, shape.k, (unsigned long long) ops.a, (unsigned long long) ops.b,
+                  (unsigned long long) ops.c, (unsigned long long) cout1, ops.sob32,
+                  (unsigned long long) b_on.cb_va[0], b_on.md5[0], (unsigned long long) b_on.cb_va[1],
+                  b_on.md5[1], b_on.single_static_chunk);
+    EXPECT_STREQ(b_on.trace, want_bound) << "trace-on BOUND line must stay byte-identical";
+
+    // (c) the cached planner: numeric equality with the fresh planner both ways
+    // and trace toggling between calls (the stored template is trace-free).
+    seam_plan c_off{}, c_on{}, c_again{};
+    ASSERT_TRUE(plan_fp16_pair_cached(shape, cb_base, off, &c_off, &err, dt, /*w_transposed=*/true,
+                                      /*trace=*/false)) << err;
+    EXPECT_STREQ(c_off.trace, "");
+    EXPECT_STREQ(c_off.md5[0], "");
+    EXPECT_STREQ(c_off.md5[1], "");
+    EXPECT_EQ(std::memcmp(c_off.desc, p_off.desc, sizeof(p_off.desc)), 0);
+    ASSERT_TRUE(plan_fp16_pair_cached(shape, cb_base, off, &c_on, &err, dt, /*w_transposed=*/true,
+                                      /*trace=*/true)) << err;
+    EXPECT_EQ(std::memcmp(c_on.desc, p_on.desc, sizeof(p_on.desc)), 0);
+    EXPECT_STREQ(c_on.md5[0], p_on.md5[0]);
+    EXPECT_STREQ(c_on.md5[1], p_on.md5[1]);
+    EXPECT_STREQ(c_on.trace, want_engaged) << "a cached trace-on plan must equal the fresh line";
+    ASSERT_TRUE(plan_fp16_pair_cached(shape, cb_base, off, &c_again, &err, dt, /*w_transposed=*/true,
+                                      /*trace=*/false)) << err;
+    EXPECT_STREQ(c_again.trace, "") << "a trace-off hit must not return the cached trace";
+    EXPECT_STREQ(c_again.md5[0], "");
+    EXPECT_STREQ(c_again.md5[1], "");
+    EXPECT_EQ(std::memcmp(c_again.desc, p_off.desc, sizeof(p_off.desc)), 0);
+
+    // (d) binding a trace-on plan with the trace off clears the strings (no
+    // stale md5/trace survives an off call) while patching the same bytes.
+    seam_plan b_clear = p_on;
+    ASSERT_TRUE(bind_seam_operands(&b_clear, ops, &err, /*trace=*/false)) << err;
+    EXPECT_STREQ(b_clear.trace, "");
+    EXPECT_STREQ(b_clear.md5[0], "");
+    EXPECT_STREQ(b_clear.md5[1], "");
+    EXPECT_EQ(std::memcmp(b_clear.desc, b_on.desc, sizeof(b_on.desc)), 0);
+}
+
 
 
 
