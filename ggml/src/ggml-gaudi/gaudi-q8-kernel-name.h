@@ -9,6 +9,13 @@
 // the split-K route owns its kernel and never consults the seam; decode may
 // name any body; prefill may only be overridden by a name that is itself a
 // tile variant (contains "_tok").
+//
+// h1273: the decode (untiled, split-K off) default is the reader-only C body
+// `ggml_gemv_q8_0_lanes_c` (1B Q8_0 tg64 +3.32 % / +3.36 % in both orders,
+// text identical, battery 1237/1237). An explicit non-empty seam still names
+// any body, so `ggml_gemv_q8_0_lanes` and `ggml_gemv_q8_0_lanes_bc` remain
+// loadable opt-outs / A/B controls. The h158 shape gate (`q8_prefers_bc_body`)
+// was removed with the flip: the decode default no longer depends on shape.
 
 #pragma once
 
@@ -26,28 +33,9 @@ inline bool q8_seam_set(const char * seam) {
     return seam != nullptr && seam[0] != '\0';
 }
 inline constexpr const char * Q8_KERNEL_LANES = "ggml_gemv_q8_0_lanes";
+inline constexpr const char * Q8_KERNEL_C     = "ggml_gemv_q8_0_lanes_c";
 inline constexpr const char * Q8_KERNEL_TILE  = "ggml_gemv_q8_0_lanes_tok4";
 inline constexpr const char * Q8_KERNEL_BC    = "ggml_gemv_q8_0_lanes_bc";
-
-// h158: the decode shape gate for the packed-broadcast (`_bc`) body.
-//
-// h157 measured the body at the 1B's five deployed q8_0 matrices (n=1):
-//   attn_k/v   2 items, k=2048   -6.52 %   (win)
-//   ffn_down   8 items, k=8192   -4.56 %   (win)
-//   attn_q/o   8 items, k=2048   -0.34 %   (tie)
-//   ffn_gate/up 32 items, k=2048 +5.57 %   (loss)
-//   output   501 items, k=2048   +9.77 %   (loss)
-// The sign is a function of the two axes the plan pre-registered: a short
-// block loop (few items) leaves HBM unsaturated so the broadcast saving pays,
-// and a long reduction (k >= 4096) amortizes the extra VPU slots. Many items
-// at short k saturate HBM and the extra instructions are pure addition.
-//
-// This is a *shape* predicate, not an arithmetic one: both bodies are exact
-// (h155's md5 check), so selecting either is a dispatch decision only.
-// Decode-only -- prefill's >= 4-column tok4 tile is a different body.
-inline bool q8_prefers_bc_body(uint32_t n_tok, uint32_t nrb, uint32_t k) {
-    return n_tok == 1u && (nrb <= 2u || k >= 4096u);
-}
 
 struct q8_kernel_choice {
     const char * name;     // kernel the dispatcher must launch
@@ -73,7 +61,9 @@ inline q8_kernel_choice q8_gemv_kernel_name(const char * splitk_name, bool tile,
         }
         return { Q8_KERNEL_TILE, seam_on };  // no seam, or a non-tile name refused
     }
-    return { seam_on ? seam : Q8_KERNEL_LANES, false };
+    // h1273: decode default is the reader-only C body; an explicit seam names
+    // any body (including the legacy `_lanes` and `_bc` opt-outs).
+    return { seam_on ? seam : Q8_KERNEL_C, false };
 }
 
 }  // namespace ggml::gaudi

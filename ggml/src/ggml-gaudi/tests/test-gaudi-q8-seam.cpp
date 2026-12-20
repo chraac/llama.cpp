@@ -1,17 +1,25 @@
 // tests/test-gaudi-q8-seam.cpp — host-side pin for the q8_0 GEMV kernel-name
-// seam (h157 item 1).
+// seam (h157 item 1; decode default flipped at h1273).
 //
 // The bug this guards: the named seam (`GGML_GAUDI_Q8_KERNEL`) used to outrank
 // the >= 4-column tok4 tile, so any named body silently replaced the prefill
-// tile and an A/B measured two variables at once. h155's pp rows were
-// untiled-vs-tiled by accident.
+// tile and an A/B measured two variables at once. h155's pp rows were untiled-
+// vs-tiled by accident.
 //
 // The rule under test (pure, no env, no card):
 //   split-K in use        -> its own kernel; the seam is not consulted
-//   n_tok < 4 (decode)    -> any named body wins
+//   n_tok < 4 (decode)    -> unset/empty selects the reader-only C body
+//                            `ggml_gemv_q8_0_lanes_c` (h1273: 1B Q8_0 tg64
+//                            +3.32 % / +3.36 % in both orders, text identical,
+//                            battery 1237/1237); any named body is launched
+//                            as given (`_lanes` and `_bc` stay opt-outs)
 //   n_tok >= 4 (prefill)  -> only a tile variant (a name containing "_tok")
 //                            may override the shipped tok4 tile; any other
 //                            name is refused and falls back to the tile.
+//
+// h158's decode shape gate (`q8_prefers_bc_body`) was removed with the h1273
+// flip: the decode default no longer depends on shape, so the helper and its
+// dead test cases are gone.
 
 #include "gaudi-q6-kernel-name.h"
 #include "gaudi-q8-kernel-name.h"
@@ -22,6 +30,8 @@
 
 namespace {
 
+using ggml::gaudi::Q8_KERNEL_BC;
+using ggml::gaudi::Q8_KERNEL_C;
 using ggml::gaudi::Q8_KERNEL_LANES;
 using ggml::gaudi::Q8_KERNEL_TILE;
 using ggml::gaudi::q8_gemv_kernel_name;
@@ -30,6 +40,8 @@ constexpr const char * SEAM_TOK4_BC = "ggml_gemv_q8_0_lanes_tok4_bc";  // h156 b
 constexpr const char * SEAM_TOK2    = "ggml_gemv_q8_0_lanes_tok2_uj4"; // another tile variant
 constexpr const char * SEAM_BC      = "ggml_gemv_q8_0_lanes_bc";       // h155 diet, non-tile
 constexpr const char * SEAM_LANES   = "ggml_gemv_q8_0_lanes";          // non-tile
+constexpr const char * SEAM_C       = "ggml_gemv_q8_0_lanes_c";        // h1264 reader-only C form
+constexpr const char * SEAM_OTHER   = "ggml_gemv_q8_0_lanes_splitk4";  // arbitrary named body
 constexpr const char * SPLITK_NAME  = "ggml_gemv_q8_0_lanes_splitk4";
 
 void expect_choice(const char * splitk_name, bool tile, const char * seam,
@@ -41,12 +53,32 @@ void expect_choice(const char * splitk_name, bool tile, const char * seam,
 
 }  // namespace
 
-// n_tok < 4 (decode): the free seam is kept, tile or no tile.
-TEST(q8_seam, decode_any_named_body) {
-    expect_choice(nullptr, false, nullptr,   Q8_KERNEL_LANES, false);
-    expect_choice(nullptr, false, "",        Q8_KERNEL_LANES, false);  // empty env = unset
-    expect_choice(nullptr, false, SEAM_BC,   SEAM_BC,         false);
+// n_tok < 4 (decode), seam unset/empty: the shipped default is the C body
+// (h1273 flip). Empty env is unset (docker-compose forwards `${VAR:-}`).
+TEST(q8_seam, decode_default_is_the_c_body) {
+    expect_choice(nullptr, false, nullptr, Q8_KERNEL_C, false);
+    expect_choice(nullptr, false, "",      Q8_KERNEL_C, false);
+    EXPECT_STREQ("ggml_gemv_q8_0_lanes_c", Q8_KERNEL_C);
+}
+
+// n_tok < 4 (decode): any explicit non-empty name is launched as given --
+// the legacy `_lanes` and `_bc` bodies remain loadable opt-out / A/B arms.
+TEST(q8_seam, decode_named_body_is_kept) {
+    expect_choice(nullptr, false, SEAM_LANES,   SEAM_LANES,   false);
+    expect_choice(nullptr, false, SEAM_BC,      SEAM_BC,      false);
+    expect_choice(nullptr, false, SEAM_C,       SEAM_C,       false);
     expect_choice(nullptr, false, SEAM_TOK4_BC, SEAM_TOK4_BC, false);
+    expect_choice(nullptr, false, SEAM_OTHER,   SEAM_OTHER,   false);
+}
+
+// PLANTED DEFECT: the pre-h1273 decode default was `ggml_gemv_q8_0_lanes`
+// (or the h158 shape gate's `_bc`). The shipped selector must NOT return it
+// when the seam is unset/empty -- this case bites if the flip is reverted.
+TEST(q8_seam, planted_legacy_decode_default_fails) {
+    auto legacy = [](const char * seam) { return seam != nullptr && seam[0] != '\0' ? seam : Q8_KERNEL_LANES; };
+    EXPECT_STREQ(SEAM_LANES, legacy(nullptr));
+    EXPECT_STRNE(q8_gemv_kernel_name(nullptr, false, nullptr).name, legacy(nullptr));
+    EXPECT_STRNE(q8_gemv_kernel_name(nullptr, false, "").name, legacy(""));
 }
 
 // n_tok >= 4 (prefill), no seam: the shipped tile.
@@ -63,10 +95,11 @@ TEST(q8_seam, prefill_accepts_tile_variants) {
 }
 
 // n_tok >= 4: a non-tile name is refused, one log line is requested, and the
-// shipped tile runs.
+// shipped tile runs. `_c` (the decode default) is a non-tile name too.
 TEST(q8_seam, prefill_refuses_non_tile_seams) {
     expect_choice(nullptr, true, SEAM_BC,    Q8_KERNEL_TILE, true);
     expect_choice(nullptr, true, SEAM_LANES, Q8_KERNEL_TILE, true);
+    expect_choice(nullptr, true, SEAM_C,     Q8_KERNEL_TILE, true);
 }
 
 // Split-K in use: its own kernel wins at every n_tok and the seam is ignored.
@@ -75,6 +108,7 @@ TEST(q8_seam, splitk_route_ignores_the_seam) {
         expect_choice(SPLITK_NAME, tile, nullptr,       SPLITK_NAME, false);
         expect_choice(SPLITK_NAME, tile, "",            SPLITK_NAME, false);
         expect_choice(SPLITK_NAME, tile, SEAM_BC,       SPLITK_NAME, false);
+        expect_choice(SPLITK_NAME, tile, SEAM_LANES,    SPLITK_NAME, false);
         expect_choice(SPLITK_NAME, tile, SEAM_TOK4_BC,  SPLITK_NAME, false);
     }
 }
@@ -85,70 +119,17 @@ TEST(q8_seam, tile_rule_is_the_tok_substring) {
     EXPECT_NE(nullptr, std::strstr(SEAM_TOK4_BC, "_tok"));
     EXPECT_EQ(nullptr, std::strstr(SEAM_BC, "_tok"));
     EXPECT_EQ(nullptr, std::strstr(SEAM_LANES, "_tok"));
+    EXPECT_EQ(nullptr, std::strstr(SEAM_C, "_tok"));
 }
 
-// ---------------------------------------------------------------------------
-// h158: the decode shape gate for the packed-broadcast body.
-//
-// The five rows h157 measured at the 1B's deployed matrices must map exactly;
-// the rule is `n_tok == 1 && (items <= 2 || k >= 4096)`.
-// ---------------------------------------------------------------------------
-
-using ggml::gaudi::Q8_KERNEL_BC;
-using ggml::gaudi::q8_prefers_bc_body;
-
-TEST(q8_gate, h157_five_deployed_cells) {
-    EXPECT_FALSE(q8_prefers_bc_body(1,   8, 2048));  // attn_q/o      8 items, k=2048  tie (-0.34 %)
-    EXPECT_TRUE (q8_prefers_bc_body(1,   2, 2048));  // attn_k/v      2 items, k=2048  win (-6.52 %)
-    EXPECT_FALSE(q8_prefers_bc_body(1,  32, 2048));  // ffn_gate/up  32 items, k=2048  loss (+5.57 %)
-    EXPECT_TRUE (q8_prefers_bc_body(1,   8, 8192));  // ffn_down      8 items, k=8192  win (-4.56 %)
-    EXPECT_FALSE(q8_prefers_bc_body(1, 501, 2048));  // output      501 items, k=2048  loss (+9.77 %)
-}
-
-TEST(q8_gate, rule_boundaries) {
-    // the two axes are independent: items <= 2 at any k, or k >= 4096 at any
-    // item count.
-    EXPECT_TRUE (q8_prefers_bc_body(1,   1, 2048));
-    EXPECT_TRUE (q8_prefers_bc_body(1,   2, 2048));
-    EXPECT_FALSE(q8_prefers_bc_body(1,   3, 2048));
-    EXPECT_FALSE(q8_prefers_bc_body(1, 128, 2048));
-    EXPECT_TRUE (q8_prefers_bc_body(1, 128, 4096));
-    EXPECT_TRUE (q8_prefers_bc_body(1, 128, 14336));
-    EXPECT_FALSE(q8_prefers_bc_body(1, 128, 4095));  // k boundary is exactly 4096
-}
-
-TEST(q8_gate, decode_only) {
-    // Above one column the >= 4-column tok4 tile owns prefill; the gate must
-    // never fire there (not even for a short item count or a long k).
-    for (uint32_t n_tok : {2u, 3u, 4u, 512u}) {
-        EXPECT_FALSE(q8_prefers_bc_body(n_tok, 2, 14336));
-        EXPECT_FALSE(q8_prefers_bc_body(n_tok, 8, 14336));
-    }
-}
-
-TEST(q8_gate, composes_with_the_name_seam) {
-    // A gate-selected seam reaches the `_bc` name on the decode path ...
-    const char * seam = q8_prefers_bc_body(1, 2, 2048) ? Q8_KERNEL_BC : nullptr;
-    expect_choice(nullptr, false, seam, Q8_KERNEL_BC, false);
-    // ... and at prefill the gate cannot produce a name, so a non-tile name is
-    // still refused by the h157 guard.
-    expect_choice(nullptr, true, Q8_KERNEL_BC, Q8_KERNEL_TILE, true);
-}
-
-TEST(q8_gate, explicit_seam_outranks_the_gate) {
-    // The dispatch consults the gate only when GGML_GAUDI_Q8_KERNEL is unset;
-    // these are the two arms of the h158 e2e A/B.
-    expect_choice(nullptr, false, Q8_KERNEL_LANES, Q8_KERNEL_LANES, false);  // control
-    expect_choice(nullptr, false, Q8_KERNEL_BC,    Q8_KERNEL_BC,    false);  // diet
-}
-
-TEST(q8_gate, seam_presence_is_empty_aware) {
+TEST(q8_seam, seam_presence_is_empty_aware) {
     // docker-compose always assigns the knob (${VAR:-}), so an unset seam
     // arrives as "" inside the container. h158's first wiring checked only
     // nullptr and the trace measured 0 `_bc` launches; the dispatch must use
     // this predicate.
     EXPECT_FALSE(ggml::gaudi::q8_seam_set(nullptr));
     EXPECT_FALSE(ggml::gaudi::q8_seam_set(""));
+    EXPECT_TRUE (ggml::gaudi::q8_seam_set(Q8_KERNEL_C));
     EXPECT_TRUE (ggml::gaudi::q8_seam_set(Q8_KERNEL_BC));
 }
 

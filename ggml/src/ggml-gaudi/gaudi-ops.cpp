@@ -5547,19 +5547,12 @@ static bool gaudi_compute_mul_mat(ggml::gaudi::launcher &             l,
                 (sk_named ? sk_env :
                             (n_tok >= 2 ? "ggml_gemv_q8_0_lanes_splitk4_tok2_adiet" : "ggml_gemv_q8_0_lanes_splitk4")) :
                 nullptr;
-        // h158: shape-gated `_bc` selection at decode. The gate is
-        // a pure shape predicate (gaudi-q8-kernel-name.h) built from
-        // h157's five deployed-shape rows; it never overrides an
-        // explicit seam (the control/arms name their body), and it
-        // never runs on the split-K route or above 1 column.
-        // q8_seam_set: compose always assigns the knob, so "unset"
-        // arrives as "" -- the h158 trace caught a null-only check
-        // that silently selected nothing (0 `_bc` launches).
+        // h1273: the decode default is the reader-only C body (selected by
+        // the pure selector below when the seam is unset/empty). An explicit
+        // seam still names any body -- the legacy `_lanes` and `_bc` bodies
+        // stay loadable opt-outs / A/B controls. q8_seam_set: compose always
+        // assigns the knob, so "unset" arrives as "".
         const char * q8_seam = q8k;
-        if (!ggml::gaudi::q8_seam_set(q8_seam) && !use_splitk && !q4 && !mx && !q6k && !affine && !iqx && !q8_tok &&
-            ggml::gaudi::q8_prefers_bc_body(n_tok, nrb, k)) {
-            q8_seam = ggml::gaudi::Q8_KERNEL_BC;
-        }
         const ggml::gaudi::q8_kernel_choice q8_choice =
             ggml::gaudi::q8_gemv_kernel_name(q8_splitk_name, q8_tok, q8_seam);
         if (q8_choice.refused) {
@@ -5666,6 +5659,21 @@ static bool gaudi_compute_mul_mat(ggml::gaudi::launcher &             l,
                     "ggml-gaudi: Q4 decode body: %s "
                     "(gate GGML_GAUDI_Q4_KERNEL='%s')\n",
                     d.kernel_name, q4_gate);
+            }
+        }
+        // h1273: the same once-per-process line for the Q8_0 decode route
+        // (unset/empty => ggml_gemv_q8_0_lanes_c; an explicit name is
+        // launched as given; a non-"_tok" name is refused at the prefill
+        // tile and hits the warning above). "unset" means the variable was
+        // absent or empty (compose forwards unset as EMPTY).
+        if (!q4 && !mx && !q6k && !affine && !iqx && n_tok == 1) {
+            static std::atomic<bool> q8_decode_body_logged{ false };
+            if (!q8_decode_body_logged.exchange(true)) {
+                const char * q8_gate = (seams.q8 != nullptr && seams.q8[0] != '\0') ? seams.q8 : "unset";
+                GGML_LOG_INFO(
+                    "ggml-gaudi: Q8 decode body: %s "
+                    "(gate GGML_GAUDI_Q8_KERNEL='%s')\n",
+                    d.kernel_name, q8_gate);
             }
         }
         // h1249: GGML_GAUDI_D4_Q4 fuses gate/up on the NATURAL

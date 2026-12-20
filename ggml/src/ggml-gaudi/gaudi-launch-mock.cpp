@@ -2067,7 +2067,11 @@ class mock_launcher : public launcher {
             strcmp(d.kernel_name, "ggml_gemv_q8_0_lanes_tok4") == 0 ||
             // h354: the `_bc` seam reads x_q through a 4-byte i32 view; the
             // byte arithmetic is identical (compute_gemv_q8_0 recovers K).
-            strcmp(d.kernel_name, "ggml_gemv_q8_0_lanes_bc") == 0) {
+            strcmp(d.kernel_name, "ggml_gemv_q8_0_lanes_bc") == 0 ||
+            // h1273: the `_c` decode default reads x_d as a 64-lane tensor row
+            // per 64 blocks; the arithmetic is bitwise the shipped body's, so
+            // the same CPU reference models it.
+            strcmp(d.kernel_name, "ggml_gemv_q8_0_lanes_c") == 0) {
             return compute_gemv_q8_0(d);
         }
 
