@@ -57,9 +57,11 @@
 //
 // KNOB. GGML_GAUDI_FP8 is parsed ONCE per process in both knob tables
 // (backend_knobs for supports_op/features/set_tensor, ops_knobs for the
-// claim): unset, empty and exactly "0" are OFF; exactly "1" is ON; anything
-// else is invalid, reads as OFF and warns once per table construction.
-// Default OFF on landing (opt-in until h1405).
+// claim). Default ON since h1411: unset, empty and exactly "1" are ON; exactly
+// "0" is the same-binary opt-out (OFF); anything else is invalid, stays ON and
+// warns once per process at parse time. (The h1403 landing default was OFF.)
+// GGML_GAUDI_FP8_TPC_PLANE keeps its own strict opt-in parse (knob_parse_opt_in,
+// default OFF).
 //
 // PLANE (h1409). The resident weight plane is ONE image of 1 B/weight (the
 // rule-A mapped MME `abt` image, byte-identical to the ggml [K, N]
@@ -78,6 +80,7 @@
 #include "../ggml-impl.h"  // ggml_get_src_scale, GGML_LOG_WARN
 
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -97,7 +100,10 @@ struct knob_parse_result {
     bool enabled = false;
 };
 
-inline knob_parse_result knob_parse(const char * v) {
+// Strict opt-in parse (default OFF), used by GGML_GAUDI_FP8_TPC_PLANE: unset,
+// empty and exactly "0" are OFF; exactly "1" is ON; anything else is invalid
+// (!ok), reads as OFF and the caller warns once.
+inline knob_parse_result knob_parse_opt_in(const char * v) {
     knob_parse_result r;
     if (v == nullptr || v[0] == '\0' || (v[0] == '0' && v[1] == '\0')) {
         r.ok      = true;
@@ -113,6 +119,42 @@ inline knob_parse_result knob_parse(const char * v) {
     r.enabled = false;
     return r;
 }
+
+// Default-ON tri-state parse (h1411), used by GGML_GAUDI_FP8: unset, empty and
+// exactly "1" are ON; exactly "0" is the same-binary opt-out (OFF); anything
+// else is invalid (!ok) and stays ON (the knob table warns once per process).
+inline knob_parse_result knob_parse(const char * v) {
+    knob_parse_result r;
+    if (v != nullptr && v[0] == '0' && v[1] == '\0') {
+        r.ok      = true;
+        r.enabled = false;
+        return r;
+    }
+    if (v == nullptr || v[0] == '\0' || (v[0] == '1' && v[1] == '\0')) {
+        r.ok      = true;
+        r.enabled = true;
+        return r;
+    }
+    r.ok      = false;
+    r.enabled = true;
+    return r;
+}
+
+// One invalid-value warning per process per knob: backend_knobs and ops_knobs
+// both parse GGML_GAUDI_FP8, and the default-ON parse keeps an invalid value
+// ON, so the warning says so. The resetter is test-only.
+inline std::atomic<bool> & knob_warned_state() {
+    static std::atomic<bool> warned{false};
+    return warned;
+}
+
+inline void knob_warn_invalid_once(const char * v) {
+    if (!knob_warned_state().exchange(true)) {
+        GGML_LOG_WARN("ggml-gaudi: ignoring GGML_GAUDI_FP8=\"%s\" (want \"0\" or \"1\"); native FP8 stays on\n", v);
+    }
+}
+
+inline void knob_warn_reset_for_test() { knob_warned_state().store(false); }
 
 // ---------------------------------------------------------------------------
 // Gaudi2 fp8_143 / OCP E4M3 host codec

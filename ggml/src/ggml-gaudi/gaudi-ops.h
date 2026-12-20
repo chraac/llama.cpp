@@ -647,7 +647,8 @@ bool mme_mul_mat_kxn_claim(ggml::gaudi::launcher & l,
                            uint32_t k,
                            uint32_t n_tok);
 
-// h1403: the native FP8 E4M3 MUL_MAT claim (GGML_GAUDI_FP8, default OFF):
+// h1403: the native FP8 E4M3 MUL_MAT claim (GGML_GAUDI_FP8, default ON since
+// h1411; GGML_GAUDI_FP8=0 opts out):
 // activation quant (static input scale or dynamic amax/240) -> MME fp8_143
 // with C bf16 -> scaled epilogue store. Declared here so the host test drives
 // the production seam's refusals without a card.

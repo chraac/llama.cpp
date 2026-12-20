@@ -33,7 +33,7 @@
 #include "gaudi-kxn-strip.h"       // kxn_mode, kKxnAutoMinTok
 #include "gaudi-ops.h"             // knob_getenv
 #include "gaudi-fp8.h"             // h1403: GGML_GAUDI_FP8 parse
-#include "gaudi-moe-id.h"          // h1407: GGML_GAUDI_MUL_MAT_ID parse (same strict rule)
+#include "gaudi-moe-id.h"          // h1407: GGML_GAUDI_MUL_MAT_ID parse (same tri-state rule)
 
 #include "../ggml-impl.h"  // GGML_LOG_WARN (ggml.h declares the function, not the macro)
 
@@ -149,13 +149,13 @@ class ops_knobs {
     // h1357: DEFAULT ON like mme_mul_mat: the claim's MME dispatch rides the
     // pass's scheduler program unless GGML_GAUDI_MME_IN_PASS is exactly "0".
     bool             mme_in_pass() const { return mme_in_pass_; }
-    // h1403: GGML_GAUDI_FP8, the native FP8 E4M3 MUL_MAT claim gate. STRICT
-    // opt-in parsed once: unset/empty/exactly "0" are OFF, exactly "1" is ON,
-    // anything else is invalid -> OFF with one warning. Default OFF on landing.
+    // h1403: GGML_GAUDI_FP8, the native FP8 E4M3 MUL_MAT claim gate. Default
+    // ON since h1411: unset/empty/"1" are ON, exactly "0" is the same-binary
+    // opt-out (OFF), anything else stays ON and warns once per process at
+    // parse time.
     bool             fp8() const { return fp8_; }
     // h1407: GGML_GAUDI_MUL_MAT_ID, the MoE MUL_MAT_ID / ADD_ID dispatch gate.
-    // Parsed once in the constructor with the same strict 0/1 rule as
-    // backend_knobs (default OFF on landing).
+    // Same default-ON tri-state rule as backend_knobs (default ON since h1411).
     bool             mul_mat_id() const { return mul_mat_id_; }
     // h1392: the Q4_0 multi-token KxN on-the-fly strip route, three-state and
     // DEFAULT AUTO: unset, empty or exactly "auto" is auto_ (strips only when
@@ -371,8 +371,7 @@ class ops_knobs {
             const fp8::knob_parse_result r = fp8::knob_parse(v);
             fp8_ = r.enabled;
             if (!r.ok) {
-                GGML_LOG_WARN("ggml-gaudi: ignoring GGML_GAUDI_FP8=\"%s\" (want \"0\" or \"1\"); "
-                              "native FP8 is off\n", v);
+                fp8::knob_warn_invalid_once(v);
             }
         }
         {
@@ -380,8 +379,7 @@ class ops_knobs {
             const moe::knob_parse_result r = moe::knob_parse(v);
             mul_mat_id_ = r.enabled;
             if (!r.ok) {
-                GGML_LOG_WARN("ggml-gaudi: ignoring GGML_GAUDI_MUL_MAT_ID=\"%s\" (want \"0\" or \"1\"); "
-                              "MoE MUL_MAT_ID/ADD_ID is off\n", v);
+                moe::knob_warn_invalid_once(v);
             }
         }
         // h1392: Q4_KXN: three-state, default AUTO. Unset, empty or exactly
@@ -550,8 +548,8 @@ class ops_knobs {
     bool             mme_cg_               = false;
     bool             mme_mul_mat_          = true;
     bool             mme_in_pass_          = true;
-    bool             fp8_                  = false;
-    bool             mul_mat_id_           = false;
+    bool             fp8_                  = true;
+    bool             mul_mat_id_           = true;
     kxn_mode         q4_kxn_mode_         = kxn_mode::auto_;
     uint32_t         q4_kxn_strip_rows_   = 0u;
     const char *     gemv_sp_kernel_       = nullptr;

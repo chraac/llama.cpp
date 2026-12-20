@@ -432,6 +432,76 @@ TEST(knobs, mme_defaults_and_opt_outs) {
     clear();
 }
 
+// h1411: the FP8 and MoE MUL_MAT_ID default flip (2026-12-20). Both knobs are
+// default ON in both tables (supports_op/features/set_tensor and the claim):
+// unset, empty and exactly "1" are ON; exactly "0" is the same-binary opt-out;
+// anything else is ON and the parse !ok flag drives exactly one warning per
+// knob per process. GGML_GAUDI_FP8_TPC_PLANE stays strict opt-in (default OFF).
+TEST(knobs, fp8_and_mul_mat_id_default_on_tri_state_and_warn_once) {
+    using ggml::gaudi::backend_knobs;
+    using ggml::gaudi::ops_knobs;
+
+    auto clear = [] {
+        env_writer::unsetenv("GGML_GAUDI_FP8");
+        env_writer::unsetenv("GGML_GAUDI_MUL_MAT_ID");
+        env_writer::unsetenv("GGML_GAUDI_FP8_TPC_PLANE");
+    };
+    clear();
+
+    // unset, empty and exactly "1" are ON in both tables.
+    for (const char * v : { "unset", "", "1" }) {
+        if (v[0] == 'u') {
+            env_writer::unsetenv("GGML_GAUDI_FP8");
+            env_writer::unsetenv("GGML_GAUDI_MUL_MAT_ID");
+        } else {
+            env_writer::setenv("GGML_GAUDI_FP8", v, 1);
+            env_writer::setenv("GGML_GAUDI_MUL_MAT_ID", v, 1);
+        }
+        EXPECT_TRUE(backend_knobs::instance().fp8()) << v;
+        EXPECT_TRUE(ops_knobs::instance().fp8()) << v;
+        EXPECT_TRUE(backend_knobs::instance().mul_mat_id()) << v;
+        EXPECT_TRUE(ops_knobs::instance().mul_mat_id()) << v;
+    }
+    // Exactly "0" opts each out independently; the plane knob stays default OFF.
+    env_writer::setenv("GGML_GAUDI_FP8", "0", 1);
+    env_writer::setenv("GGML_GAUDI_MUL_MAT_ID", "0", 1);
+    EXPECT_FALSE(backend_knobs::instance().fp8());
+    EXPECT_FALSE(ops_knobs::instance().fp8());
+    EXPECT_FALSE(backend_knobs::instance().mul_mat_id());
+    EXPECT_FALSE(ops_knobs::instance().mul_mat_id());
+    EXPECT_FALSE(backend_knobs::instance().fp8_tpc_plane());
+
+    // Invalid values stay ON in both tables, and each knob warns exactly once
+    // per process at parse time (both tables parse it; the second is silent).
+    ggml::gaudi::fp8::knob_warn_reset_for_test();
+    ggml::gaudi::moe::knob_warn_reset_for_test();
+    const std::string w1 = capture_stderr([] {
+        env_writer::setenv("GGML_GAUDI_FP8", "bogus", 1);
+        env_writer::setenv("GGML_GAUDI_MUL_MAT_ID", "bogus", 1);
+    });
+    const std::string fp8_warn  = "ignoring GGML_GAUDI_FP8=\"bogus\"";
+    const std::string moe_warn  = "ignoring GGML_GAUDI_MUL_MAT_ID=\"bogus\"";
+    EXPECT_NE(w1.find(fp8_warn), std::string::npos) << w1;
+    EXPECT_EQ(w1.find(fp8_warn), w1.rfind(fp8_warn)) << "one FP8 warning per process: " << w1;
+    EXPECT_NE(w1.find(moe_warn), std::string::npos) << w1;
+    EXPECT_EQ(w1.find(moe_warn), w1.rfind(moe_warn)) << "one MUL_MAT_ID warning per process: " << w1;
+    EXPECT_TRUE(backend_knobs::instance().fp8());
+    EXPECT_TRUE(ops_knobs::instance().fp8());
+    EXPECT_TRUE(backend_knobs::instance().mul_mat_id());
+    EXPECT_TRUE(ops_knobs::instance().mul_mat_id());
+    const std::string w2 = capture_stderr([] {
+        env_writer::setenv("GGML_GAUDI_FP8", "2", 1);
+        env_writer::setenv("GGML_GAUDI_MUL_MAT_ID", "2", 1);
+    });
+    EXPECT_EQ(w2.find("ignoring GGML_GAUDI_FP8"), std::string::npos) << w2;
+    EXPECT_EQ(w2.find("ignoring GGML_GAUDI_MUL_MAT_ID"), std::string::npos) << w2;
+
+    clear();
+    EXPECT_TRUE(backend_knobs::instance().fp8());
+    EXPECT_TRUE(backend_knobs::instance().mul_mat_id());
+    EXPECT_FALSE(backend_knobs::instance().fp8_tpc_plane());
+}
+
 // h1357: the seam choice. Under AUTO a BF16 weight selects the bf16 seam and an
 // F16 weight the fp16 seam; an explicit selector pins the seam regardless of the
 // weight (the claim's separate type-match then refuses the mismatched weight).

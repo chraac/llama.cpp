@@ -13,7 +13,8 @@
  *   - the supports_op predicates for MUL_MAT_ID (F32/F16/BF16 and the required
  *     F8_E4M3 scale-carrying forms, including the GGML_GAUDI_FP8 interaction)
  *     and ADD_ID;
- *   - the strict opt-in GGML_GAUDI_MUL_MAT_ID knob, parsed once;
+ *   - the default-ON GGML_GAUDI_MUL_MAT_ID knob (tri-state, parsed once;
+ *     unset/empty/"1" ON, exactly "0" OFF, otherwise ON + one warning)
  *   - the 3-D FP8 expert-weight plane contract (per-expert rule A + row_mult
  *     + TPC geometry, with a sentinel-padded m_v view).
  *
@@ -32,9 +33,15 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <functional>
+#include <string>
 #include <utility>
 #include <vector>
+
+#include <unistd.h>
 
 namespace {
 
@@ -52,6 +59,40 @@ admit_env fp8_on() {
 struct raw_env : ggml::gaudi::env_snapshot {
     static void set(const char * name, const char * value) { env_snapshot::set(name, value, 1); }
 };
+
+// GGML_LOG_WARN lands on stderr; capture it to pin the warn-once behavior.
+std::string capture_stderr(const std::function<void()> & fn) {
+    std::fflush(stderr);
+    FILE * tmp = std::tmpfile();
+    if (tmp == nullptr) {
+        return "<tmpfile failed>";
+    }
+    const int saved = dup(fileno(stderr));
+    dup2(fileno(tmp), fileno(stderr));
+    fn();
+    std::fflush(stderr);
+    dup2(saved, fileno(stderr));
+    close(saved);
+
+    std::rewind(tmp);
+    std::string out;
+    char        buf[512];
+    size_t      n;
+    while ((n = std::fread(buf, 1, sizeof(buf), tmp)) > 0) {
+        out.append(buf, n);
+    }
+    std::fclose(tmp);
+    return out;
+}
+
+size_t count_substr(const std::string & hay, const std::string & needle) {
+    size_t n = 0, pos = 0;
+    while ((pos = hay.find(needle, pos)) != std::string::npos) {
+        ++n;
+        pos += needle.size();
+    }
+    return n;
+}
 
 struct ctx_guard {
     ggml_context * ctx = nullptr;
@@ -943,7 +984,8 @@ TEST(GaudiMoeId, PredicateF8ScaleForms) {
                         /*ids_view_offset=*/false, /*scale_view=*/sv, GGML_TYPE_F32, kind, 0);
             EXPECT_EQ(mul_mat_id_refusal(n.dst, n.fp8_env()), nullptr)
                 << "scale_as kind " << kind << " view " << sv;
-            // The FP8 knob gate: without GGML_GAUDI_FP8 the op is refused.
+            // The FP8 gate: with GGML_GAUDI_FP8 off (admit_env default) the
+            // F8_E4M3 op is refused; the knob itself defaults ON since h1411.
             EXPECT_NE(mul_mat_id_refusal(n.dst, admit_env{}), nullptr);
         }
     }
@@ -1242,41 +1284,77 @@ TEST(GaudiMoeId, PredicateAddIdAdmitsAndRefuses) {
 }
 
 // ---------------------------------------------------------------------------
-// Knob: GGML_GAUDI_MUL_MAT_ID parsed once, default off, strict 0/1
+// Knob: GGML_GAUDI_MUL_MAT_ID parsed once, default ON since h1411, tri-state:
+// unset/empty/"1" = ON; exactly "0" = OFF; anything else = ON + one warning.
 // ---------------------------------------------------------------------------
-TEST(GaudiMoeId, KnobDefaultOffStrictParseAndReadOnce) {
+TEST(GaudiMoeId, KnobDefaultOnTriStateWarnOnceAndReadOnce) {
     auto clear = [] { env_writer::unsetenv("GGML_GAUDI_MUL_MAT_ID"); };
     clear();
-    EXPECT_FALSE(backend_knobs::instance().mul_mat_id());
+    EXPECT_TRUE(backend_knobs::instance().mul_mat_id());
+    EXPECT_TRUE(ggml::gaudi::ops_knobs::instance().mul_mat_id());
 
     env_writer::setenv("GGML_GAUDI_MUL_MAT_ID", "", 1);
-    EXPECT_FALSE(backend_knobs::instance().mul_mat_id());
+    EXPECT_TRUE(backend_knobs::instance().mul_mat_id());
+    EXPECT_TRUE(ggml::gaudi::ops_knobs::instance().mul_mat_id());
 
+    // Exactly "0" is the same-binary opt-out in both tables.
     env_writer::setenv("GGML_GAUDI_MUL_MAT_ID", "0", 1);
     EXPECT_FALSE(backend_knobs::instance().mul_mat_id());
+    EXPECT_FALSE(ggml::gaudi::ops_knobs::instance().mul_mat_id());
 
     env_writer::setenv("GGML_GAUDI_MUL_MAT_ID", "1", 1);
     EXPECT_TRUE(backend_knobs::instance().mul_mat_id());
+    EXPECT_TRUE(ggml::gaudi::ops_knobs::instance().mul_mat_id());
 
+    // anything but the exact "0" / "1" tokens is invalid -> stays ON in both
+    // tables and the parse flags !ok (the table warns once per process).
     for (const char * v : { "2", "00", "on", "true", " 1", "1 ", "01" }) {
         env_writer::setenv("GGML_GAUDI_MUL_MAT_ID", v, 1);
-        EXPECT_FALSE(backend_knobs::instance().mul_mat_id()) << v;
+        EXPECT_TRUE(backend_knobs::instance().mul_mat_id()) << v;
+        EXPECT_TRUE(ggml::gaudi::ops_knobs::instance().mul_mat_id()) << v;
         EXPECT_FALSE(knob_parse(v).ok) << v;
+        EXPECT_TRUE(knob_parse(v).enabled) << v;
     }
-    EXPECT_FALSE(knob_parse(nullptr).enabled);
+    EXPECT_TRUE(knob_parse(nullptr).enabled);
     EXPECT_TRUE(knob_parse(nullptr).ok);
     EXPECT_TRUE(knob_parse("1").enabled);
+    EXPECT_TRUE(knob_parse("1").ok);
     EXPECT_FALSE(knob_parse("0").enabled);
-    EXPECT_FALSE(knob_parse("").enabled);
+    EXPECT_TRUE(knob_parse("0").ok);
+    EXPECT_TRUE(knob_parse("").enabled);
+    EXPECT_TRUE(knob_parse("").ok);
+    EXPECT_FALSE(knob_parse("bogus").ok);
+    EXPECT_TRUE(knob_parse("bogus").enabled);
 
-    // parse-once: a raw environment change behind the table is invisible
+    // The pure parse function emits nothing; the table load emits exactly one
+    // warning per process for an invalid value even though both tables parse
+    // the knob (the second and later reloads are silent).
+    knob_warn_reset_for_test();
+    const std::string quiet = capture_stderr([] { (void) knob_parse("2"); });
+    EXPECT_EQ(count_substr(quiet, "ignoring GGML_GAUDI_MUL_MAT_ID"), 0u) << quiet;
+    const std::string first = capture_stderr([] { env_writer::setenv("GGML_GAUDI_MUL_MAT_ID", "bogus", 1); });
+    EXPECT_EQ(count_substr(first, "ignoring GGML_GAUDI_MUL_MAT_ID=\"bogus\""), 1u) << first;
+    EXPECT_NE(first.find("MoE MUL_MAT_ID/ADD_ID stays on"), std::string::npos) << first;
+    const std::string second = capture_stderr([] { env_writer::setenv("GGML_GAUDI_MUL_MAT_ID", "2", 1); });
+    EXPECT_EQ(count_substr(second, "ignoring GGML_GAUDI_MUL_MAT_ID"), 0u) << second;
+
+    // parse-once: a raw environment change behind the tables is invisible
     // until a reset (params::reset in tests; production has no reset).
+    env_writer::setenv("GGML_GAUDI_MUL_MAT_ID", "0", 1);
+    ASSERT_FALSE(backend_knobs::instance().mul_mat_id());
+    ASSERT_FALSE(ggml::gaudi::ops_knobs::instance().mul_mat_id());
+    raw_env::set("GGML_GAUDI_MUL_MAT_ID", "1");
+    EXPECT_FALSE(backend_knobs::instance().mul_mat_id());
+    EXPECT_FALSE(ggml::gaudi::ops_knobs::instance().mul_mat_id());
     env_writer::setenv("GGML_GAUDI_MUL_MAT_ID", "1", 1);
     ASSERT_TRUE(backend_knobs::instance().mul_mat_id());
+    ASSERT_TRUE(ggml::gaudi::ops_knobs::instance().mul_mat_id());
     raw_env::set("GGML_GAUDI_MUL_MAT_ID", "0");
     EXPECT_TRUE(backend_knobs::instance().mul_mat_id());
+    EXPECT_TRUE(ggml::gaudi::ops_knobs::instance().mul_mat_id());
     clear();
-    EXPECT_FALSE(backend_knobs::instance().mul_mat_id());
+    EXPECT_TRUE(backend_knobs::instance().mul_mat_id());
+    EXPECT_TRUE(ggml::gaudi::ops_knobs::instance().mul_mat_id());
 }
 
 // ---------------------------------------------------------------------------

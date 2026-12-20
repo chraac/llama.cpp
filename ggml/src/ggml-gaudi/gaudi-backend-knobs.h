@@ -177,23 +177,24 @@ class backend_knobs {
     // opt-out.
     bool mme_mul_mat() const { return mme_mul_mat_; }
 
-    // GGML_GAUDI_FP8 (h1403): the native FP8 E4M3 MUL_MAT path (acceptance,
-    // weight plane, claim, NATIVE_FP8 feature). STRICT opt-in: unset/empty/
-    // exactly "0" are OFF; exactly "1" is ON; anything else is invalid, reads
-    // as OFF and warns once in the constructor. Default OFF on landing.
+    // GGML_GAUDI_FP8 (h1403, default ON since h1411): the native FP8 E4M3
+    // MUL_MAT path (acceptance, weight plane, claim, NATIVE_FP8 feature).
+    // Default-ON tri-state parse: unset/empty/"1" are ON; exactly "0" is the
+    // same-binary opt-out (OFF); anything else stays ON and warns once per
+    // process at parse time.
     bool fp8() const { return fp8_; }
 
     // GGML_GAUDI_FP8_TPC_PLANE (h1409): also build the h1404 TPC decode GEMV
     // N-fastest weight image (a second plane, 2× weight bytes resident; n_tok
     // == 1 then runs the TPC GEMV body). STRICT opt-in, default OFF: without
     // it the plane is one MME `abt` image (1× weight bytes) + row_mult and
-    // n_tok == 1 uses the h1403 MME fp8 claim. Same strict parse as
-    // GGML_GAUDI_FP8.
+    // n_tok == 1 uses the h1403 MME fp8 claim. Parsed with fp8::knob_parse_opt_in.
     bool fp8_tpc_plane() const { return fp8_tpc_plane_; }
 
-    // GGML_GAUDI_MUL_MAT_ID (h1406): the MoE MUL_MAT_ID / ADD_ID claim seam.
-    // Same strict parse as GGML_GAUDI_FP8: unset/empty/"0" OFF, "1" ON,
-    // anything else invalid -> OFF + one warning. Default OFF on landing.
+    // GGML_GAUDI_MUL_MAT_ID (h1406, default ON since h1411): the MoE
+    // MUL_MAT_ID / ADD_ID claim seam. Same default-ON tri-state parse as
+    // GGML_GAUDI_FP8: unset/empty/"1" ON, exactly "0" OFF, anything else stays
+    // ON with one warning per process at parse time.
     bool mul_mat_id() const { return mul_mat_id_; }
 
     // GGML_GAUDI_CLAIM_EXTRA: the broad claim family. ON when set and
@@ -297,13 +298,12 @@ class backend_knobs {
             const fp8::knob_parse_result r = fp8::knob_parse(v);
             fp8_ = r.enabled;
             if (!r.ok) {
-                GGML_LOG_WARN("ggml-gaudi: ignoring GGML_GAUDI_FP8=\"%s\" (want \"0\" or \"1\"); "
-                              "native FP8 is off\n", v);
+                fp8::knob_warn_invalid_once(v);
             }
         }
         {
             const char * v = knob_getenv("GGML_GAUDI_FP8_TPC_PLANE");
-            const fp8::knob_parse_result r = fp8::knob_parse(v);
+            const fp8::knob_parse_result r = fp8::knob_parse_opt_in(v);
             fp8_tpc_plane_ = r.enabled;
             if (!r.ok) {
                 GGML_LOG_WARN("ggml-gaudi: ignoring GGML_GAUDI_FP8_TPC_PLANE=\"%s\" (want \"0\" or \"1\"); "
@@ -315,8 +315,7 @@ class backend_knobs {
             const moe::knob_parse_result r = moe::knob_parse(v);
             mul_mat_id_ = r.enabled;
             if (!r.ok) {
-                GGML_LOG_WARN("ggml-gaudi: ignoring GGML_GAUDI_MUL_MAT_ID=\"%s\" (want \"0\" or \"1\"); "
-                              "MoE ops are off\n", v);
+                moe::knob_warn_invalid_once(v);
             }
         }
         claim_extra_        = on("GGML_GAUDI_CLAIM_EXTRA");
@@ -388,9 +387,9 @@ class backend_knobs {
     bool        iq4_xs_off_       = false;
     bool        f16_gemm_         = false;
     bool        mme_mul_mat_      = true;
-    bool        fp8_              = false;
+    bool        fp8_              = true;
     bool        fp8_tpc_plane_    = false;
-    bool        mul_mat_id_       = false;
+    bool        mul_mat_id_       = true;
     bool        claim_extra_      = false;
     bool        claim_scale_off_  = false;
     bool        claim_scale_on_   = false;

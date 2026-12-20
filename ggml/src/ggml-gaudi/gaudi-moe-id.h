@@ -107,10 +107,12 @@
 //   routing/gather kernel (new ELF, manifest, sim twin) and extra traffic.
 //   Sized and built only if candidate A's ids-readback share exceeds 30 %.
 //
-// KNOB: GGML_GAUDI_MUL_MAT_ID is parsed ONCE in backend_knobs (strict: unset,
-// empty and "0" are OFF; "1" is ON; anything else is OFF with one warning).
-// Default OFF on landing. GGML_GAUDI_FP8 must be ON for F8_E4M3 weights (same
-// as the dense path); NATIVE_FP8 semantics are unchanged.
+// KNOB: GGML_GAUDI_MUL_MAT_ID is parsed ONCE per process in both knob tables
+// (backend_knobs for supports_op, ops_knobs for the claim). Default ON since
+// h1411: unset, empty and exactly "1" are ON; exactly "0" is the same-binary
+// opt-out (OFF); anything else is invalid, stays ON and warns once per process
+// at parse time. GGML_GAUDI_FP8 is its own default-ON knob since h1411 and
+// must still be ON for F8_E4M3 weights (same as the dense path).
 
 #ifndef GAUDI_MOE_ID_H_INCLUDED
 #define GAUDI_MOE_ID_H_INCLUDED
@@ -119,6 +121,7 @@
 #include "../ggml-impl.h"  // ggml_get_src_scale
 #include "gaudi-launch.h"  // ggml::gaudi::mme::fits_one_activation
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -129,29 +132,49 @@ namespace ggml::gaudi {
 namespace moe {
 
 // ---------------------------------------------------------------------------
-// GGML_GAUDI_MUL_MAT_ID knob parse
+// GGML_GAUDI_MUL_MAT_ID knob parse (default ON since h1411)
 // ---------------------------------------------------------------------------
 struct knob_parse_result {
     bool ok      = true;
     bool enabled = false;
 };
 
+// Default-ON tri-state parse: unset, empty and exactly "1" are ON; exactly
+// "0" is the same-binary opt-out (OFF); anything else is invalid (!ok) and
+// stays ON (the knob table warns once per process).
 inline knob_parse_result knob_parse(const char * v) {
     knob_parse_result r;
-    if (v == nullptr || v[0] == '\0' || (v[0] == '0' && v[1] == '\0')) {
+    if (v != nullptr && v[0] == '0' && v[1] == '\0') {
         r.ok      = true;
         r.enabled = false;
         return r;
     }
-    if (v[0] == '1' && v[1] == '\0') {
+    if (v == nullptr || v[0] == '\0' || (v[0] == '1' && v[1] == '\0')) {
         r.ok      = true;
         r.enabled = true;
         return r;
     }
     r.ok      = false;
-    r.enabled = false;
+    r.enabled = true;
     return r;
 }
+
+// One invalid-value warning per process per knob: backend_knobs and ops_knobs
+// both parse GGML_GAUDI_MUL_MAT_ID, and the default-ON parse keeps an invalid
+// value ON, so the warning says so. The resetter is test-only.
+inline std::atomic<bool> & knob_warned_state() {
+    static std::atomic<bool> warned{false};
+    return warned;
+}
+
+inline void knob_warn_invalid_once(const char * v) {
+    if (!knob_warned_state().exchange(true)) {
+        GGML_LOG_WARN("ggml-gaudi: ignoring GGML_GAUDI_MUL_MAT_ID=\"%s\" (want \"0\" or \"1\"); "
+                      "MoE MUL_MAT_ID/ADD_ID stays on\n", v);
+    }
+}
+
+inline void knob_warn_reset_for_test() { knob_warned_state().store(false); }
 
 // ---------------------------------------------------------------------------
 // Per-expert scale descriptors (src[3] / src[4])

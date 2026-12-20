@@ -2008,9 +2008,10 @@ struct ggml_backend_gaudi_device_impl {
                 return false;
             }
             // h1403: native FP8 E4M3 MUL_MAT (ggml_mul_mat_ext with src[2]=weight
-            // scale, src[3]=optional input scale), behind opt-in GGML_GAUDI_FP8
-            // (default OFF). Contract: ggml::gaudi::fp8::mul_mat_refusal (shared
-            // with the claim). Placement: an unallocated harness tensor is
+            // scale, src[3]=optional input scale), gated by GGML_GAUDI_FP8
+            // (default ON since h1411; GGML_GAUDI_FP8=0 opts out). Contract:
+            // ggml::gaudi::fp8::mul_mat_refusal (shared with the claim).
+            // Placement: an unallocated harness tensor is
             // admitted (the loader's placement probe also leaves w->data null);
             // a placed weight must be device-resident with its rule-A fp8_143
             // plane already installed by set_tensor. Scale tensors may live in
@@ -2214,8 +2215,8 @@ struct ggml_backend_gaudi_device_impl {
             return ggml_is_contiguous(op) && ggml_is_contiguous(w) && ggml_is_contiguous(x);
         }
 
-        // h1406: MoE ops (GGML_OP_MUL_MAT_ID / GGML_OP_ADD_ID), behind the
-        // strict opt-in GGML_GAUDI_MUL_MAT_ID knob (default OFF on landing).
+        // h1406: MoE ops (GGML_OP_MUL_MAT_ID / GGML_OP_ADD_ID), gated by the
+        // GGML_GAUDI_MUL_MAT_ID knob (default ON since h1411; =0 opts out).
         // The form predicate and its contract live in gaudi-moe-id.h (pinned
         // card-free by tests/test-gaudi-moe-id.cpp); this site adds only the
         // backend state the header cannot see: the FP8 knob, the stub, and a
@@ -3493,10 +3494,11 @@ struct ggml_backend_gaudi_reg_context {
             return (void *) gaudi_device_fd_proc;
         }
 
-        // h1403: the backend feature list. NATIVE_FP8 is advertised only while
-        // GGML_GAUDI_FP8 is ON (the knob is parsed once in backend_knobs), so
-        // test-backend-ops' relaxed 5e-3 NMSE gate for F8 cases applies only to
-        // the fp8 arm; the flagless default reports an empty list.
+        // h1403: the backend feature list. NATIVE_FP8 is advertised while
+        // GGML_GAUDI_FP8 is ON (default ON since h1411; the knob is parsed once
+        // in backend_knobs, and the literal GGML_GAUDI_FP8=0 hides the feature),
+        // so test-backend-ops' relaxed 5e-3 NMSE gate for F8 cases applies by
+        // default; an explicit GGML_GAUDI_FP8=0 reports an empty list.
         if (strcmp(name, "ggml_backend_get_features") == 0) {
             return (void *) gaudi_get_features;
         }

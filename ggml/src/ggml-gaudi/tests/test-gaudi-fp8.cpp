@@ -23,8 +23,14 @@
 
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <functional>
+#include <string>
 #include <vector>
+
+#include <unistd.h>
 
 namespace {
 
@@ -48,6 +54,40 @@ using ggml::gaudi::fp8::plane_spec_of;
 struct raw_env : env_snapshot {
     static void set(const char * name, const char * value) { env_snapshot::set(name, value, 1); }
 };
+
+// GGML_LOG_WARN lands on stderr; capture it to pin the warn-once behavior.
+std::string capture_stderr(const std::function<void()> & fn) {
+    std::fflush(stderr);
+    FILE * tmp = std::tmpfile();
+    if (tmp == nullptr) {
+        return "<tmpfile failed>";
+    }
+    const int saved = dup(fileno(stderr));
+    dup2(fileno(tmp), fileno(stderr));
+    fn();
+    std::fflush(stderr);
+    dup2(saved, fileno(stderr));
+    close(saved);
+
+    std::rewind(tmp);
+    std::string out;
+    char        buf[512];
+    size_t      n;
+    while ((n = std::fread(buf, 1, sizeof(buf), tmp)) > 0) {
+        out.append(buf, n);
+    }
+    std::fclose(tmp);
+    return out;
+}
+
+size_t count_substr(const std::string & hay, const std::string & needle) {
+    size_t n = 0, pos = 0;
+    while ((pos = hay.find(needle, pos)) != std::string::npos) {
+        ++n;
+        pos += needle.size();
+    }
+    return n;
+}
 
 struct recording_launcher : ggml::gaudi::launcher {
     int  launch_calls  = 0;
@@ -178,18 +218,20 @@ struct f8_node {
 }  // namespace
 
 // ---------------------------------------------------------------------------
-// Knob: GGML_GAUDI_FP8 parsed once, default off, strict 0/1.
+// Knob: GGML_GAUDI_FP8 parsed once, default ON since h1411, tri-state:
+// unset/empty/"1" = ON; exactly "0" = OFF; anything else = ON + one warning.
 // ---------------------------------------------------------------------------
-TEST(GaudiFp8, KnobDefaultOffStrictParseAndReadOnce) {
+TEST(GaudiFp8, KnobDefaultOnTriStateWarnOnceAndReadOnce) {
     auto clear = [] { env_writer::unsetenv("GGML_GAUDI_FP8"); };
     clear();
-    EXPECT_FALSE(backend_knobs::instance().fp8());
-    EXPECT_FALSE(ops_knobs::instance().fp8());
+    EXPECT_TRUE(backend_knobs::instance().fp8());
+    EXPECT_TRUE(ops_knobs::instance().fp8());
 
     env_writer::setenv("GGML_GAUDI_FP8", "", 1);
-    EXPECT_FALSE(backend_knobs::instance().fp8());
-    EXPECT_FALSE(ops_knobs::instance().fp8());
+    EXPECT_TRUE(backend_knobs::instance().fp8());
+    EXPECT_TRUE(ops_knobs::instance().fp8());
 
+    // Exactly "0" is the same-binary opt-out in both tables.
     env_writer::setenv("GGML_GAUDI_FP8", "0", 1);
     EXPECT_FALSE(backend_knobs::instance().fp8());
     EXPECT_FALSE(ops_knobs::instance().fp8());
@@ -198,27 +240,60 @@ TEST(GaudiFp8, KnobDefaultOffStrictParseAndReadOnce) {
     EXPECT_TRUE(backend_knobs::instance().fp8());
     EXPECT_TRUE(ops_knobs::instance().fp8());
 
-    // anything but the exact "0" / "1" tokens is invalid -> OFF in both tables
+    // anything but the exact "0" / "1" tokens is invalid -> stays ON in both
+    // tables and the parse flags !ok (the table warns once per process).
     for (const char * v : { "2", "00", "on", "true", " 1", "1 ", "01" }) {
         env_writer::setenv("GGML_GAUDI_FP8", v, 1);
-        EXPECT_FALSE(backend_knobs::instance().fp8()) << v;
-        EXPECT_FALSE(ops_knobs::instance().fp8()) << v;
+        EXPECT_TRUE(backend_knobs::instance().fp8()) << v;
+        EXPECT_TRUE(ops_knobs::instance().fp8()) << v;
+        EXPECT_FALSE(ggml::gaudi::fp8::knob_parse(v).ok) << v;
+        EXPECT_TRUE(ggml::gaudi::fp8::knob_parse(v).enabled) << v;
     }
+    EXPECT_TRUE(ggml::gaudi::fp8::knob_parse(nullptr).enabled);
+    EXPECT_TRUE(ggml::gaudi::fp8::knob_parse(nullptr).ok);
+    EXPECT_TRUE(ggml::gaudi::fp8::knob_parse("1").enabled);
+    EXPECT_TRUE(ggml::gaudi::fp8::knob_parse("1").ok);
+    EXPECT_FALSE(ggml::gaudi::fp8::knob_parse("0").enabled);
+    EXPECT_TRUE(ggml::gaudi::fp8::knob_parse("0").ok);
+    EXPECT_TRUE(ggml::gaudi::fp8::knob_parse("").enabled);
+    EXPECT_TRUE(ggml::gaudi::fp8::knob_parse("").ok);
+    EXPECT_FALSE(ggml::gaudi::fp8::knob_parse("bogus").ok);
+    EXPECT_TRUE(ggml::gaudi::fp8::knob_parse("bogus").enabled);
+
+    // The pure parse function emits nothing; the table load emits exactly one
+    // warning per process for an invalid value even though both tables parse
+    // the knob (the second and later reloads are silent).
+    ggml::gaudi::fp8::knob_warn_reset_for_test();
+    const std::string quiet = capture_stderr([] { (void) ggml::gaudi::fp8::knob_parse("2"); });
+    EXPECT_EQ(count_substr(quiet, "ignoring GGML_GAUDI_FP8"), 0u) << quiet;
+    const std::string first = capture_stderr([] { env_writer::setenv("GGML_GAUDI_FP8", "bogus", 1); });
+    EXPECT_EQ(count_substr(first, "ignoring GGML_GAUDI_FP8=\"bogus\""), 1u) << first;
+    EXPECT_NE(first.find("native FP8 stays on"), std::string::npos) << first;
+    const std::string second = capture_stderr([] { env_writer::setenv("GGML_GAUDI_FP8", "2", 1); });
+    EXPECT_EQ(count_substr(second, "ignoring GGML_GAUDI_FP8"), 0u) << second;
 
     // parse-once: a raw environment change behind the tables is invisible
     // until a reset (params::reset in tests; production has no reset).
+    env_writer::setenv("GGML_GAUDI_FP8", "0", 1);
+    ASSERT_FALSE(backend_knobs::instance().fp8());
+    ASSERT_FALSE(ops_knobs::instance().fp8());
+    raw_env::set("GGML_GAUDI_FP8", "1");
+    EXPECT_FALSE(backend_knobs::instance().fp8());
+    EXPECT_FALSE(ops_knobs::instance().fp8());
     env_writer::setenv("GGML_GAUDI_FP8", "1", 1);
     ASSERT_TRUE(backend_knobs::instance().fp8());
+    ASSERT_TRUE(ops_knobs::instance().fp8());
     raw_env::set("GGML_GAUDI_FP8", "0");
     EXPECT_TRUE(backend_knobs::instance().fp8());
     EXPECT_TRUE(ops_knobs::instance().fp8());
     clear();
-    EXPECT_FALSE(backend_knobs::instance().fp8());
-    EXPECT_FALSE(ops_knobs::instance().fp8());
+    EXPECT_TRUE(backend_knobs::instance().fp8());
+    EXPECT_TRUE(ops_knobs::instance().fp8());
 }
 
 // h1409: GGML_GAUDI_FP8_TPC_PLANE (the optional second weight image) is a
-// strict opt-in, default OFF, parsed once in backend_knobs.
+// strict opt-in, default OFF, parsed once in backend_knobs. Its parse is the
+// default-off variant (knob_parse_opt_in), unaffected by the h1411 flip.
 TEST(GaudiFp8, TpcPlaneKnobDefaultOffStrictParseAndReadOnce) {
     auto clear = [] { env_writer::unsetenv("GGML_GAUDI_FP8_TPC_PLANE"); };
     clear();
@@ -226,12 +301,16 @@ TEST(GaudiFp8, TpcPlaneKnobDefaultOffStrictParseAndReadOnce) {
     for (const char * v : { "", "0" }) {
         env_writer::setenv("GGML_GAUDI_FP8_TPC_PLANE", v, 1);
         EXPECT_FALSE(backend_knobs::instance().fp8_tpc_plane()) << v;
+        EXPECT_TRUE(ggml::gaudi::fp8::knob_parse_opt_in(v).ok) << v;
+        EXPECT_FALSE(ggml::gaudi::fp8::knob_parse_opt_in(v).enabled) << v;
     }
     env_writer::setenv("GGML_GAUDI_FP8_TPC_PLANE", "1", 1);
     EXPECT_TRUE(backend_knobs::instance().fp8_tpc_plane());
     for (const char * v : { "2", "00", "on", "true", " 1", "1 ", "01" }) {
         env_writer::setenv("GGML_GAUDI_FP8_TPC_PLANE", v, 1);
         EXPECT_FALSE(backend_knobs::instance().fp8_tpc_plane()) << v;
+        EXPECT_FALSE(ggml::gaudi::fp8::knob_parse_opt_in(v).ok) << v;
+        EXPECT_FALSE(ggml::gaudi::fp8::knob_parse_opt_in(v).enabled) << v;
     }
     env_writer::setenv("GGML_GAUDI_FP8_TPC_PLANE", "1", 1);
     ASSERT_TRUE(backend_knobs::instance().fp8_tpc_plane());
@@ -587,7 +666,8 @@ TEST(GaudiFp8, ContractShapeMirrorsFitsOneActivation) {
 }
 
 // ---------------------------------------------------------------------------
-// NATIVE_FP8 feature reporting (dark when the knob is off)
+// NATIVE_FP8 feature reporting: advertised by default since h1411; only the
+// literal GGML_GAUDI_FP8=0 hides it.
 // ---------------------------------------------------------------------------
 TEST(GaudiFp8, 27BShapesFitOneActivation) {
     // The 7 production 27B shapes (the h1402 rate-table set) at n_tok = 1 and
@@ -632,13 +712,15 @@ TEST(GaudiFp8, NativeFp8FeatureFollowsKnob) {
     };
 
     env_writer::unsetenv("GGML_GAUDI_FP8");
-    EXPECT_FALSE(has_native_fp8());
+    EXPECT_TRUE(has_native_fp8()) << "the default-ON knob advertises NATIVE_FP8";
+    env_writer::setenv("GGML_GAUDI_FP8", "", 1);
+    EXPECT_TRUE(has_native_fp8());
     env_writer::setenv("GGML_GAUDI_FP8", "0", 1);
-    EXPECT_FALSE(has_native_fp8());
+    EXPECT_FALSE(has_native_fp8()) << "the literal 0 opt-out hides the feature";
     env_writer::setenv("GGML_GAUDI_FP8", "1", 1);
     EXPECT_TRUE(has_native_fp8());
     env_writer::setenv("GGML_GAUDI_FP8", "bogus", 1);
-    EXPECT_FALSE(has_native_fp8()) << "an invalid knob value reports no feature";
+    EXPECT_TRUE(has_native_fp8()) << "an invalid knob value stays ON (with one warning)";
     env_writer::unsetenv("GGML_GAUDI_FP8");
 }
 
