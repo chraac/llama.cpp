@@ -92,6 +92,17 @@ class prepared_pass_table {
         // GAUDI_MME_REQ_TPC_FANOUT is set: one monitor payload write per TPC
         // fence register. Empty for every other record, byte for byte.
         std::vector<uint8_t> fence_tpc;
+        // h1410: multi-program batching of one MUL_MAT_ID op. When prog_last >
+        // prog_first the pass carries one 256-B scheduler program per record:
+        // this record owns the TPC chunk slice [prog_first, prog_last) (global
+        // chunk indices; prog_first of record 0 is 0 and each record's
+        // prog_first chains from the previous record's prog_last). Both stay 0
+        // for every pre-h1410 pass (single-program K=1 / K=2 strip paths).
+        uint32_t             prog_first = 0;
+        uint32_t             prog_last  = 0;
+        // h1410: the CB images were stashed but not yet published (a batched
+        // MoE pass publishes every record CB pair in one h2d copy at flush).
+        bool                 cb_deferred = false;
     };
 
     // One finished pass of a graph: the chunk list exactly as batch_flush()
@@ -339,6 +350,17 @@ inline const char * prepared_mme_refusal(const prepared_pass_table::pass & p) {
         if ((m.mme_req & ~GAUDI_MME_REQ_KNOWN_MASK) != 0) {
             return "mme record has unknown requirement bits";
         }
+        // h1410: a grouped multi-program pass (one program per record) is a
+        // runtime-only form: the program grouping is not replayed, so a pass
+        // that carries it is refused by prepared_mme_store_refusal below.
+        if ((m.prog_last != 0 || m.prog_first != 0)) {
+            if (m.prog_last <= m.prog_first || m.prog_last > p.chunks.size()) {
+                return "mme record has an invalid program chunk range";
+            }
+            if (m.after_chunks < m.prog_first || m.after_chunks >= m.prog_last) {
+                return "mme record anchor is outside its program chunk range";
+            }
+        }
         // h1403 (W8): the fan-out record carries its TPC fence destinations;
         // they are a bounded distinct set (0..23), only with the fan-out bit,
         // never with the cumulative chain, and the record is the pass's only
@@ -360,11 +382,16 @@ inline const char * prepared_mme_refusal(const prepared_pass_table::pass & p) {
                     }
                 }
             }
+            if ((m.mme_req & GAUDI_MME_REQ_TPC_FANOUT) != 0u) {
+                // h1410: a grouped pass carries one fan-out record per program
+                // (distinct SOBs and per-record monitor id banks); the legacy
+                // single-program form keeps the only-record rule.
+                if (p.mmes.size() != 1 && !(p.mmes.size() > 1 && m.prog_last > m.prog_first)) {
+                    return "mme fan-out record must be the pass's only MME record";
+                }
+            }
             if ((m.mme_req & GAUDI_MME_REQ_CUMULATIVE) != 0u) {
                 return "mme fan-out and cumulative chains are mutually exclusive";
-            }
-            if (p.mmes.size() != 1) {
-                return "mme fan-out record must be the pass's only MME record";
             }
         } else if (!m.fence_tpc.empty()) {
             return "mme record carries fan-out destinations without the fan-out bit";
@@ -401,6 +428,20 @@ inline const char * prepared_mme_refusal(const prepared_pass_table::pass & p) {
             return "mme cumulative cast_sod sum exceeds the 15-bit monitor target";
         }
     }
+    // h1410: a grouped multi-program pass must tile the chunk list.
+    if (!p.mmes.empty() && p.mmes[0].prog_last != 0) {
+        if (p.mmes[0].prog_first != 0) {
+            return "grouped mme pass does not start at chunk 0";
+        }
+        for (size_t i = 1; i < p.mmes.size(); i++) {
+            if (p.mmes[i].prog_first != p.mmes[i - 1].prog_last) {
+                return "grouped mme pass program chunk ranges are not contiguous";
+            }
+        }
+        if (p.mmes.back().prog_last != p.chunks.size()) {
+            return "grouped mme pass programs do not cover the chunk list";
+        }
+    }
     return nullptr;
 }
 
@@ -426,6 +467,14 @@ inline const char * prepared_mme_store_refusal(const prepared_pass_table::pass &
     }
     if (!vendor_init_form) {
         return "mme pass cannot be replayed outside the vendor_init launch form";
+    }
+    // h1410: the grouped multi-program MME pass is runtime-only.
+    if (p.mmes.size() > 1) {
+        for (const prepared_pass_table::mme_record & m : p.mmes) {
+            if (m.prog_last > m.prog_first) {
+                return "grouped multi-program MME pass cannot be replayed";
+            }
+        }
     }
     return nullptr;
 }

@@ -2880,4 +2880,169 @@ TEST(GaudiPassTable, FanoutRecordValidationAndRoundTrip) {
     }
 }
 
+
+// h1410: the grouped multi-program MME pass (one 256-B program per record) and
+// the per-record monitor id banks.
+TEST(GaudiMmeFanout, MultiBankMonitorLayout) {
+    using namespace ggml::gaudi;
+    prepared_pass_table::mme_record rec{};
+    rec.present                               = true;
+    rec.raw.present                           = 1;
+    rec.raw.cb_bytes                          = 776;
+    rec.raw.cb_dev_va                         = 0x100000820ull;
+    rec.raw.recipe_base_offset                = 0x820;
+    rec.raw.recipe_base_index                 = 0;
+    rec.raw.target_value                      = 5;
+    rec.raw.cmpt_group_index                  = 0;
+    rec.raw.static_chunks                     = 2;
+    rec.raw.static_ecb_list_eng_offset_chunks = 1;
+    rec.after_chunks                          = 3;
+    rec.prog_first                            = 0;
+    rec.prog_last                             = 5;
+    rec.fenced                                = true;
+    rec.mme_req = GAUDI_MME_REQ_CAST_MONITORS | GAUDI_MME_REQ_MME_MONITOR | GAUDI_MME_REQ_RESETS |
+                  GAUDI_MME_REQ_REARM | GAUDI_MME_REQ_TPC_FANOUT;
+    rec.cast_sod  = 8;
+    rec.fence_tpc = { 0, 1, 2, 3, 4 };
+    // record 1, bank base 1344 + (1*2+0)*28 = 1400
+    const scal_pass_mme m1 = prepared_mme_to_scal(rec, 1, /*multi_bank=*/true, 1400u);
+    EXPECT_EQ(m1.mon[0].id, 1400u);
+    EXPECT_EQ(m1.mon[1].id, 1401u);
+    EXPECT_EQ(m1.mon[2].id, 1402u);
+    EXPECT_EQ(m1.mon[6].id, 1406u);
+    for (uint32_t d = 0; d < 5u; d++) {
+        EXPECT_EQ(m1.mon[2 + d].id, 1402u + d);
+        EXPECT_EQ(m1.mon[2 + d].pay, gaudi_mme_tpc_fence3_addr(rec.fence_tpc[d]));
+    }
+    EXPECT_EQ(m1.mon[2].arm_word, sm_objs::mon_arm_for_sob(gaudi_mme_sob_mme(1), 2u, false));
+    EXPECT_EQ(m1.mon[0].arm_word, sm_objs::mon_arm_for_sob(gaudi_mme_sob_cast(1), 8u, false));
+    EXPECT_EQ(m1.reset[0].addr, (uint32_t) (smsync::sob_addr(0, gaudi_mme_sob_mme(1)) & 0xFFFFFFFFull));
+    EXPECT_EQ(m1.reset[1].addr, (uint32_t) (smsync::sob_addr(0, gaudi_mme_sob_cast(1)) & 0xFFFFFFFFull));
+    // 2 cast + 2 armed fan-out groups = 4 re-arm words
+    EXPECT_EQ(m1.n_arm, 4u);
+    // the legacy single-record layout is byte-for-byte unchanged
+    const scal_pass_mme m0 = prepared_mme_to_scal(rec, 0);
+    EXPECT_EQ(m0.mon[0].id, 1300u);
+    EXPECT_EQ(m0.mon[2].id, 1312u);
+}
+
+TEST(GaudiPassTable, GroupedMmeRecordValidation) {
+    using namespace ggml::gaudi;
+    prepared_pass_table::pass p;
+    p.chunks.resize(4);
+    p.mmes.resize(2);
+    for (size_t i = 0; i < 2; i++) {
+        auto & m                      = p.mmes[i];
+        m.present                     = true;
+        m.raw.present                 = 1;
+        m.raw.cb_bytes                = 776;
+        m.raw.cb_dev_va               = 0x90007000ull + i * 0x1000ull + 0x820ull;
+        m.raw.recipe_base_offset      = 0x820;
+        m.raw.recipe_base_index       = 0;
+        m.raw.target_value            = 5;
+        m.raw.cmpt_group_index        = 0;
+        m.raw.static_chunks           = 2;
+        m.raw.static_ecb_list_eng_offset_chunks = 1;
+        m.after_chunks                = 1u + 2u * (uint32_t) i;
+        m.prog_first                  = 2u * (uint32_t) i;
+        m.prog_last                   = 2u * (uint32_t) i + 2u;
+        m.cb0.assign(776, 0x11);
+        m.cb1.assign(776, 0x22);
+        m.fenced = true;
+        m.mme_req = GAUDI_MME_REQ_CAST_MONITORS | GAUDI_MME_REQ_MME_MONITOR | GAUDI_MME_REQ_RESETS |
+                    GAUDI_MME_REQ_REARM | GAUDI_MME_REQ_TPC_FANOUT;
+        m.cast_sod  = 8;
+        m.fence_tpc = { 0, 1 };
+    }
+    EXPECT_EQ(prepared_mme_refusal(p), nullptr);
+    EXPECT_NE(std::string(prepared_mme_store_refusal(p, true, true)).find("grouped multi-program"),
+              std::string::npos);
+    {
+        prepared_pass_table::pass bad = p;
+        bad.mmes[1].prog_first        = 1;
+        bad.mmes[1].after_chunks      = 1;
+        EXPECT_NE(std::string(prepared_mme_refusal(bad)).find("contiguous"), std::string::npos);
+    }
+    {
+        prepared_pass_table::pass bad = p;
+        bad.mmes[1].prog_last         = 3;
+        bad.mmes[1].after_chunks      = 2;
+        EXPECT_NE(std::string(prepared_mme_refusal(bad)).find("do not cover"), std::string::npos);
+    }
+    {
+        prepared_pass_table::pass bad = p;
+        bad.mmes[0].after_chunks      = 2;
+        EXPECT_NE(std::string(prepared_mme_refusal(bad)).find("outside its program"), std::string::npos);
+    }
+}
+
+TEST(GaudiScalPass, GroupedMultiProgramMmePass) {
+    using namespace ggml::gaudi;
+    // Two records, each owning 2 chunks on ONE TPC (so each chunk is its own
+    // list): 2 TPC lists + 1 MME per program; 2 programs.
+    std::vector<scal_pass_chunk> chunks;
+    for (uint32_t g = 0; g < 2u; g++) {
+        for (uint32_t i = 0; i < 2u; i++) {
+            chunks.push_back({ 0x10000000ull + (uint64_t) chunks.size() * 0x800ull, 256u, gaudi2_tpc_qid(g, 0), 0u });
+        }
+    }
+    scal_pass_opts o{};
+    o.recipe_base_va = 0x10000000ull;
+    o.mmes.resize(2);
+    for (uint32_t r = 0; r < 2u; r++) {
+        prepared_pass_table::mme_record rec{};
+        rec.present                               = true;
+        rec.raw.present                           = 1;
+        rec.raw.cb_bytes                          = 776;
+        rec.raw.cb_dev_va                         = 0x90007000ull + r * 0x1000ull + 0x820ull;
+        rec.raw.recipe_base_offset                = 0x820;
+        rec.raw.recipe_base_index                 = 0;
+        rec.raw.target_value                      = 5;
+        rec.raw.cmpt_group_index                  = 0;
+        rec.raw.static_chunks                     = 2;
+        rec.raw.static_ecb_list_eng_offset_chunks = 1;
+        rec.after_chunks                          = 1u + 2u * r;
+        rec.prog_first                            = 2u * r;
+        rec.prog_last                             = 2u * r + 2u;
+        rec.fenced                                = true;
+        rec.mme_req = GAUDI_MME_REQ_CAST_MONITORS | GAUDI_MME_REQ_MME_MONITOR | GAUDI_MME_REQ_RESETS |
+                      GAUDI_MME_REQ_REARM | GAUDI_MME_REQ_TPC_FANOUT;
+        rec.cast_sod  = 8;
+        rec.fence_tpc = { (uint8_t) r };
+        o.mmes[r]     = prepared_mme_to_scal(rec, r, /*multi_bank=*/true, 1344u + (r * 2u) * 28u);
+        o.mmes[r].arm_due = false;
+    }
+    std::vector<uint8_t> area(8192u, 0), prog(7168u, 0);
+    scal_tpc_pass_plan plan{};
+    std::string        err;
+    ASSERT_TRUE(scal_tpc_pass_build(chunks.data(), chunks.size(), o, area.data(), (uint32_t) area.size(),
+                                    0x10000000ull, prog.data(), (uint32_t) prog.size(), &plan, &err))
+        << err;
+    EXPECT_EQ(plan.n_programs, 2u);
+    EXPECT_EQ(plan.n_lists, 6u) << "2 TPC lists + 1 MME per program";
+    EXPECT_EQ(plan.n_descriptors, 4u);
+    EXPECT_EQ(plan.program_offset[0], 0u);
+    // header 48 + resets 2*12 + arms (2 cast + 1 fan-out)*12 + 3 dispatches*12 = 144
+    EXPECT_EQ(plan.program_size[0], 144u);
+    EXPECT_EQ(plan.program_offset[1], 144u);
+    EXPECT_EQ(plan.program_size[1], 144u);
+    EXPECT_EQ(plan.program_bytes, 288u);
+    EXPECT_EQ(plan.max_program_bytes, 144u);
+    EXPECT_EQ(plan.area_bytes, 4u * SCAL_PASS_LIST_PAIR_BYTES + 2u * SCAL_PASS_MME_PAIR_BYTES);
+    EXPECT_EQ(plan.program_dispatches[0], 3u);
+    EXPECT_EQ(plan.program_dispatches[1], 3u);
+    // the two programs are not identical (different SOB reset / rebase words)
+    EXPECT_NE(std::memcmp(prog.data(), prog.data() + 144u, 144u), 0);
+    // a broken grouping is refused by name
+    {
+        scal_pass_opts bad = o;
+        bad.mmes[1].prog_first = 1;
+        scal_tpc_pass_plan p2{};
+        std::string        e2;
+        EXPECT_FALSE(scal_tpc_pass_build(chunks.data(), chunks.size(), bad, area.data(), (uint32_t) area.size(),
+                                         0x10000000ull, prog.data(), (uint32_t) prog.size(), &p2, &e2));
+        EXPECT_NE(e2.find("not contiguous"), std::string::npos) << e2;
+    }
+}
+
 } // namespace

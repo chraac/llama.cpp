@@ -52,9 +52,9 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
-#include <map>
 #include <mutex>
 #include <tuple>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -240,11 +240,20 @@ inline bool quant_planes_alias(const quant_cache_entry & a, const quant_cache_en
     return false;
 }
 
+// std::hash has no std::tuple specialization: mix (k, n_tok, affine).
+struct quant_cache_ikey_hash {
+    size_t operator()(const std::tuple<uint32_t, uint32_t, bool> & k) const noexcept {
+        uint64_t h = ((uint64_t) std::get<0>(k) << 32) | (uint64_t) std::get<1>(k);
+        h ^= (uint64_t) std::get<2>(k) + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2);
+        return (size_t) h;
+    }
+};
+
 class quant_cache_state {
   public:
     using ikey      = std::tuple<uint32_t, uint32_t, bool>;  // (k, n_tok, affine)
-    using inner_map = std::map<ikey, quant_cache_entry>;
-    using outer_map = std::map<const struct ggml_tensor *, inner_map>;
+    using inner_map = std::unordered_map<ikey, quant_cache_entry, quant_cache_ikey_hash>;
+    using outer_map = std::unordered_map<const struct ggml_tensor *, inner_map>;
 
     uint64_t epoch() const {
         std::lock_guard<std::mutex> lock(mu_);

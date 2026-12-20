@@ -51,12 +51,15 @@
 
 #pragma once
 
+#include <algorithm>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <map>
 #include <string>
+#include <unordered_map>
+#include <utility>
+#include <vector>
 
 #if defined(GGML_GAUDI_PROFILING)
 
@@ -163,7 +166,19 @@ class perf_logger {
         double total_dev  = 0.0;
         double total_host = 0.0;
         fprintf(stderr, "----------------\nGaudi Timings:\n");
+        // stats_ is unordered; print the rows sorted by signature so the table
+        // reads the same on every run.
+        std::vector<const std::pair<const std::string, stat> *> rows;
+        rows.reserve(stats_.size());
         for (const auto & kv : stats_) {
+            rows.push_back(&kv);
+        }
+        std::sort(rows.begin(), rows.end(),
+                  [](const std::pair<const std::string, stat> * a, const std::pair<const std::string, stat> * b) {
+                      return a->first < b->first;
+                  });
+        for (const auto * row : rows) {
+            const auto & kv    = *row;
             const stat & s     = kv.second;
             const double each  = s.dev_us > 0.0 ? s.dev_us / (double) s.n : s.host_us / (double) s.n;
             const double total = s.dev_us > 0.0 ? s.dev_us : s.host_us;
@@ -199,7 +214,7 @@ class perf_logger {
     bool                        on_ = false;
     size_t                      freq_ = 1;
     size_t                      printed_ = 0;
-    std::map<std::string, stat> stats_;
+    std::unordered_map<std::string, stat> stats_;
 };
 
 // RAII span. When no profiler knob is on, every call is a load and a branch.

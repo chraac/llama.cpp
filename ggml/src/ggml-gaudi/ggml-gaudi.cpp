@@ -61,7 +61,6 @@
 #include <dlfcn.h>
 #include <execinfo.h>
 #include <filesystem>
-#include <map>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -3320,8 +3319,8 @@ static int ggml_gaudi_device_fd(int32_t device) {
 // context constructor, removed in free().
 namespace {
 struct load_launcher_registry {
-    std::mutex                             mu;
-    std::map<int, ggml::gaudi::launcher *> by_fd;
+    std::mutex                                    mu;
+    std::unordered_map<int, ggml::gaudi::launcher *> by_fd;
 };
 load_launcher_registry & load_launchers() {
     static load_launcher_registry r;

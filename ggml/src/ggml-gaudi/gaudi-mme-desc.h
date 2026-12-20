@@ -510,10 +510,19 @@ inline bool mme_submit_fp16_ab(launcher & l, const mme::desc_shape & shape, cons
 // Defined in gaudi-launch-hlthunk.cpp beside the other launcher bridges.
 bool gaudi_launcher_mme_images(launcher & l, const uint8_t * cb0, uint32_t cb0_bytes,
                                const uint8_t * cb1, uint32_t cb1_bytes);
+// h1410: descriptor-plan cache (shape/dtype keyed) for batched MoE chunks;
+// the descriptor words depend only on (m,n,k,dtype,w_transposed), the operand
+// addresses are bound afterwards. Device-free, mutex-guarded.
+namespace mme {
+bool plan_fp16_pair_cached(const desc_shape & shape, uint64_t cb_base_va, uint32_t recipe_base_offset,
+                           seam_plan * out, std::string * error, desc_dtype dt, bool w_transposed);
+}
+
 inline bool mme_prepare_fp16_sense(launcher & l, const mme::desc_shape & shape, const mme::seam_operands & ops,
                                    gaudi_raw_dispatch * raw, mme::desc_dtype dtype, std::string * error,
                                    bool fence, bool trace, bool w_transposed,
-                                   uint32_t recipe_base_offset = 0x820) {
+                                   uint32_t recipe_base_offset = 0x820, uint64_t cb_override_va = 0,
+                                   uint32_t cb_override_bytes = 0, bool fast_moe = false) {
     const int fd = l.device_fd();
     auto fail = [&](const char * what) {
         if (error != nullptr) {
@@ -538,20 +547,27 @@ inline bool mme_prepare_fp16_sense(launcher & l, const mme::desc_shape & shape, 
     // pair's extent must fit the fixed slot-3 window and is refused by name.
     const uint32_t fence_bytes = fence ? mme_fence_bytes : 0u;
     const uint32_t cb_bytes    = mme_cb_bytes + fence_bytes;
-    if (!mme_cb_slot3_fits(recipe_base_offset, cb_bytes)) {
+    const uint32_t slot_bytes  = cb_override_va != 0 ? cb_override_bytes : mme_cb_slot3_bytes;
+    if ((uint64_t) recipe_base_offset + seam_engine_stride + cb_bytes > slot_bytes) {
         return fail("CB pair is out of bounds for the slot-3 CB allocation");
     }
-    const uint64_t cb_base = l.scratch_slot(3, mme_cb_slot3_bytes);
+    const uint64_t cb_base = cb_override_va != 0 ? cb_override_va : l.scratch_slot(3, mme_cb_slot3_bytes);
     if (cb_base == 0) {
         return fail("no CB scratch");
     }
     seam_plan plan;
     {
-        const bool planned = w_transposed
-                                 ? plan_fp16_abt_pair(shape, cb_base, recipe_base_offset, /*cb_buffer=*/nullptr, 0, &plan,
-                                                      error, dtype)
-                                 : plan_fp16_ab_pair(shape, cb_base, recipe_base_offset, /*cb_buffer=*/nullptr, 0, &plan,
-                                                     error, dtype);
+        bool planned = false;
+        if (fast_moe) {
+            planned = mme::plan_fp16_pair_cached(shape, cb_base, recipe_base_offset, &plan, error, dtype,
+                                                 w_transposed);
+        } else {
+            planned = w_transposed
+                          ? plan_fp16_abt_pair(shape, cb_base, recipe_base_offset, /*cb_buffer=*/nullptr, 0, &plan,
+                                               error, dtype)
+                          : plan_fp16_ab_pair(shape, cb_base, recipe_base_offset, /*cb_buffer=*/nullptr, 0, &plan,
+                                              error, dtype);
+        }
         if (!planned) {
             return fail("descriptor plan failed");
         }
@@ -568,10 +584,12 @@ inline bool mme_prepare_fp16_sense(launcher & l, const mme::desc_shape & shape, 
         if (n != cb_bytes) {
             return fail("CB build failed");
         }
-        if (!gaudi_session_copy_h2d(fd, plan.cb_va[e], image, n)) {
+        if (!fast_moe && !gaudi_session_copy_h2d(fd, plan.cb_va[e], image, n)) {
             return fail("CB publish failed");
         }
     }
+    // h1410: in fast_moe mode the images are stashed above and published by
+    // the launcher in ONE h2d copy for all records of the pass at flush.
     // h1357: hand the exact published images to the launcher so the pass record
     // can store them; a replay re-publishes these bytes instead of rebuilding a
     // descriptor. The queue that follows takes them for the pending pass.
@@ -601,20 +619,62 @@ inline bool mme_prepare_fp16_sense(launcher & l, const mme::desc_shape & shape, 
 
 inline bool mme_prepare_fp16_abt(launcher & l, const mme::desc_shape & shape, const mme::seam_operands & ops,
                                  gaudi_raw_dispatch * raw, mme::desc_dtype dtype, std::string * error,
-                                 bool fence = true, bool trace = true, uint32_t recipe_base_offset = 0x820) {
+                                 bool fence = true, bool trace = true, uint32_t recipe_base_offset = 0x820,
+                                 uint64_t cb_override_va = 0, uint32_t cb_override_bytes = 0, bool fast_moe = false) {
     return mme_prepare_fp16_sense(l, shape, ops, raw, dtype, error, fence, trace, /*w_transposed=*/true,
-                                  recipe_base_offset);
+                                  recipe_base_offset, cb_override_va, cb_override_bytes, fast_moe);
 }
 
 inline bool mme_prepare_fp16_ab(launcher & l, const mme::desc_shape & shape, const mme::seam_operands & ops,
                                 gaudi_raw_dispatch * raw, mme::desc_dtype dtype, std::string * error,
-                                bool fence = true, bool trace = true, uint32_t recipe_base_offset = 0x820) {
+                                bool fence = true, bool trace = true, uint32_t recipe_base_offset = 0x820,
+                                uint64_t cb_override_va = 0, uint32_t cb_override_bytes = 0, bool fast_moe = false) {
     return mme_prepare_fp16_sense(l, shape, ops, raw, dtype, error, fence, trace, /*w_transposed=*/false,
-                                  recipe_base_offset);
+                                  recipe_base_offset, cb_override_va, cb_override_bytes, fast_moe);
 }
 
 bool gaudi_launcher_mme_in_pass_ready(launcher & l);
 bool gaudi_launcher_queue_mme(launcher & l, const gaudi_raw_dispatch & raw);
+// h1410: MoE one-pass batching bridges (no-ops / false for non-hlthunk
+// launchers, so the shipped per-chunk path is unchanged there).
+bool     gaudi_launcher_moe_batch_begin(launcher & l);
+void     gaudi_launcher_moe_batch_end(launcher & l);
+bool     gaudi_launcher_moe_batch_active(const launcher & l);
+void     gaudi_launcher_moe_chunk_begin(launcher & l);
+void     gaudi_launcher_moe_chunk_place(launcher & l, uint32_t tpc_offset, uint32_t parts_cap);
+// h1410: a TPC-only batched MoE op (no MME record in the pass) tracks all its
+// intra-op edges by range, so the conservative previous-op dependency chain
+// is dropped for it; MME-bearing passes keep it.
+void     gaudi_launcher_moe_batch_set_drop_prevdep(launcher & l, bool drop);
+uint32_t gaudi_launcher_pass_chunks_left(const launcher & l);
+// The claim's chain slot for the record it is about to queue: in a batched
+// MoE op returns true with the record's own SOB ids (0x400+2ri / 0x401+2ri)
+// and its own 4 KiB CB scratch page; false keeps the legacy 0x400/0x401 and
+// the shared slot-3 scratch.
+struct mme_claim_slot {
+    uint32_t mme_sob_id    = 0x400;
+    uint32_t cast_sob_id   = 0x401;
+    uint64_t cb_va         = 0;
+    uint32_t cb_slot_bytes = 0;
+    // h1410: the batched chunk placement: every TPC stage of this chunk runs
+    // with parts_hint = parts_cap (1) on TPC tpc_offset, so all its stages share
+    // one queue (FIFO ordering, no wait chunks) and different chunks occupy
+    // disjoint TPCs. 0 keeps the shipped per-descriptor hints.
+    uint32_t tpc_offset    = 0;
+    uint32_t parts_cap     = 0;
+};
+bool gaudi_launcher_mme_claim_slot(launcher & l, mme_claim_slot * slot);
+// h1410: per-record claim scratch inside a batched MoE op. Outside a batch it
+// is the shipped scratch_slot(tag, bytes); inside one, the op reserves a
+// region once (moe_scratch_reserve) and each record index (the count of MME
+// records already queued) gets its own disjoint sub-range per tag, so the
+// chained programs of one pass can never race on a shared scratch slot.
+bool     gaudi_launcher_moe_scratch_reserve(launcher & l, size_t bytes);
+uint64_t gaudi_launcher_claim_scratch(launcher & l, uint32_t tag, size_t bytes);
+// h1410: at a mid-op group boundary (after flush_pass) restart the per-pass
+// record/chunk scratch numbering so the next pass reuses the same sub-ranges
+// (depth-1 flush waits the previous pass before the next one is submitted).
+void     gaudi_launcher_moe_group_reset(launcher & l);
 // h1357: drop a queued MME after a claim failure so it is not folded into a
 // later pass. A launcher that is not the hlthunk one has nothing queued.
 void gaudi_launcher_clear_pending_mme(launcher & l);

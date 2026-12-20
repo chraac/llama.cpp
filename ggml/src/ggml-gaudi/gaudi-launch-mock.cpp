@@ -39,7 +39,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <map>
+#include <unordered_map>
 #include <vector>
 
 namespace ggml::gaudi {
@@ -201,7 +201,7 @@ class mock_launcher : public launcher {
         uint64_t handle;
         uint64_t va;
     };
-    std::map<size_t, scratch_alloc> scratch_;
+    std::unordered_map<size_t, scratch_alloc> scratch_;
 
     // ADD: 2 inputs, 1 output, all element_size == 4, flattened 1-D, and
     // index_space[0] = ceil(elements / 64) work items. Semantics:

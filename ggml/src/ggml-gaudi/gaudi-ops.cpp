@@ -2859,13 +2859,19 @@ bool desc_cast_f16_to_f32(ggml::gaudi::launcher & l,
                           uint64_t                d32_va,
                           uint32_t                n,
                           uint32_t                n_tok,
-                          uint32_t                parts_hint = 0) {
+                          uint32_t                parts_hint = 0,
+                          uint32_t                tpc_offset = 0,
+                          uint32_t                parts_cap  = 0) {
     const uint32_t nb = (n + 63) / 64;
     auto           d  = ggml::gaudi::gaudi_build(l, "ggml_cast_f16_to_f32", { nb, n_tok },
                                                  ggml::gaudi::in(ggml::gaudi::raw_va(c16_va, { 64, nb, n_tok, 0, 0 }, 2)),
                                                  ggml::gaudi::out(ggml::gaudi::raw_va(d32_va, { 64, nb, n_tok, 0, 0 }, 4)));
     d.n_tok           = n_tok;       // h1312 Round 2
     d.parts_hint      = parts_hint;  // h1337 Item 3: one engine under MME_IN_PASS
+    d.tpc_offset      = tpc_offset;
+    if (parts_cap != 0 && d.parts_hint == 0) {
+        d.parts_hint = parts_cap;
+    }
     return l.launch(d) == 0;
 }
 
@@ -2955,11 +2961,17 @@ bool desc_cast_wide_act(ggml::gaudi::launcher & l,
                         uint64_t                x16_va,
                         uint32_t                k,
                         uint32_t                n_tok,
-                        uint32_t                parts_hint = 0) {
+                        uint32_t                parts_hint = 0,
+                        uint32_t                tpc_offset = 0,
+                        uint32_t                parts_cap  = 0) {
     auto d       = ggml::gaudi::gaudi_build(l, kernel, { (k + 127) / 128, n_tok }, ggml::gaudi::in(x),
                                             ggml::gaudi::out(ggml::gaudi::raw_va(x16_va, { k, n_tok, 0, 0, 0 }, 2)));
     d.n_tok      = n_tok;       // h1312 Round 2
     d.parts_hint = parts_hint;  // h1337 Item 3: one engine under MME_IN_PASS
+    d.tpc_offset = tpc_offset;
+    if (parts_cap != 0 && d.parts_hint == 0) {
+        d.parts_hint = parts_cap;
+    }
     return l.launch(d) == 0;
 }
 
@@ -2971,11 +2983,17 @@ bool desc_gemv_wide_act(ggml::gaudi::launcher & l,
                         const ggml_tensor *     dst,
                         uint32_t                k,
                         uint32_t                n_tok,
-                        uint32_t                n) {
+                        uint32_t                n,
+                        uint32_t                tpc_offset = 0,
+                        uint32_t                parts_cap  = 0) {
     auto d  = ggml::gaudi::gaudi_build(l, kernel, { n },
                                        ggml::gaudi::in(ggml::gaudi::raw_va(x16_va, { k, n_tok, 0, 0, 0 }, 2)),
                                        ggml::gaudi::in(w), ggml::gaudi::out(dst));
-    d.n_tok = n_tok;  // h1312 Round 2
+    d.n_tok      = n_tok;  // h1312 Round 2
+    d.tpc_offset = tpc_offset;
+    if (parts_cap != 0) {
+        d.parts_hint = parts_cap;
+    }
     return l.launch(d) == 0;
 }
 
@@ -3626,9 +3644,13 @@ static bool mme_mul_mat_claim(ggml::gaudi::launcher & l,
     // f16 or bf16 and is fed to baseAddrB directly.
     // Scratch is keyed by SIZE: A, C and the CB get distinct slots, or two of
     // them would alias and the engine would write C over the plane it reads.
+    const bool     merged      = ops_knobs::instance().mme_in_pass() && gaudi_launcher_mme_in_pass_ready(l);
+    mme_claim_slot slot{};
+    const bool     moe_batched = gaudi_launcher_moe_batch_active(l) && merged && gaudi_launcher_mme_claim_slot(l, &slot);
     const size_t   a_bytes = (size_t) k * n_tok * 2u;
     const size_t   a_alloc = (a_bytes + 0xFFFFFu) & ~(size_t) 0xFFFFFu;
-    const uint64_t a_va    = l.scratch_slot(1, a_alloc);
+    const uint64_t a_va    = moe_batched ? gaudi_launcher_claim_scratch(l, 1, a_alloc) :
+                                           l.scratch_slot(1, a_alloc);
     if (a_va == 0) {
         GGML_LOG_ERROR("ggml-gaudi: mme-mulmat seam: activation cast failed\n");
         return false;
@@ -3638,14 +3660,14 @@ static bool mme_mul_mat_claim(ggml::gaudi::launcher & l,
     // plus the batch + scal-pass launcher), the cast stays enqueued, the MME is
     // queued at the cast's anchor with NO drain and NO poll, and the widen/trim
     // follow it as ordinary lists. Otherwise this is the shipped path unchanged.
-    const bool merged = ops_knobs::instance().mme_in_pass() && gaudi_launcher_mme_in_pass_ready(l);
     // h1357: the claimed op gets a pass of its own. A real decode pass carries
     // many TPC lists; with this MME folded in it exceeds the one-256-B-chunk
     // scheduler-program limit and the merged path refuses the whole pass. Flush
     // whatever the graph built so far (it is always correct, it costs a submit +
     // wait) so the cast, MME, widen and trim below form a small pass by
-    // themselves. This must precede the cast launch and the queue.
-    if (merged && l.flush_pass() != 0) {
+    // themselves. This must precede the cast launch and the queue. h1410: inside
+    // a batched MoE op the pass stays open across chunks.
+    if (merged && !moe_batched && l.flush_pass() != 0) {
         GGML_LOG_ERROR("ggml-gaudi: mme-mulmat seam: pass flush before the claim failed\n");
         return false;
     }
@@ -3653,14 +3675,14 @@ static bool mme_mul_mat_claim(ggml::gaudi::launcher & l,
     // adds 1 into dcore0 SOB 0x401 (the object the two cast->MME monitors
     // watch), and runs on one TPC engine so the increment is exactly 1.
     if (merged) {
-        const uint32_t cast_sob32 = (uint32_t) (smsync::sob_addr(0, 0x401) & 0xFFFFFFFFull);
+        const uint32_t cast_sob32 = (uint32_t) (smsync::sob_addr(0, slot.cast_sob_id) & 0xFFFFFFFFull);
         if (!gaudi_launcher_mme_cast_signal(l, cast_sob32)) {
             GGML_LOG_ERROR("ggml-gaudi: mme-mulmat seam: cast signal not armed\n");
             return false;
         }
     }
     if (!desc_cast_wide_act(l, dt_bf16 ? "ggml_cast_f32_to_bf16" : "ggml_cast_f32_to_f16", x, a_va, k, n_tok,
-                            merged ? 1u : 0u)) {
+                            merged ? 1u : 0u, slot.tpc_offset, slot.parts_cap)) {
         GGML_LOG_ERROR("ggml-gaudi: mme-mulmat seam: activation cast failed\n");
         return false;
     }
@@ -3686,7 +3708,8 @@ static bool mme_mul_mat_claim(ggml::gaudi::launcher & l,
     const uint32_t c_nb    = (n + 63) / 64;
     const size_t   c_elems = (size_t) 64u * c_nb * n_tok;
     const size_t   c_bytes = c_elems * 2u;
-    const uint64_t c_va    = l.scratch_slot(2, c_bytes);
+    const uint64_t c_va    = moe_batched ? gaudi_launcher_claim_scratch(l, 2, c_bytes) :
+                                           l.scratch_slot(2, c_bytes);
     if (c_va == 0) {
         GGML_LOG_ERROR("ggml-gaudi: mme-mulmat seam: no C scratch\n");
         return false;
@@ -3695,7 +3718,8 @@ static bool mme_mul_mat_claim(ggml::gaudi::launcher & l,
     // padded plane is larger than dst's n*n_tok f32 elements, so a clipped
     // flat copy trims it after the widen retires. Distinct scratch slot (4):
     // slots 1 (A) and 2 (C) are above, and mme_submit_fp16_abt takes 3 (CB).
-    const uint64_t d32_va = l.scratch_slot(4, c_elems * 4u);
+    const uint64_t d32_va = moe_batched ? gaudi_launcher_claim_scratch(l, 4, c_elems * 4u) :
+                                          l.scratch_slot(4, c_elems * 4u);
     if (d32_va == 0) {
         GGML_LOG_ERROR("ggml-gaudi: mme-mulmat seam: no f32 C scratch\n");
         return false;
@@ -3710,7 +3734,8 @@ static bool mme_mul_mat_claim(ggml::gaudi::launcher & l,
         return false;
     }
     const uint32_t sob32 =
-        (uint32_t) (smsync::sob_addr(gaudi2_qid_dcore(GAUDI2_QID_DCORE0_MME_0_0), 0x400) & 0xFFFFFFFFull);
+        (uint32_t) (smsync::sob_addr(gaudi2_qid_dcore(GAUDI2_QID_DCORE0_MME_0_0), slot.mme_sob_id) &
+                    0xFFFFFFFFull);
 
     mme::desc_shape    shape = { n_tok, n, k };
     mme::seam_operands ops   = { a_va, b_va, c_va, sob32, /*bind_sob=*/true };
@@ -3730,8 +3755,10 @@ static bool mme_mul_mat_claim(ggml::gaudi::launcher & l,
         gaudi_raw_dispatch mme_raw{};
         const bool prepared =
             q4_copy_ab
-                ? mme_prepare_fp16_ab(l, shape, ops, &mme_raw, dt, &err, gaudi_launcher_mme_buffers_fenced(l), trace)
-                : mme_prepare_fp16_abt(l, shape, ops, &mme_raw, dt, &err, gaudi_launcher_mme_buffers_fenced(l), trace);
+                ? mme_prepare_fp16_ab(l, shape, ops, &mme_raw, dt, &err, gaudi_launcher_mme_buffers_fenced(l), trace,
+                                      0x820, slot.cb_va, slot.cb_slot_bytes, moe_batched)
+                : mme_prepare_fp16_abt(l, shape, ops, &mme_raw, dt, &err, gaudi_launcher_mme_buffers_fenced(l), trace,
+                                       0x820, slot.cb_va, slot.cb_slot_bytes, moe_batched);
         if (!prepared) {
             GGML_LOG_ERROR("ggml-gaudi: mme-mulmat seam: prepare: %s\n", err.empty() ? "(no reason)" : err.c_str());
             return false;
@@ -3803,7 +3830,7 @@ static bool mme_mul_mat_claim(ggml::gaudi::launcher & l,
         GGML_LOG_ERROR("ggml-gaudi: mme-mulmat seam: widen fence not armed\n");
         return false;
     }
-    if (!desc_cast_f16_to_f32(l, c_va, d32_va, n, n_tok, merged ? 1u : 0u)) {
+    if (!desc_cast_f16_to_f32(l, c_va, d32_va, n, n_tok, merged ? 1u : 0u, slot.tpc_offset, slot.parts_cap)) {
         if (merged) {
             gaudi_launcher_clear_pending_mme(l);
         }
@@ -3823,6 +3850,10 @@ static bool mme_mul_mat_claim(ggml::gaudi::launcher & l,
             ggml::gaudi::out(ggml::gaudi::raw_va(gaudi_tensor_addr(dst, fd), { (uint32_t) copy_len, 0, 0, 0, 0 }, 4)));
         cd.n_tok      = n_tok;             // this copy's token count: decode folds, prefill does not
         cd.parts_hint = merged ? 1u : 0u;  // h1337 Item 3: the widen's engine (FIFO order)
+        cd.tpc_offset = slot.tpc_offset;
+        if (slot.parts_cap != 0) {
+            cd.parts_hint = slot.parts_cap;
+        }
         if (l.launch(cd) != 0) {
             if (merged) {
                 gaudi_launcher_clear_pending_mme(l);
@@ -3834,7 +3865,7 @@ static bool mme_mul_mat_claim(ggml::gaudi::launcher & l,
     // h1357: close the claim's own pass (cast + MME + widen + trim) so the
     // graph's next op starts a fresh one. A failed flush is a real failure: the
     // MME may or may not have been consumed, so clear it as on the paths above.
-    if (merged && l.flush_pass() != 0) {
+    if (merged && !moe_batched && l.flush_pass() != 0) {
         gaudi_launcher_clear_pending_mme(l);
         GGML_LOG_ERROR("ggml-gaudi: mme-mulmat seam: pass flush after the claim failed\n");
         return false;
@@ -4375,29 +4406,39 @@ static bool fp8_mul_mat_core(ggml::gaudi::launcher & l, const fp8_claim_operands
     // GGML_GAUDI_FP8_TPC_PLANE=1) takes the TPC fp8 GEMV body (no MME C
     // plane, no epilogue); every other case, including the h1409 default
     // n_tok == 1 (no TPC plane), keeps the h1403 MME path.
-    const bool tpc_gemv   = (n_tok == 1) && (tpc_plane_va != 0);
-    const size_t a_bytes  = (size_t) k * (size_t) n_tok;  // 1 B/element fp8_143
-    const size_t c_bytes  = tpc_gemv ? 0u : (size_t) (((n + 127u) / 128u) * 128u) * (size_t) n_tok * 2u;
-    const size_t p_bytes  = (size_t) fp8::kAmaxPartials * sizeof(float);
-    const size_t xs_bytes = 256u;
-    const uint64_t a_va   = l.scratch_slot(fp8::kScratchASlot, a_bytes);
-    const uint64_t c_va   = tpc_gemv ? 0u : l.scratch_slot(fp8::kScratchCSlot, c_bytes);
+    const bool     tpc_gemv = (n_tok == 1) && (tpc_plane_va != 0);
+    const size_t   a_bytes  = (size_t) k * (size_t) n_tok;  // 1 B/element fp8_143
+    const size_t   c_bytes  = tpc_gemv ? 0u : (size_t) (((n + 127u) / 128u) * 128u) * (size_t) n_tok * 2u;
+    const size_t   p_bytes  = (size_t) fp8::kAmaxPartials * sizeof(float);
+    const size_t   xs_bytes = 256u;
+    // h1410: in a batched MoE op every record gets its own chain slot (SOB
+    // pair + CB page) and its own scratch sub-range; outside one the shipped
+    // constants and slots are unchanged. TPC GEMV chunks stay on the tracked
+    // shared slots (only TPC launches read/write them).
+    const bool     merged = ops_knobs::instance().mme_in_pass() && gaudi_launcher_mme_in_pass_ready(l);
+    mme_claim_slot slot{};
+    const bool     moe_batched = gaudi_launcher_moe_batch_active(l) && merged && gaudi_launcher_mme_claim_slot(l, &slot);
+    const bool     rec_scratch = moe_batched && !tpc_gemv;
+    auto           claim_scratch = [&](uint32_t tag, size_t bytes) -> uint64_t {
+        return rec_scratch ? gaudi_launcher_claim_scratch(l, tag, bytes) : l.scratch_slot(tag, bytes);
+    };
+    const uint64_t a_va   = claim_scratch(fp8::kScratchASlot, a_bytes);
+    const uint64_t c_va   = tpc_gemv ? 0u : claim_scratch(fp8::kScratchCSlot, c_bytes);
     uint64_t       p_va   = 0;
     uint64_t       xs_va  = 0;
     if (dyn) {
-        p_va  = l.scratch_slot(fp8::kScratchPartialSlot, p_bytes);
-        xs_va = l.scratch_slot(fp8::kScratchXScaleSlot, xs_bytes);
+        p_va  = claim_scratch(fp8::kScratchPartialSlot, p_bytes);
+        xs_va = claim_scratch(fp8::kScratchXScaleSlot, xs_bytes);
     }
     if (a_va == 0 || (!tpc_gemv && c_va == 0) || (dyn && (p_va == 0 || xs_va == 0))) {
         GGML_LOG_ERROR("ggml-gaudi: mme-mulmat seam: fp8 claim: scratch slots unavailable\n");
         return false;
     }
     const uint32_t cast_sob32 =
-        (uint32_t) (smsync::sob_addr(0u, gaudi_mme_sob_cast(0)) & 0xFFFFFFFFull);
+        (uint32_t) (smsync::sob_addr(0u, slot.cast_sob_id) & 0xFFFFFFFFull);
     const uint32_t mme_sob32 =
-        (uint32_t) (smsync::sob_addr(gaudi2_qid_dcore(GAUDI2_QID_DCORE0_MME_0_0), gaudi_mme_sob_mme(0)) &
+        (uint32_t) (smsync::sob_addr(gaudi2_qid_dcore(GAUDI2_QID_DCORE0_MME_0_0), slot.mme_sob_id) &
                     0xFFFFFFFFull);
-    const bool merged = ops_knobs::instance().mme_in_pass() && gaudi_launcher_mme_in_pass_ready(l);
 
     auto build_amax = [&]() {
         gaudi_launch_desc d = {};
@@ -4406,7 +4447,8 @@ static bool fp8_mul_mat_core(ggml::gaudi::launcher & l, const fp8_claim_operands
         d.index_space[1]    = 1;
         d.n_inputs          = 1;
         d.n_outputs         = 1;
-        d.parts_hint        = fp8::kClaimParts;
+        d.parts_hint        = slot.parts_cap != 0 ? slot.parts_cap : fp8::kClaimParts;
+        d.tpc_offset        = slot.tpc_offset;
         d.n_tok             = n_tok;
         d.items_are_streams = true;
         d.tensors[0]        = fp8_tensor_view(x_va, (uint32_t) total, 0, 4);
@@ -4417,7 +4459,8 @@ static bool fp8_mul_mat_core(ggml::gaudi::launcher & l, const fp8_claim_operands
         gaudi_launch_desc d = {};
         d.index_space[0]    = ((k + 255u) / 256u) * n_tok;
         d.index_space[1]    = 1;
-        d.parts_hint        = fp8::kClaimParts;
+        d.parts_hint        = slot.parts_cap != 0 ? slot.parts_cap : fp8::kClaimParts;
+        d.tpc_offset        = slot.tpc_offset;
         d.n_tok             = n_tok;
         d.items_are_streams = true;
         if (dyn) {
@@ -4457,7 +4500,8 @@ static bool fp8_mul_mat_core(ggml::gaudi::launcher & l, const fp8_claim_operands
         // bandwidth-bound; a single-credit fence deadlocks any multi-partition
         // launch. The non-merged fallback has no fence and keeps the same
         // fan-out.
-        d.parts_hint        = fp8::kClaimParts;
+        d.parts_hint        = slot.parts_cap != 0 ? slot.parts_cap : fp8::kClaimParts;
+        d.tpc_offset        = slot.tpc_offset;
         d.n_tok             = n_tok;
         d.deps_declared     = declared;
         d.items_are_streams = true;
@@ -4473,16 +4517,18 @@ static bool fp8_mul_mat_core(ggml::gaudi::launcher & l, const fp8_claim_operands
         // h1404: one-token decode on the TPC fp8 GEMV body (lanes over rows,
         // 256-row items, N-fastest 4-way-interleaved plane). Own pass (h1357):
         // flush before and after, arena reserved for amax(dyn) + quant + GEMV.
-        if (l.flush_pass() != 0) {
-            GGML_LOG_ERROR("ggml-gaudi: mme-mulmat seam: fp8 gemv claim: pass flush before the claim "
-                           "failed\n");
-            return false;
-        }
-        const uint64_t need = (uint64_t) l.batch_arena_op_bytes(fp8::kClaimParts) * (dyn ? 3u : 2u);
-        if (l.ensure_batch_arena(need) != 0) {
-            GGML_LOG_ERROR("ggml-gaudi: mme-mulmat seam: fp8 gemv claim: arena reservation failed "
-                           "(need %llu B)\n", (unsigned long long) need);
-            return false;
+        if (!moe_batched) {
+            if (l.flush_pass() != 0) {
+                GGML_LOG_ERROR("ggml-gaudi: mme-mulmat seam: fp8 gemv claim: pass flush before the claim "
+                               "failed\n");
+                return false;
+            }
+            const uint64_t need = (uint64_t) l.batch_arena_op_bytes(fp8::kClaimParts) * (dyn ? 3u : 2u);
+            if (l.ensure_batch_arena(need) != 0) {
+                GGML_LOG_ERROR("ggml-gaudi: mme-mulmat seam: fp8 gemv claim: arena reservation failed "
+                               "(need %llu B)\n", (unsigned long long) need);
+                return false;
+            }
         }
         if (dyn) {
             gaudi_launch_desc d = build_amax();
@@ -4505,7 +4551,8 @@ static bool fp8_mul_mat_core(ggml::gaudi::launcher & l, const fp8_claim_operands
             d.kernel_name        = "ggml_gemv_f8_e4m3_lanes";
             d.index_space[0]     = np / 256u;
             d.index_space[1]     = 1;
-            d.parts_hint         = fp8::kClaimParts;
+            d.parts_hint         = slot.parts_cap != 0 ? slot.parts_cap : fp8::kClaimParts;
+            d.tpc_offset         = slot.tpc_offset;
             d.n_tok              = 1;
             d.n_inputs           = 5;
             d.n_outputs          = 1;
@@ -4520,7 +4567,7 @@ static bool fp8_mul_mat_core(ggml::gaudi::launcher & l, const fp8_claim_operands
                 return false;
             }
         }
-        if (l.flush_pass() != 0) {
+        if (!moe_batched && l.flush_pass() != 0) {
             GGML_LOG_ERROR("ggml-gaudi: mme-mulmat seam: fp8 gemv claim: pass flush failed\n");
             return false;
         }
@@ -4543,19 +4590,23 @@ static bool fp8_mul_mat_core(ggml::gaudi::launcher & l, const fp8_claim_operands
     }
 
     if (merged) {
-        // h1357: the claimed op gets a pass of its own.
-        if (l.flush_pass() != 0) {
-            GGML_LOG_ERROR("ggml-gaudi: mme-mulmat seam: fp8 claim: pass flush before the claim failed\n");
-            return false;
-        }
-        // h1400 rule: reserve the whole pass's image-arena append up front at
-        // the clean pass boundary (amax + quant + full-fan-out epilogue; the
-        // MME CBs live in slot-3 scratch, not the image arena).
-        uint64_t need = (uint64_t) l.batch_arena_op_bytes(fp8::kClaimParts) * (dyn ? 3u : 2u);
-        if (l.ensure_batch_arena(need) != 0) {
-            GGML_LOG_ERROR("ggml-gaudi: mme-mulmat seam: fp8 claim: arena reservation failed "
-                           "(need %llu B)\n", (unsigned long long) need);
-            return false;
+        // h1357: the claimed op gets a pass of its own; h1410: inside a batched
+        // MoE op the pass stays open across chunks (the op reserved the arena
+        // for all of them up front).
+        if (!moe_batched) {
+            if (l.flush_pass() != 0) {
+                GGML_LOG_ERROR("ggml-gaudi: mme-mulmat seam: fp8 claim: pass flush before the claim failed\n");
+                return false;
+            }
+            // h1400 rule: reserve the whole pass's image-arena append up front at
+            // the clean pass boundary (amax + quant + full-fan-out epilogue; the
+            // MME CBs live in slot-3 scratch, not the image arena).
+            uint64_t need = (uint64_t) l.batch_arena_op_bytes(fp8::kClaimParts) * (dyn ? 3u : 2u);
+            if (l.ensure_batch_arena(need) != 0) {
+                GGML_LOG_ERROR("ggml-gaudi: mme-mulmat seam: fp8 claim: arena reservation failed "
+                               "(need %llu B)\n", (unsigned long long) need);
+                return false;
+            }
         }
         if (dyn) {
             gaudi_launch_desc d = build_amax();
@@ -4581,7 +4632,8 @@ static bool fp8_mul_mat_core(ggml::gaudi::launcher & l, const fp8_claim_operands
             gaudi_raw_dispatch       raw{};
             std::string              err;
             if (!mme_prepare_fp16_abt(l, shape, ops, &raw, mme::desc_dtype::fp8_143_c_bf16, &err,
-                                      gaudi_launcher_mme_buffers_fenced(l), trace)) {
+                                      gaudi_launcher_mme_buffers_fenced(l), trace, 0x820, slot.cb_va,
+                                      slot.cb_slot_bytes, moe_batched)) {
                 gaudi_launcher_clear_pending_mme(l);
                 GGML_LOG_ERROR("ggml-gaudi: mme-mulmat seam: fp8 claim: prepare: %s\n",
                                err.empty() ? "(no reason)" : err.c_str());
@@ -4606,10 +4658,12 @@ static bool fp8_mul_mat_core(ggml::gaudi::launcher & l, const fp8_claim_operands
                 return false;
             }
         }
-        if (l.flush_pass() != 0) {
-            gaudi_launcher_clear_pending_mme(l);
-            GGML_LOG_ERROR("ggml-gaudi: mme-mulmat seam: fp8 claim: pass flush after the claim failed\n");
-            return false;
+        if (merged && !moe_batched) {
+            if (l.flush_pass() != 0) {
+                gaudi_launcher_clear_pending_mme(l);
+                GGML_LOG_ERROR("ggml-gaudi: mme-mulmat seam: fp8 claim: pass flush after the claim failed\n");
+                return false;
+            }
         }
     } else {
         // Non-merged fallback (GGML_GAUDI_MME_IN_PASS=0 or a launcher without
@@ -5143,35 +5197,32 @@ static bool gaudi_compute_mul_mat(ggml::gaudi::launcher &             l,
                 ggml::gaudi::timing::get().note_quant_miss(cls, k, n_tok, affine, !have_record, p.k, p.n_tok,
                                                            p.affine);
             }
-            // h31 item 0 probe: h30's own-allocation form behind a
-            // knob (it hangs under -nkvo 1; the shipped path below
-            // uses scratch()'s low half instead).
-            const uint64_t slot =
-                (d6_on && quant_cache_slot_on()) ? quant_cache_slot(l, xq_bytes, xd_bytes, affine) : 0;
-            const uint64_t xq_base = slot != 0 ? slot : l.scratch(2 * xq_bytes);
-            // Q4_K/Q5_K also need the per-block activation sums, one
-            // f32 per (block, column) — the same size as x_d, and
-            // double-buffered for the same reason. One allocation
-            // split in four keeps a single distinct scratch size per
-            // shape.
-            const uint64_t xd_base =
-                slot != 0 ? slot + ((xq_bytes + 63) & ~(size_t) 63) : l.scratch(affine ? 4 * xd_bytes : 2 * xd_bytes);
-            if (xq_base == 0 || xd_base == 0) {
-                return false;
+            if (moe_slice && state.moe_batch_scratch) {
+                // h1410: a batched MoE expert chunk owns its quantizer
+                // planes (disjoint per chunk), so rotated chunks never share
+                // the double-buffered scratch and never serialize on a WAR.
+                x_q = gaudi_launcher_claim_scratch(l, 0x201u, xq_bytes);
+                x_d = gaudi_launcher_claim_scratch(l, 0x202u, xd_bytes);
+                x_s = affine ? gaudi_launcher_claim_scratch(l, 0x203u, xd_bytes) : 0u;
+            } else {
+                // h31 item 0 probe: h30's own-allocation form behind a
+                // knob (it hangs under -nkvo 1; the shipped path below
+                // uses scratch()'s low half instead).
+                const uint64_t slot =
+                    (d6_on && quant_cache_slot_on()) ? quant_cache_slot(l, xq_bytes, xd_bytes, affine) : 0;
+                const uint64_t xq_base = slot != 0 ? slot : l.scratch(2 * xq_bytes);
+                const uint64_t xd_base = slot != 0 ? slot + ((xq_bytes + 63) & ~(size_t) 63) :
+                                                     l.scratch(affine ? 4 * xd_bytes : 2 * xd_bytes);
+                if (xq_base == 0 || xd_base == 0) {
+                    return false;
+                }
+                const bool lo = d6_on || slot != 0;
+                x_q           = (use_hi && !lo) ? xq_base + xq_bytes : xq_base;
+                x_d           = (use_hi && !lo) ? xd_base + xd_bytes : xd_base;
+                x_s           = !affine   ? 0 :
+                                slot != 0 ? xd_base + xd_bytes :
+                                            ((use_hi && !lo) ? xd_base + 3 * xd_bytes : xd_base + 2 * xd_bytes);
             }
-            // D6 pins the cached planes to the low half: the cache
-            // outlives the op, so it must not ride the rotation.
-            // batch_war_ orders a later same-size quantizer behind
-            // the GEMV that reads this half. The slot form has no
-            // rotation either: it is a dedicated buffer.
-            const bool lo = d6_on || slot != 0;
-            x_q           = (use_hi && !lo) ? xq_base + xq_bytes : xq_base;
-            x_d           = (use_hi && !lo) ? xd_base + xd_bytes : xd_base;
-            // scratch(): lo x_d | hi x_d | lo x_s | hi x_s
-            // slot:     x_d | x_s
-            x_s           = !affine   ? 0 :
-                            slot != 0 ? xd_base + xd_bytes :
-                                        ((use_hi && !lo) ? xd_base + 3 * xd_bytes : xd_base + 2 * xd_bytes);
         }
         if (x_q == 0 || x_d == 0) {
             return false;
@@ -5234,6 +5285,12 @@ static bool gaudi_compute_mul_mat(ggml::gaudi::launcher &             l,
             q.index_space[0] = (nb + 7) / 8;
             q.index_space[1] = n_tok;
             q.n_tok          = n_tok;  // h1312 Round 2: decode-only fold gate
+            if (moe_slice) {
+                q.tpc_offset = state.moe_tpc_offset;
+                if (state.moe_parts_cap != 0) {
+                    q.parts_hint = state.moe_parts_cap;
+                }
+            }
             q.tensors[0]     = gaudi_tensor_view(x, l.device_fd());
             q.tensors[1]     = {
                 x_q, { k, n_tok, 0, 0, 0 },
@@ -5653,6 +5710,12 @@ static bool gaudi_compute_mul_mat(ggml::gaudi::launcher &             l,
         // in prefill). Partitions fold only at decode (1).
         d.n_tok          = n_tok;
         g_graph_n_tok    = n_tok;
+        if (moe_slice) {
+            d.tpc_offset = state.moe_tpc_offset;
+            if (state.moe_parts_cap != 0 && d.parts_hint == 0) {
+                d.parts_hint = state.moe_parts_cap;
+            }
+        }
         if (affine) {
             // six operands: activation (q, scale, block sum) then
             // weight (codes, scale, min), output last. Q4_K packs
@@ -6009,12 +6072,17 @@ static bool gaudi_compute_mul_mat(ggml::gaudi::launcher &             l,
                 // dispatcher honest)
                 return false;
             }
-            static std::atomic<uint32_t> wide_rot{ 0 };
-            const size_t                 x16_bytes = (size_t) k * n_tok * 2;
-            const size_t                 x16_alloc = (x16_bytes + 0xFFFFF) & ~(size_t) 0xFFFFF;
-            const uint64_t               x16_base  = l.scratch(2 * x16_alloc);
-            const bool                   use_hi    = (wide_rot.fetch_add(1, std::memory_order_relaxed) & 1u) != 0;
-            const uint64_t               x16_va    = x16_base == 0 ? 0 : x16_base + (use_hi ? x16_alloc : 0);
+            const size_t x16_bytes = (size_t) k * n_tok * 2;
+            const size_t x16_alloc = (x16_bytes + 0xFFFFF) & ~(size_t) 0xFFFFF;
+            uint64_t     x16_va    = 0;
+            if (moe_slice && state.moe_batch_scratch) {
+                x16_va = gaudi_launcher_claim_scratch(l, 0x204u, x16_alloc);
+            } else {
+                static std::atomic<uint32_t> wide_rot{ 0 };
+                const uint64_t               x16_base = l.scratch(2 * x16_alloc);
+                const bool                   use_hi   = (wide_rot.fetch_add(1, std::memory_order_relaxed) & 1u) != 0;
+                x16_va = x16_base == 0 ? 0 : x16_base + (use_hi ? x16_alloc : 0);
+            }
             if (x16_va == 0) {
                 return false;
             }
@@ -6058,12 +6126,17 @@ static bool gaudi_compute_mul_mat(ggml::gaudi::launcher &             l,
             if (x16_va == 0) {
                 wide_act = false;  // no scratch: fall back to upconvert
             } else {
+                const uint32_t tpc_off = moe_slice ? state.moe_tpc_offset : 0u;
+                const uint32_t p_cap   = moe_slice ? state.moe_parts_cap : 0u;
+                const uint32_t cast_off = tpc_off;
+                const uint32_t cast_cap = p_cap;
                 if (!desc_cast_wide_act(l, f16w ? "ggml_cast_f32_to_f16" : "ggml_cast_f32_to_bf16", x, x16_va, k,
-                                        n_tok)) {
+                                        n_tok, 0u, cast_off, cast_cap)) {
                     GGML_LOG_ERROR("ggml-gaudi: cast: launch failed\n");
                     return false;
                 }
-                return desc_gemv_wide_act(l, f16w ? "ggml_gemv_f16a" : "ggml_gemv_bf16a", x16_va, w, dst, k, n_tok, n);
+                return desc_gemv_wide_act(l, f16w ? "ggml_gemv_f16a" : "ggml_gemv_bf16a", x16_va, w, dst, k, n_tok, n,
+                                          tpc_off, p_cap);
             }
         }
         return desc_gemv_upconvert(l, w->type == GGML_TYPE_F16 ? "ggml_gemv_f16" : "ggml_gemv_bf16", x, w, dst, n);
@@ -6114,6 +6187,12 @@ static bool gaudi_compute_mul_mat(ggml::gaudi::launcher &             l,
     d.tensors[2] = gaudi_tensor_view(dst, l.device_fd());
     d.n_inputs   = 2;
     d.n_outputs  = 1;
+    if (moe_slice) {
+        d.tpc_offset = state.moe_tpc_offset;
+        if (state.moe_parts_cap != 0 && d.parts_hint == 0) {
+            d.parts_hint = state.moe_parts_cap;
+        }
+    }
 
     return l.launch(d) == 0;
 }
@@ -6218,15 +6297,22 @@ static bool moe_bf16_mme_chunk(ggml::gaudi::launcher &              l,
     if (one_va == 0) {
         return false;
     }
-    const uint32_t cast_sob32 =
-        (uint32_t) (smsync::sob_addr(0u, gaudi_mme_sob_cast(0)) & 0xFFFFFFFFull);
-    const uint32_t mme_sob32 =
-        (uint32_t) (smsync::sob_addr(gaudi2_qid_dcore(GAUDI2_QID_DCORE0_MME_0_0), gaudi_mme_sob_mme(0)) &
-                    0xFFFFFFFFull);
     const bool     merged = ops_knobs::instance().mme_in_pass() && gaudi_launcher_mme_in_pass_ready(l);
-    const uint64_t a_va   = l.scratch_slot(fp8::kScratchASlot, (size_t) k * (size_t) n_tok * 2u);
-    const uint64_t c_va   = l.scratch_slot(
-        fp8::kScratchCSlot, (size_t) (((n + 127u) / 128u) * 128u) * (size_t) n_tok * 2u);
+    mme_claim_slot slot{};
+    const bool     moe_batched = gaudi_launcher_moe_batch_active(l) && merged && gaudi_launcher_mme_claim_slot(l, &slot);
+    const uint32_t cast_sob32 =
+        (uint32_t) (smsync::sob_addr(0u, slot.cast_sob_id) & 0xFFFFFFFFull);
+    const uint32_t mme_sob32 =
+        (uint32_t) (smsync::sob_addr(gaudi2_qid_dcore(GAUDI2_QID_DCORE0_MME_0_0), slot.mme_sob_id) &
+                    0xFFFFFFFFull);
+    const uint64_t a_va   = moe_batched ?
+                                gaudi_launcher_claim_scratch(l, fp8::kScratchASlot, (size_t) k * (size_t) n_tok * 2u) :
+                                l.scratch_slot(fp8::kScratchASlot, (size_t) k * (size_t) n_tok * 2u);
+    const uint64_t c_va   = moe_batched ?
+                                gaudi_launcher_claim_scratch(l, fp8::kScratchCSlot,
+                                                             (size_t) (((n + 127u) / 128u) * 128u) * (size_t) n_tok * 2u) :
+                                l.scratch_slot(fp8::kScratchCSlot,
+                                               (size_t) (((n + 127u) / 128u) * 128u) * (size_t) n_tok * 2u);
     if (a_va == 0 || c_va == 0) {
         GGML_LOG_ERROR("ggml-gaudi: moe-id: bf16 mme chunk scratch unavailable\n");
         return false;
@@ -6237,6 +6323,10 @@ static bool moe_bf16_mme_chunk(ggml::gaudi::launcher &              l,
         d.index_space[0]    = (k + 127u) / 128u;
         d.index_space[1]    = n_tok;
         d.n_tok             = n_tok;
+        d.tpc_offset        = slot.tpc_offset;
+        if (slot.parts_cap != 0) {
+            d.parts_hint = slot.parts_cap;
+        }
         d.tensors[0]        = { x_va, { k, n_tok, 0, 0, 0 }, 4, {} };
         d.tensors[1]        = { a_va, { k, n_tok, 0, 0, 0 }, 2, {} };
         d.n_inputs          = 1;
@@ -6250,7 +6340,8 @@ static bool moe_bf16_mme_chunk(ggml::gaudi::launcher &              l,
         d.index_space[1]    = 1;
         d.n_inputs          = 4;
         d.n_outputs         = 1;
-        d.parts_hint        = fp8::kClaimParts;
+        d.parts_hint        = slot.parts_cap != 0 ? slot.parts_cap : fp8::kClaimParts;
+        d.tpc_offset        = slot.tpc_offset;
         d.n_tok             = n_tok;
         d.deps_declared     = declared;
         d.items_are_streams = true;
@@ -6262,15 +6353,17 @@ static bool moe_bf16_mme_chunk(ggml::gaudi::launcher &              l,
         return d;
     };
     if (merged) {
-        if (l.flush_pass() != 0) {
-            GGML_LOG_ERROR("ggml-gaudi: moe-id: bf16 mme chunk: pass flush before failed\n");
-            return false;
-        }
-        const uint64_t need = (uint64_t) l.batch_arena_op_bytes(fp8::kClaimParts) * 2u;
-        if (l.ensure_batch_arena(need) != 0) {
-            GGML_LOG_ERROR("ggml-gaudi: moe-id: bf16 mme chunk: arena reservation failed (need %llu B)\n",
-                           (unsigned long long) need);
-            return false;
+        if (!moe_batched) {
+            if (l.flush_pass() != 0) {
+                GGML_LOG_ERROR("ggml-gaudi: moe-id: bf16 mme chunk: pass flush before failed\n");
+                return false;
+            }
+            const uint64_t need = (uint64_t) l.batch_arena_op_bytes(fp8::kClaimParts) * 2u;
+            if (l.ensure_batch_arena(need) != 0) {
+                GGML_LOG_ERROR("ggml-gaudi: moe-id: bf16 mme chunk: arena reservation failed (need %llu B)\n",
+                               (unsigned long long) need);
+                return false;
+            }
         }
         if (!gaudi_launcher_mme_cast_signal(l, cast_sob32)) {
             GGML_LOG_ERROR("ggml-gaudi: moe-id: bf16 mme chunk: cast signal not armed\n");
@@ -6289,7 +6382,8 @@ static bool moe_bf16_mme_chunk(ggml::gaudi::launcher &              l,
             gaudi_raw_dispatch      raw{};
             std::string             err;
             if (!mme_prepare_fp16_abt(l, shape, ops, &raw, mme::desc_dtype::bf16_c_bf16, &err,
-                                      gaudi_launcher_mme_buffers_fenced(l), trace)) {
+                                      gaudi_launcher_mme_buffers_fenced(l), trace, 0x820, slot.cb_va,
+                                      slot.cb_slot_bytes, moe_batched)) {
                 gaudi_launcher_clear_pending_mme(l);
                 GGML_LOG_ERROR("ggml-gaudi: moe-id: bf16 mme chunk: prepare: %s\n",
                                err.empty() ? "(no reason)" : err.c_str());
@@ -6314,10 +6408,12 @@ static bool moe_bf16_mme_chunk(ggml::gaudi::launcher &              l,
                 return false;
             }
         }
-        if (l.flush_pass() != 0) {
-            gaudi_launcher_clear_pending_mme(l);
-            GGML_LOG_ERROR("ggml-gaudi: moe-id: bf16 mme chunk: pass flush after failed\n");
-            return false;
+        if (merged && !moe_batched) {
+            if (l.flush_pass() != 0) {
+                gaudi_launcher_clear_pending_mme(l);
+                GGML_LOG_ERROR("ggml-gaudi: moe-id: bf16 mme chunk: pass flush after failed\n");
+                return false;
+            }
         }
     } else {
         {
@@ -6425,6 +6521,13 @@ static bool gaudi_compute_mul_mat_id(ggml::gaudi::launcher &             l,
         dst->type != GGML_TYPE_F32 || !ggml_is_contiguous(dst)) {
         return false;
     }
+
+    // h1410: per-op host-path breakdown counters (always counted, timed under
+    // GGML_GAUDI_LAUNCH_TIMING).
+    timing &       moe_tm    = timing::get();
+    const uint64_t moe_pass0 = l.pass_count();
+    moe_tm.moe_ops++;
+    scoped_timing moe_op_meas(moe_tm.moe_op);
 
     // -- entry synchronize: nothing in flight before the host ids read --------
     {
@@ -6624,19 +6727,21 @@ static bool gaudi_compute_mul_mat_id(ggml::gaudi::launcher &             l,
         return false;
     }
 
-    size_t total = 0;
+    moe_tm.moe_chunks += chunks.size();
+    // h1410: all host-written control arrays (per-chunk gather/scatter indices,
+    // staged per-channel scales, bf16 ones) live in one contiguous control
+    // block at the head of the op's scratch, so the whole op is ONE h2d copy
+    // instead of two per chunk (a h2d copy costs ~11.5 us fixed). The
+    // device-written x/y planes follow.
+    size_t ctrl = 0;
     for (moe_chunk & ch : chunks) {
-        ch.x_off    = total;
-        total       = moe_align4k(total + static_cast<size_t>(K) * ch.c * sizeof(float));
-        ch.y_off    = total;
-        total       = moe_align4k(total + static_cast<size_t>(N) * ch.c * sizeof(float));
-        ch.idxg_off = total;
-        total       = moe_align4k(total + static_cast<size_t>(ch.c) * sizeof(int32_t));
-        ch.idxs_off = total;
-        total       = moe_align4k(total + static_cast<size_t>(ch.c) * sizeof(int64_t));
+        ch.idxg_off = ctrl;
+        ctrl        = moe_align4k(ctrl + static_cast<size_t>(ch.c) * sizeof(int32_t));
+        ch.idxs_off = ctrl;
+        ctrl        = moe_align4k(ctrl + static_cast<size_t>(ch.c) * sizeof(int64_t));
         if (ch.stage_ws) {
-            ch.ws_off = total;
-            total     = moe_align4k(total + static_cast<size_t>(N) * sizeof(float));
+            ch.ws_off = ctrl;
+            ctrl      = moe_align4k(ctrl + static_cast<size_t>(N) * sizeof(float));
         }
     }
     size_t ones_off  = 0;
@@ -6647,8 +6752,16 @@ static bool gaudi_compute_mul_mat_id(ggml::gaudi::launcher &             l,
         }
     }
     if (need_ones) {
-        ones_off = total;
-        total    = moe_align4k(total + static_cast<size_t>(N) * sizeof(float));
+        ones_off = ctrl;
+        ctrl     = moe_align4k(ctrl + static_cast<size_t>(N) * sizeof(float));
+    }
+    const size_t control_bytes = ctrl;
+    size_t       total         = ctrl;
+    for (moe_chunk & ch : chunks) {
+        ch.x_off = total;
+        total    = moe_align4k(total + static_cast<size_t>(K) * ch.c * sizeof(float));
+        ch.y_off = total;
+        total    = moe_align4k(total + static_cast<size_t>(N) * ch.c * sizeof(float));
     }
     uint64_t scratch_base = 0;
     if (total != 0) {
@@ -6659,22 +6772,23 @@ static bool gaudi_compute_mul_mat_id(ggml::gaudi::launcher &             l,
         }
     }
 
-    // -- host staging (ids indices, non-contiguous scales) + uploads ----------
+    // -- host staging (ids indices, non-contiguous scales) + ONE upload -------
+    {
+    scoped_timing moe_upload_meas(moe_tm.moe_upload);
     std::vector<int32_t> idx_g;
     std::vector<int64_t> idx_s;
     std::vector<float>   ws_stage;
+    std::vector<uint8_t> ctrl_host;
     try {
         idx_g.resize(static_cast<size_t>(n_used) * static_cast<size_t>(n_tok));
         idx_s.resize(static_cast<size_t>(n_used) * static_cast<size_t>(n_tok));
         if (sa_stage) {
             ws_stage.resize(static_cast<size_t>(N));
         }
+        ctrl_host.assign(control_bytes, 0);
     } catch (const std::exception &) {
         return false;
     }
-    // scratch_slot's handout generation: keep a distinct upload / launch
-    // range per chunk, so the dependency tracker sees the host writes'
-    // consumers through the same descriptor addresses.
     for (const moe_chunk & ch : chunks) {
         const auto & bucket = grp.by_expert[ch.expert];
         for (uint32_t i = 0; i < ch.c; ++i) {
@@ -6682,22 +6796,14 @@ static bool gaudi_compute_mul_mat_id(ggml::gaudi::launcher &             l,
             idx_g[i] = static_cast<int32_t>(moe::gather_column(r, b_rows));
             idx_s[i] = static_cast<int64_t>(moe::scatter_row(r, n_used));
         }
-        const uint64_t x_va    = scratch_base + ch.x_off;
-        const uint64_t idxg_va = scratch_base + ch.idxg_off;
-        const uint64_t idxs_va = scratch_base + ch.idxs_off;
-        GGML_UNUSED(x_va);
-        if (!gaudi_session_copy_h2d(fd, idxg_va, idx_g.data(), static_cast<size_t>(ch.c) * sizeof(int32_t)) ||
-            !gaudi_session_copy_h2d(fd, idxs_va, idx_s.data(), static_cast<size_t>(ch.c) * sizeof(int64_t))) {
-            GGML_LOG_ERROR("ggml-gaudi: moe-id: index upload failed (expert %u, %u columns)\n", ch.expert, ch.c);
-            return false;
-        }
+        std::memcpy(ctrl_host.data() + ch.idxg_off, idx_g.data(), static_cast<size_t>(ch.c) * sizeof(int32_t));
+        std::memcpy(ctrl_host.data() + ch.idxs_off, idx_s.data(), static_cast<size_t>(ch.c) * sizeof(int64_t));
         if (ch.stage_ws) {
             // [N, n_as] scale with a non-unit dim0 stride (scale_view): read
-            // this expert's N floats through their byte stride and upload a
-            // contiguous [N] vector.
-            const bool         sa_host = sa->buffer != nullptr && ggml_backend_buffer_is_host(sa->buffer);
-            const char *       base    = static_cast<const char *>(sa->data) + ch.expert * d_sa.nb1;
-            const size_t       span    = static_cast<size_t>(N - 1) * d_sa.nb0 + sizeof(float);
+            // this expert's N floats through their byte stride.
+            const bool           sa_host = sa->buffer != nullptr && ggml_backend_buffer_is_host(sa->buffer);
+            const char *         base    = static_cast<const char *>(sa->data) + ch.expert * d_sa.nb1;
+            const size_t         span    = static_cast<size_t>(N - 1) * d_sa.nb0 + sizeof(float);
             std::vector<uint8_t> raw;
             raw.resize(span);
             if (!moe_read_bytes(l, fd, sa_host, base, reinterpret_cast<uint64_t>(base), raw.data(), span)) {
@@ -6705,23 +6811,23 @@ static bool gaudi_compute_mul_mat_id(ggml::gaudi::launcher &             l,
                 return false;
             }
             for (int64_t n = 0; n < N; ++n) {
-                std::memcpy(&ws_stage[static_cast<size_t>(n)], raw.data() + static_cast<size_t>(n) * d_sa.nb0,
-                            sizeof(float));
-            }
-            if (!gaudi_session_copy_h2d(fd, scratch_base + ch.ws_off, ws_stage.data(),
-                                        static_cast<size_t>(N) * sizeof(float))) {
-                GGML_LOG_ERROR("ggml-gaudi: moe-id: scale upload failed (expert %u)\n", ch.expert);
-                return false;
+                std::memcpy(ctrl_host.data() + ch.ws_off + static_cast<size_t>(n) * sizeof(float),
+                            raw.data() + static_cast<size_t>(n) * d_sa.nb0, sizeof(float));
             }
         }
     }
     if (need_ones) {
-        std::vector<float> ones(static_cast<size_t>(N), 1.0f);
-        if (!gaudi_session_copy_h2d(fd, scratch_base + ones_off, ones.data(),
-                                    static_cast<size_t>(N) * sizeof(float))) {
-            GGML_LOG_ERROR("ggml-gaudi: moe-id: bf16 ones upload failed\n");
-            return false;
+        for (int64_t n = 0; n < N; ++n) {
+            const float one = 1.0f;
+            std::memcpy(ctrl_host.data() + ones_off + static_cast<size_t>(n) * sizeof(float), &one, sizeof(float));
         }
+    }
+    if (control_bytes != 0 &&
+        !gaudi_session_copy_h2d(fd, scratch_base, ctrl_host.data(), control_bytes)) {
+        GGML_LOG_ERROR("ggml-gaudi: moe-id: control upload failed (%zu B)\n", control_bytes);
+        return false;
+    }
+
     }
 
     // -- launches: gather -> per-expert dense route -> scatter ----------------
@@ -6732,8 +6838,228 @@ static bool gaudi_compute_mul_mat_id(ggml::gaudi::launcher &             l,
     }
     const uint32_t n_used_u = static_cast<uint32_t>(n_used);
     const uint32_t n_tok_u  = static_cast<uint32_t>(n_tok);
+
+    // h1410: ONE pass for the whole op. In batch mode every MME-bearing chunk
+    // queues its own record into the open pass (grouped into one 256-B
+    // scheduler program per record by the launcher's scal builder); the op's
+    // launches all ride it and the pass is closed once at the exit (or at a
+    // group boundary when the record/chunk caps require a mid-op flush).
+    const bool moe_batch = gaudi_launcher_moe_batch_begin(l);
+    auto       fits_claim16 = [&](uint32_t c) -> bool {
+        return as->type == GGML_TYPE_F16 && l.real_device() && ok.mme_mul_mat() && as_mme_weight_ok &&
+               (ok.mme_dt() == mme_dt_t::auto_ || ok.mme_dt() == mme_dt_t::fp16) &&
+               mme::fits_one_activation({ c, (uint32_t) N, (uint32_t) K }, mme::desc_dtype::fp16,
+                                        /*w_transposed=*/true) &&
+               mme::mme_weight_worth_it((uint32_t) N, (uint32_t) K, c);
+    };
+    auto chunk_claims_mme = [&](const moe_chunk & ch) -> bool {
+        if (is_f8) {
+            const bool tpc_gemv = ch.c == 1 && pv.tpc_plane_va != 0;
+            return !tpc_gemv;
+        }
+        if (as->type == GGML_TYPE_BF16) {
+            return ch.bf16_mme;
+        }
+        if (as->type == GGML_TYPE_F16) {
+            return fits_claim16(ch.c);
+        }
+        return false;
+    };
+    // Reserve the per-record claim scratch region (one region for the whole op,
+    // disjoint sub-ranges per record/tag) and the image-arena append for the
+    // first pass group. A refusal falls back to the shipped per-chunk path.
+    // Mixed MME / TPC chunks in one op keep the shipped per-chunk path: a
+    // grouped program assumes every chunk owns one record.
+    size_t n_mme_chunks = 0;
     for (const moe_chunk & ch : chunks) {
-        const uint32_t c       = ch.c;
+        if (chunk_claims_mme(ch)) {
+            n_mme_chunks++;
+        }
+    }
+    const bool mixed_routes = n_mme_chunks != 0 && n_mme_chunks != chunks.size();
+    bool       moe_batched  = moe_batch && !mixed_routes;
+    if (moe_batch && mixed_routes) {
+        gaudi_launcher_moe_batch_end(l);
+    } else if (moe_batched) {
+        // Range edges cover every dependency of a batched MoE op (each chunk
+        // has its own scratch/CB page and its TPC stages share one queue), so
+        // drop the conservative previous-op chain and let chunks overlap.
+        gaudi_launcher_moe_batch_set_drop_prevdep(l, true);
+    }
+    const uint32_t kMoeChunksPerPassMax = 16u;
+    if (moe_batched) {
+        // The scratch region is reused per pass (moe_group_reset), so it only
+        // needs the worst kMoeChunksPerPassMax chunks of this op.
+        std::vector<size_t> chunk_need;
+        try {
+            chunk_need.reserve(chunks.size());
+        } catch (const std::exception &) {
+            gaudi_launcher_moe_batch_end(l);
+            moe_batched = false;
+        }
+        for (const moe_chunk & ch : moe_batched ? chunks : std::vector<moe_chunk>{}) {
+            const uint32_t c     = ch.c;
+            auto           a4k   = [](size_t v) -> size_t { return (v + 4095u) & ~static_cast<size_t>(4095u); };
+            const size_t   x16_alloc = (static_cast<size_t>(K) * c * 2u + 0xFFFFFu) & ~static_cast<size_t>(0xFFFFFu);
+            // Over-reserve per chunk type (the claim predicates can differ
+            // from the planner in edge shapes): a missing range only turns
+            // into one extra rounded scratch region, never a zero VA.
+            size_t need = 0;
+            if (is_f8) {
+                need += a4k(static_cast<size_t>(K) * c);
+                need += a4k(static_cast<size_t>(((N + 127) / 128) * 128) * c * 2u);
+                need += a4k(256) + a4k(256);
+            } else if (as->type == GGML_TYPE_BF16 || as->type == GGML_TYPE_F16) {
+                need += a4k(static_cast<size_t>(K) * c * 2u);
+                need += a4k(static_cast<size_t>(((N + 127) / 128) * 128) * c * 2u);
+                const size_t c_elems = static_cast<size_t>(64 * ((N + 63) / 64)) * c;
+                need += a4k(c_elems * 2u) + a4k(c_elems * 4u);
+                need += a4k(x16_alloc);
+            } else if (is_quant) {
+                const size_t xq = static_cast<size_t>(K) * c;
+                const size_t xd = static_cast<size_t>(K / 32) * c * 4u;
+                need += a4k(xq) + a4k(xd) +
+                        ((as->type == GGML_TYPE_Q4_K || as->type == GGML_TYPE_Q5_K) ? a4k(xd) : 0u);
+            }
+            chunk_need.push_back(need);
+        }
+        if (moe_batched) {
+            std::sort(chunk_need.begin(), chunk_need.end(), std::greater<size_t>());
+            size_t claim_need = 0;
+            for (size_t i = 0; i < chunk_need.size() && i < kMoeChunksPerPassMax; i++) {
+                claim_need += chunk_need[i];
+            }
+            if (!gaudi_launcher_moe_scratch_reserve(l, claim_need != 0 ? claim_need : 4096u)) {
+                gaudi_launcher_moe_batch_end(l);
+                moe_batched = false;
+            } else {
+                state.moe_batch_scratch = true;
+            }
+        }
+    }
+    const uint64_t arena_per_chunk = (uint64_t) l.batch_arena_op_bytes(24) * 6u;
+    const uint32_t kMoeGroupMax     = 12u;  // mirrors hlthunk_launcher::kMoeBatchMaxRecords
+    if (moe_batched && arena_per_chunk != 0) {
+        const uint64_t need = (uint64_t) std::min<size_t>(chunks.size(), kMoeGroupMax) * arena_per_chunk;
+        if (l.ensure_batch_arena(need) != 0) {
+            gaudi_launcher_moe_batch_end(l);
+            moe_batched = false;
+        }
+    }
+    // Conservative per-chunk TPC partition-chunk estimates for the batch's
+    // 256-chunk soft cap (over-estimating only flushes a boundary earlier).
+    auto est_parts = [](uint32_t items, uint32_t cols, bool streams, bool is_gemv, uint32_t hint) -> uint32_t {
+        uint32_t parts = hint != 0 ? hint : (cols > 1 ? 24u : 16u);
+        if (parts > 24u) {
+            parts = 24u;
+        }
+        if (parts > items) {
+            parts = items;
+        }
+        if (parts == 0) {
+            parts = 1;
+        }
+        if (!streams && !is_gemv && cols <= 1) {
+            const uint32_t fit = items / 8u;
+            if (fit < parts) {
+                parts = fit > 0 ? fit : 1u;
+            }
+        }
+        return parts;
+    };
+    auto chunk_est_chunks = [&](const moe_chunk & ch) -> uint32_t {
+        const uint32_t c = ch.c;
+        uint32_t       n = 0;
+        n += est_parts(static_cast<uint32_t>((K + 63) / 64), c, false, false, 0);            // gather
+        n += est_parts(static_cast<uint32_t>((N + 63) / 64), c, false, false, 0);            // scatter
+        if (is_f8 && chunk_claims_mme(ch)) {
+            n += est_parts(64u, 1, true, false, fp8::kClaimParts);                          // amax
+            n += est_parts(static_cast<uint32_t>(((K + 255) / 256) * c), 1, true, false,
+                           fp8::kClaimParts);                                               // quant
+            n += est_parts(static_cast<uint32_t>((N + 127) / 128), 1, true, false, fp8::kClaimParts);
+        } else if (as->type == GGML_TYPE_BF16 && ch.bf16_mme) {
+            n += est_parts(static_cast<uint32_t>((K + 127) / 128), c, false, false, 0);     // cast
+            n += est_parts(static_cast<uint32_t>((N + 127) / 128), 1, true, false, fp8::kClaimParts);
+        } else if (as->type == GGML_TYPE_F16 && fits_claim16(c)) {
+            n += 1u;  // cast parts_hint 1
+            n += 1u;  // widen parts_hint 1
+            n += 1u;  // trim parts_hint 1
+        } else if (is_quant) {
+            const bool     q4v = as->type == GGML_TYPE_Q4_0;
+            const uint32_t nb  = static_cast<uint32_t>(K / 32);
+            n += est_parts((nb + 7u) / 8u, c, false, false, 0);                             // quantize
+            const uint32_t nrb = static_cast<uint32_t>(((N + 255) / 256));
+            if (q4v && c >= 4 && nrb == 1) {
+                n += est_parts((c + 3u) / 4u, 1, false, true, 0);
+            } else {
+                n += est_parts(nrb, c, false, true, 0);                                      // gemv
+            }
+        } else if (as->type == GGML_TYPE_F16 || as->type == GGML_TYPE_BF16) {
+            n += est_parts(static_cast<uint32_t>((K + 127) / 128), c, false, false, 0);     // cast
+            n += est_parts(static_cast<uint32_t>(N), 0, false, true, 0);                    // gemv
+        } else {
+            n += 24u;
+        }
+        return n > 0 ? n : 1u;
+    };
+    uint32_t mme_records_in_pass = 0;
+    uint32_t moe_chunks_in_pass  = 0;
+    for (size_t ci = 0; ci < chunks.size(); ++ci) {
+        const moe_chunk & ch          = chunks[ci];
+        const uint32_t    c           = ch.c;
+        const uint32_t    left_before = moe_batched ? gaudi_launcher_pass_chunks_left(l) : 0u;
+        if (moe_batched) {
+            gaudi_launcher_moe_chunk_begin(l);
+        }
+        // h1410: a TPC-route chunk of a batched multi-chunk op gets a disjoint
+        // TPC subset (rotated offset + partition cap) so the op's chunks run in
+        // parallel across TPCs instead of serializing on TPC 0..parts-1. The
+        // subset size is the chunk gemv's own partition count capped to
+        // floor(24 / chunks); a single-chunk op (or an MME chunk) is unchanged.
+        uint32_t chunk_tpc_offset = 0;
+        uint32_t chunk_parts_cap  = 0;
+        if (moe_batched) {
+            if (chunk_claims_mme(ch)) {
+                // An MME chunk TPC stages share ONE TPC queue: same-queue FIFO
+                // orders gather -> amax/cast -> quant -> epilogue/widen ->
+                // scatter with no wait chunks, and each record program fits
+                // (5 TPC lists + 1 MME + its LBWs <= 256 B). Decode (one
+                // column) folds its waits already, so a 6-TPC subset keeps the
+                // epilogue fan-out parallel; prefill uses one TPC per chunk.
+                // Every MME chunk TPC stage runs on ONE TPC for both decode
+                // and prefill: same-queue FIFO orders the whole chunk with no
+                // cross-queue wait chunks, and chunks occupy disjoint TPCs.
+                chunk_parts_cap  = 1;
+                chunk_tpc_offset = as->type == GGML_TYPE_F16 ? 0u : (uint32_t) (ci % 24u);
+            } else if (chunks.size() > 1) {
+                uint32_t def_parts = 16u;
+                if (is_f8) {
+                    def_parts = std::min<uint32_t>(24u, fp8::tpc_padded_rows((uint32_t) N) / 256u);
+                } else if (is_quant) {
+                    const bool     q4v = as->type == GGML_TYPE_Q4_0;
+                    const uint32_t nrb = static_cast<uint32_t>((N + 255) / 256);
+                    if (q4v && c >= 4 && nrb == 1) {
+                        def_parts = est_parts((c + 3u) / 4u, 1u, false, true, 0);
+                    } else {
+                        def_parts = est_parts(nrb, c, false, true, 0);
+                    }
+                } else if (as->type == GGML_TYPE_F16 || as->type == GGML_TYPE_BF16) {
+                    def_parts = est_parts((uint32_t) N, 0u, false, true, 0);
+                } else {
+                    def_parts = est_parts((uint32_t) N, c, false, true, 0);
+                }
+                const uint32_t max_per = std::max<uint32_t>(1u, 24u / (uint32_t) chunks.size());
+                const uint32_t p_eff   = std::max<uint32_t>(1u, std::min(def_parts, max_per));
+                chunk_parts_cap  = p_eff;
+                chunk_tpc_offset = (uint32_t) (((uint64_t) ci * p_eff) % 24u);
+            }
+        }
+        state.moe_tpc_offset     = chunk_tpc_offset;
+        state.moe_parts_cap      = chunk_parts_cap;
+        state.moe_rotate_gemv_only = false;
+        if (moe_batched) {
+            gaudi_launcher_moe_chunk_place(l, chunk_tpc_offset, chunk_parts_cap);
+        }
         const uint64_t x_va    = scratch_base + ch.x_off;
         const uint64_t y_va    = scratch_base + ch.y_off;
         const uint64_t idxg_va = scratch_base + ch.idxg_off;
@@ -6754,7 +7080,17 @@ static bool gaudi_compute_mul_mat_id(ggml::gaudi::launcher &             l,
             d.tensors[2] = { x_va, { (uint32_t) K, c, 0, 0, 0 }, 4, {} };
             d.n_inputs   = 2;
             d.n_outputs  = 1;
-            if (l.launch(d) != 0) {
+            d.tpc_offset = chunk_tpc_offset;
+            if (chunk_parts_cap != 0) {
+                d.parts_hint = chunk_parts_cap;
+            }
+            bool gather_ok = false;
+            {
+                scoped_timing meas(moe_tm.moe_gather);
+                gather_ok = l.launch(d) == 0;
+            }
+            moe_tm.moe_gather_n++;
+            if (!gather_ok) {
                 GGML_LOG_ERROR("ggml-gaudi: moe-id: gather launch failed (expert %u)\n", ch.expert);
                 return false;
             }
@@ -6791,7 +7127,12 @@ static bool gaudi_compute_mul_mat_id(ggml::gaudi::launcher &             l,
             }
             fo.dyn          = (sb == nullptr);
             fo.xs_tensor_va = fo.dyn ? 0 : sb_va + moe::scale_b_offset(d_sb, ch.expert);
-            if (!fp8_mul_mat_core(l, fo)) {
+            bool fp8_ok = false;
+            {
+                scoped_timing meas(moe_tm.moe_route);
+                fp8_ok = fp8_mul_mat_core(l, fo);
+            }
+            if (!fp8_ok) {
                 GGML_LOG_ERROR("ggml-gaudi: moe-id: fp8 expert %u chunk failed\n", ch.expert);
                 return false;
             }
@@ -6856,6 +7197,8 @@ static bool gaudi_compute_mul_mat_id(ggml::gaudi::launcher &             l,
             d_t.src[1]      = &x_t;
             std::snprintf(d_t.name, sizeof(d_t.name), "moeid.out");
             bool route_ok = false;
+            {
+            scoped_timing moe_route_meas(moe_tm.moe_route);
             if (as->type == GGML_TYPE_BF16 && ch.bf16_mme) {
                 // h1407: BF16 chunk on the bf16/bf16 -> bf16 MME arm (full range)
                 route_ok = moe_bf16_mme_chunk(l, state, (uint32_t) N, (uint32_t) K, c, x_va,
@@ -6871,16 +7214,24 @@ static bool gaudi_compute_mul_mat_id(ggml::gaudi::launcher &             l,
                 const bool wide = l.real_device() && ok.wide_act();
                 bool       done = false;
                 if (wide) {
-                    static std::atomic<uint32_t> moe_wide_rot{ 0 };
                     const size_t x16_bytes = static_cast<size_t>(K) * 2u;
                     const size_t x16_alloc = (x16_bytes + 0xFFFFF) & ~static_cast<size_t>(0xFFFFF);
-                    const uint64_t x16_base = l.scratch(2 * x16_alloc);
-                    const bool     use_hi = (moe_wide_rot.fetch_add(1, std::memory_order_relaxed) & 1u) != 0;
-                    const uint64_t x16_va = x16_base == 0 ? 0 : x16_base + (use_hi ? x16_alloc : 0);
+                    uint64_t     x16_va    = 0;
+                    if (state.moe_batch_scratch) {
+                        x16_va = gaudi_launcher_claim_scratch(l, 0x204u, x16_alloc);
+                    } else {
+                        static std::atomic<uint32_t> moe_wide_rot{ 0 };
+                        const uint64_t x16_base = l.scratch(2 * x16_alloc);
+                        const bool     use_hi = (moe_wide_rot.fetch_add(1, std::memory_order_relaxed) & 1u) != 0;
+                        x16_va = x16_base == 0 ? 0 : x16_base + (use_hi ? x16_alloc : 0);
+                    }
+                    const uint32_t bf_cast_off = chunk_tpc_offset;
+                    const uint32_t bf_cast_cap = chunk_parts_cap;
                     if (x16_va != 0 &&
-                        desc_cast_wide_act(l, "ggml_cast_f32_to_bf16", &x_t, x16_va, (uint32_t) K, 1u)) {
+                        desc_cast_wide_act(l, "ggml_cast_f32_to_bf16", &x_t, x16_va, (uint32_t) K, 1u, 0u,
+                                           bf_cast_off, bf_cast_cap)) {
                         done = desc_gemv_wide_act(l, "ggml_gemv_bf16a", x16_va, &w_t, &d_t, (uint32_t) K, 1u,
-                                                  (uint32_t) N);
+                                                  (uint32_t) N, chunk_tpc_offset, chunk_parts_cap);
                     }
                 }
                 if (!wide || !done) {
@@ -6890,6 +7241,7 @@ static bool gaudi_compute_mul_mat_id(ggml::gaudi::launcher &             l,
                 }
             } else {
                 route_ok = gaudi_compute_mul_mat(l, &d_t, state, /*moe_slice=*/true);
+            }
             }
             if (!route_ok) {
                 GGML_LOG_ERROR("ggml-gaudi: moe-id: expert %u dense route failed (type %s, c %u)\n", ch.expert,
@@ -6908,12 +7260,70 @@ static bool gaudi_compute_mul_mat_id(ggml::gaudi::launcher &             l,
             d.tensors[2]        = { dst_va, { (uint32_t) N, n_used_u * n_tok_u, 0, 0, 0 }, 4, {} };
             d.n_inputs          = 2;
             d.n_outputs         = 1;
-            if (l.launch(d) != 0) {
+            d.tpc_offset = chunk_tpc_offset;
+            if (chunk_parts_cap != 0) {
+                d.parts_hint = chunk_parts_cap;
+            }
+            bool scatter_ok = false;
+            {
+                scoped_timing meas(moe_tm.moe_scatter);
+                scatter_ok = l.launch(d) == 0;
+            }
+            moe_tm.moe_scatter_n++;
+            if (!scatter_ok) {
                 GGML_LOG_ERROR("ggml-gaudi: moe-id: scatter launch failed (expert %u)\n", ch.expert);
                 return false;
             }
         }
+        if (moe_batched) {
+            if (chunk_claims_mme(ch)) {
+                mme_records_in_pass++;
+            }
+            moe_chunks_in_pass++;
+            if (ci + 1 < chunks.size()) {
+                const uint32_t left     = gaudi_launcher_pass_chunks_left(l);
+                const uint32_t used_now = left_before > left ? left_before - left : 0u;
+                uint32_t       next_est = chunk_est_chunks(chunks[ci + 1]);
+                if (used_now > next_est) {
+                    next_est = used_now;  // wait chunks push a chunk past the partition estimate
+                }
+                next_est += 32u;          // headroom for a larger next chunk / its wait chunks
+                if (mme_records_in_pass >= kMoeGroupMax || moe_chunks_in_pass >= kMoeChunksPerPassMax ||
+                    left < next_est) {
+                    if (l.flush_pass() != 0) {
+                        gaudi_launcher_moe_batch_end(l);
+                        GGML_LOG_ERROR("ggml-gaudi: moe-id: batch boundary flush failed\n");
+                        return false;
+                    }
+                    // Drain the submitted group before the next group reuses the
+                    // per-record CB pages and scratch sub-ranges (the CB images
+                    // are host-published at prepare time, so they must not be
+                    // overwritten while the previous pass is in flight).
+                    if (l.synchronize() != 0) {
+                        gaudi_launcher_moe_batch_end(l);
+                        GGML_LOG_ERROR("ggml-gaudi: moe-id: batch group drain failed\n");
+                        return false;
+                    }
+                    mme_records_in_pass = 0;
+                    moe_chunks_in_pass  = 0;
+                    gaudi_launcher_moe_group_reset(l);
+                    if (arena_per_chunk != 0) {
+                        const uint64_t need =
+                            (uint64_t) std::min<size_t>(chunks.size() - ci - 1, kMoeGroupMax) * arena_per_chunk;
+                        if (l.ensure_batch_arena(need) != 0) {
+                            gaudi_launcher_moe_batch_end(l);
+                            GGML_LOG_ERROR("ggml-gaudi: moe-id: batch arena reservation failed\n");
+                            return false;
+                        }
+                    }
+                }
+            }
+        }
     }
+    state.moe_tpc_offset      = 0;
+    state.moe_parts_cap       = 0;
+    state.moe_batch_scratch   = false;
+    state.moe_rotate_gemv_only = false;
 
     // -- exit synchronize: our launches must retire before the host zeroes
     //    skipped slots (same cache lines) and before the next op reuses the
@@ -6921,12 +7331,19 @@ static bool gaudi_compute_mul_mat_id(ggml::gaudi::launcher &             l,
     {
         scoped_timing meas(timing::get().moe_sync);
         if (l.synchronize() != 0) {
+            if (moe_batched) {
+                gaudi_launcher_moe_batch_end(l);
+            }
             return false;
         }
+    }
+    if (moe_batched) {
+        gaudi_launcher_moe_batch_end(l);
     }
 
     // -- skipped slots (id == -1) are zero ------------------------------------
     if (!grp.skipped.empty()) {
+        scoped_timing moe_zero_meas(moe_tm.moe_zero);
         const bool dst_host = dst->buffer != nullptr && ggml_backend_buffer_is_host(dst->buffer);
         const size_t rows   = static_cast<size_t>(n_used) * static_cast<size_t>(n_tok);
         if (grp.skipped.size() == rows) {
@@ -6956,6 +7373,7 @@ static bool gaudi_compute_mul_mat_id(ggml::gaudi::launcher &             l,
         }
     }
 
+    moe_tm.moe_passes += (size_t) (l.pass_count() - moe_pass0);
     if (trace) {
         GGML_LOG_INFO("ggml-gaudi: moe-id: MUL_MAT_ID %s engaged (type %s%s, n_used %lld, n_tok %lld, n_expert "
                       "%lld, chunks %zu, skipped %zu)\n",

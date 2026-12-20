@@ -234,6 +234,281 @@ bool scal_tpc_pass_build(const scal_pass_chunk * chunks, size_t n, const scal_pa
     // the per-record disjoint two-strip program is 264 B and refuses (fallback:
     // gaudi_launcher_strip_per_pass_flush in gaudi-launch.h). The TPC-only path
     // never reaches this block, so its bytes are unchanged.
+    // ---- h1410: grouped multi-program MME pass (one program per record) ----
+    // A MUL_MAT_ID op batches its per-expert MME chunks into ONE pass: each
+    // record owns a contiguous slice of the pass TPC chunk list
+    // [prog_first, prog_last) and gets its own self-contained 256-B scheduler
+    // program (its own disjoint SOB pair + monitor id bank, so programs may be
+    // queued back-to-back without a barrier between them). The legacy K=1 and
+    // K=2 strip paths (prog_last == 0) keep the single-program code below byte
+    // for byte.
+    if (!o.mmes.empty() && o.mmes.size() > 1 && o.mmes[0].prog_last > o.mmes[0].prog_first) {
+        const uint32_t k_mme = (uint32_t) o.mmes.size();
+        if (k_mme > SCAL_PASS_MAX_PROGRAMS) {
+            return refusef(err, "grouped mme pass: %u records exceed the %u-program cap", k_mme,
+                           SCAL_PASS_MAX_PROGRAMS);
+        }
+        if (o.rounding != scal_pass_rounding::split) {
+            return refuse(err, "grouped mme pass supports the split rounding only");
+        }
+        const scal_pass_bracket bracket =
+            o.bracket != scal_pass_bracket::none
+                ? o.bracket
+                : (o.barrier_bracket ? scal_pass_bracket::dispatch : scal_pass_bracket::none);
+        if (bracket == scal_pass_bracket::dispatch) {
+            return refuse(err, "grouped mme pass does not support the per-dispatch bracket (use none or launch)");
+        }
+        const bool     launch_bracket = bracket == scal_pass_bracket::launch;
+        const uint32_t launch_extra_bytes =
+            launch_bracket ? (SCAL_PASS_ALLOC_BARRIER_BYTES + SCAL_PASS_MME_DISPATCH_BARRIER_BYTES) : 0u;
+        const uint32_t tpc_update_bytes = o.skip_recipe_base_update ? 0u : SCAL_PASS_UPDATE_BYTES;
+
+        uint32_t prev_last = 0;
+        for (uint32_t r = 0; r < k_mme; r++) {
+            const scal_pass_mme & m = o.mmes[r];
+            if (m.static_chunks != 2 || m.cb_size == 0 || m.recipe_base_va == 0 || m.recipe_base_index > 7) {
+                return refusef(err, "grouped mme list %u: incomplete dispatch", r);
+            }
+            if (m.prog_first != prev_last || m.prog_last <= m.prog_first || m.prog_last > n) {
+                return refusef(err, "grouped mme list %u: chunk range [%u,%u) is not contiguous (prev %u, n %zu)",
+                               r, m.prog_first, m.prog_last, prev_last, n);
+            }
+            if (m.after_chunks < m.prog_first || m.after_chunks >= m.prog_last) {
+                return refusef(err, "grouped mme list %u: anchor %u is outside its range [%u,%u)", r,
+                               m.after_chunks, m.prog_first, m.prog_last);
+            }
+            if (m.n_reset > scal_pass_mme::mme_max_lbw || m.n_arm > scal_pass_mme::mme_max_lbw ||
+                m.n_mon > scal_pass_mme::mme_max_mon) {
+                return refusef(err, "grouped mme list %u: too many LBW writes/monitors", r);
+            }
+            if ((m.mme_req & ~GAUDI_MME_REQ_KNOWN_MASK) != 0) {
+                return refusef(err, "grouped mme list %u: unknown requirement bits 0x%x", r, m.mme_req);
+            }
+            if ((m.mme_req & GAUDI_MME_REQ_CUMULATIVE) != 0) {
+                return refuse(err, "grouped mme pass does not support the cumulative chain");
+            }
+            prev_last = m.prog_last;
+        }
+        if (prev_last != n) {
+            return refusef(err, "grouped mme pass: programs cover %u of %zu chunks", prev_last, n);
+        }
+
+        uint32_t area_used = 0, prog_used = 0, list_total = 0, desc_total = 0, max_prog = 0;
+        for (uint32_t r = 0; r < k_mme; r++) {
+            const scal_pass_mme & m   = o.mmes[r];
+            const uint32_t        lo  = m.prog_first;
+            const uint32_t        hi  = m.prog_last;
+            const uint32_t        n_p = hi - lo;
+            const uint32_t        anchor_local = m.after_chunks - lo;
+            std::vector<uint32_t> list_of(n_p);
+            uint32_t              nl = 0, mask = 0;
+            for (uint32_t i = 0; i < n_p; i++) {
+                const uint32_t idx  = lo + i;
+                const uint32_t bit  = 1u << tpc[idx];
+                const bool     anch = i != 0 && i == anchor_local;
+                if (i != 0 && ((mask & bit) != 0 || anch)) {
+                    nl++;
+                    mask = 0;
+                }
+                list_of[i] = nl;
+                mask |= bit;
+            }
+            const uint32_t n_lists_p    = n_p == 0 ? 0 : list_of[n_p - 1] + 1;
+            const uint32_t anchor_list  = anchor_local < n_p ? list_of[anchor_local] : n_lists_p;
+            const uint64_t lbw_bytes    = (uint64_t) (m.n_reset + m.n_arm) * SCAL_PASS_LBW_WRITE_BYTES;
+            const uint64_t prog_bytes_p = (uint64_t) SCAL_PASS_MME_UPDATE_BYTES + (uint64_t) tpc_update_bytes +
+                                          (uint64_t) SCAL_PASS_NOP_BYTES + (uint64_t) launch_extra_bytes + lbw_bytes +
+                                          (uint64_t) SCAL_PASS_DISPATCH_BYTES * (uint64_t) (n_lists_p + 1);
+            if (prog_bytes_p > SCAL_PASS_PROGRAM_LIMIT) {
+                return refusef(err,
+                               "grouped mme list %u: %u TPC lists + 1 MME + %u LBW -> program %llu B exceeds the %u-B "
+                               "chunk", r, n_lists_p, m.n_reset + m.n_arm, (unsigned long long) prog_bytes_p,
+                               SCAL_PASS_PROGRAM_LIMIT);
+            }
+            const uint64_t area_p = (uint64_t) n_lists_p * SCAL_PASS_LIST_PAIR_BYTES + SCAL_PASS_MME_PAIR_BYTES;
+            if (area_used + area_p > list_area_bytes) {
+                return refusef(err, "grouped mme list %u: needs %llu B of list area (have %u B)", r,
+                               (unsigned long long) (area_used + area_p), list_area_bytes);
+            }
+            if (prog_used + prog_bytes_p > program_capacity) {
+                return refusef(err, "grouped mme pass: program %u does not fit the %u-B buffer", r, program_capacity);
+            }
+
+            // Build this program TPC lists and MME pair.
+            const uint32_t area_off = area_used;
+            for (uint32_t l = 0; l < n_lists_p; l++) {
+                uint8_t * dyn  = list_area + (size_t) area_off + (size_t) l * SCAL_PASS_LIST_PAIR_BYTES;
+                uint8_t * stat = dyn + STATIC_COMPUTE_ECB_LIST_BUFF_SIZE;
+                if (ecb::build_dynamic_ecb_list_2chunk(dyn, SCAL_PASS_LIST_PAIR_BYTES) == 0) {
+                    return refusef(err, "grouped mme list %u: dynamic list %u build failed", r, l);
+                }
+                ecb::static_desc descs[kMaxDescsPerList];
+                uint32_t         nd = 0;
+                for (uint32_t i = 0; i < n_p; i++) {
+                    if (list_of[i] != l) {
+                        continue;
+                    }
+                    if (nd == kMaxDescsPerList) {
+                        return refusef(err, "grouped mme list %u: list %u exceeds %u descriptors", r, l,
+                                       kMaxDescsPerList);
+                    }
+                    const uint32_t idx = lo + i;
+                    descs[nd++]        = ecb::static_desc{ chunks[idx].cb_size, kRecipeIndex, off[idx], tpc[idx] };
+                }
+                const uint32_t stat_bytes =
+                    o.list_end == scal_pass_list_end::switch_cq
+                        ? ecb::build_static_ecb_list_2chunk(stat, STATIC_COMPUTE_ECB_LIST_BUFF_SIZE, descs, nd,
+                                                            ecb::kStaticDescV2Fw)
+                        : ecb::build_static_ecb_list_2chunk_padend(stat, STATIC_COMPUTE_ECB_LIST_BUFF_SIZE, descs, nd,
+                                                                   ecb::kStaticDescV2Fw);
+                if (stat_bytes == 0) {
+                    return refusef(err, "grouped mme list %u: static list %u build failed", r, l);
+                }
+                desc_total += nd;
+            }
+            uint8_t * mme_pair = list_area + (size_t) area_off + (size_t) n_lists_p * SCAL_PASS_LIST_PAIR_BYTES;
+            if (ecb::build_dynamic_ecb_list_2chunk(mme_pair, SCAL_PASS_MME_PAIR_BYTES) == 0 ||
+                ecb::build_static_pair_2chunk(mme_pair + STATIC_COMPUTE_ECB_LIST_BUFF_SIZE,
+                                              SCAL_PASS_MME_PAIR_BYTES - STATIC_COMPUTE_ECB_LIST_BUFF_SIZE, m.cb_size,
+                                              m.recipe_base_index, m.cb_va_offset, ecb::kStaticDescV2Fw) == 0) {
+                return refusef(err, "grouped mme list %u: MME list pair build failed", r);
+            }
+
+            // Emit the program.
+            uint8_t * prog = program + prog_used;
+            uint32_t  w    = 0;
+            {
+                const uint64_t base     = m.recipe_base_va;
+                const uint64_t addrs[2] = { base, base };
+                const uint8_t  idx[2]   = { (uint8_t) m.recipe_base_index, (uint8_t) RECIPE_IDX_DYNAMIC };
+                const uint8_t  grp[1]   = { (uint8_t) SCHED_GROUP_MME_COMPUTE };
+                if (sched_write_update_recipe_base(prog + w, addrs, idx, 2, 1, grp) != SCAL_PASS_MME_UPDATE_BYTES) {
+                    return refusef(err, "grouped mme list %u: MME recipe-base update build failed", r);
+                }
+                w += SCAL_PASS_MME_UPDATE_BYTES;
+            }
+            if (!o.skip_recipe_base_update) {
+                const uint64_t base   = o.recipe_base_va;
+                const uint8_t  idx[1] = { (uint8_t) kRecipeIndex };
+                const uint8_t  grp[1] = { (uint8_t) SCHED_GROUP_TPC_COMPUTE };
+                if (sched_write_update_recipe_base(prog + w, &base, idx, 1, 1, grp) != SCAL_PASS_UPDATE_BYTES) {
+                    return refusef(err, "grouped mme list %u: TPC recipe-base update build failed", r);
+                }
+                w += SCAL_PASS_UPDATE_BYTES;
+            }
+            {
+                const uint32_t nop = sched_nop_word(1);
+                const uint32_t z   = 0;
+                std::memcpy(prog + w, &nop, 4);
+                std::memcpy(prog + w + 4, &z, 4);
+                w += SCAL_PASS_NOP_BYTES;
+            }
+            if (launch_bracket) {
+                ecb::alloc_barrier ab{};
+                ab.comp_group_index      = 0;
+                ab.target_value          = SCAL_PASS_MME_BARRIER_TARGET;
+                ab.rel_so_set            = 1;
+                ab.allocate_so_set       = 1;
+                ab.num_engine_group_type = 2;
+                ab.engine_group_type[0]  = (uint8_t) SCHED_GROUP_MME_COMPUTE;
+                ab.engine_group_type[1]  = (uint8_t) SCHED_GROUP_TPC_COMPUTE;
+                ab.degrade_mcid_count    = 1;
+                ab.discard_mcid_count    = 0;
+                if (ecb::build_alloc_barrier_v2(prog + w, program_capacity - (prog_used + w), ab) !=
+                    SCAL_PASS_ALLOC_BARRIER_BYTES) {
+                    return refuse(err, "grouped mme: alloc barrier build failed");
+                }
+                w += SCAL_PASS_ALLOC_BARRIER_BYTES;
+            }
+            for (uint32_t i = 0; i < m.n_reset; i++) {
+                const uint32_t nb = ecb::sched_write_lbw(prog + w, program_capacity - (prog_used + w), m.reset[i].addr,
+                                                         m.reset[i].val);
+                if (nb != SCAL_PASS_LBW_WRITE_BYTES) {
+                    return refuse(err, "grouped mme: object-reset LBW build failed");
+                }
+                w += nb;
+            }
+            for (uint32_t i = 0; i < m.n_arm; i++) {
+                const uint32_t nb =
+                    ecb::sched_write_lbw(prog + w, program_capacity - (prog_used + w), m.arm[i].addr, m.arm[i].val);
+                if (nb != SCAL_PASS_LBW_WRITE_BYTES) {
+                    return refuse(err, "grouped mme: monitor re-arm LBW build failed");
+                }
+                w += nb;
+            }
+            const uint32_t mme_dyn_core =
+                list_area_core_addr + area_off + n_lists_p * SCAL_PASS_LIST_PAIR_BYTES;
+            auto emit_mme_dispatch = [&]() -> void {
+                uint32_t * dw = reinterpret_cast<uint32_t *>(prog + w);
+                dw[0] = sched_dispatch_ecb_list_word0(SCHED_GROUP_MME_COMPUTE, true, true, 0, false);
+                dw[1] = sched_dispatch_ecb_list_word1(STATIC_COMPUTE_ECB_LIST_BUFF_SIZE,
+                                                      m.eng_offset_chunks * STATIC_COMPUTE_ECB_LIST_BUFF_SIZE);
+                dw[2] = sched_dispatch_ecb_list_word2_hi24(mme_dyn_core);
+                w += SCAL_PASS_DISPATCH_BYTES;
+            };
+            for (uint32_t l = 0; l < n_lists_p; l++) {
+                if (anchor_list == l) {
+                    emit_mme_dispatch();
+                }
+                const uint32_t dyn_core = list_area_core_addr + area_off + l * SCAL_PASS_LIST_PAIR_BYTES;
+                uint32_t *     dw       = reinterpret_cast<uint32_t *>(prog + w);
+                dw[0] = sched_dispatch_ecb_list_word0(SCHED_GROUP_TPC_COMPUTE, true, true, 0, false);
+                dw[1] = sched_dispatch_ecb_list_word1(STATIC_COMPUTE_ECB_LIST_BUFF_SIZE, 0);
+                dw[2] = sched_dispatch_ecb_list_word2_hi24(dyn_core);
+                w += SCAL_PASS_DISPATCH_BYTES;
+            }
+            if (anchor_list == n_lists_p) {
+                emit_mme_dispatch();
+            }
+            if (launch_bracket) {
+                ecb::dispatch_barrier db{};
+                db.watchdog              = 0;
+                db.num_engine_group_type = 2;
+                db.engine_group_type[0]  = (uint8_t) SCHED_GROUP_MME_COMPUTE;
+                db.engine_group_type[1]  = (uint8_t) SCHED_GROUP_TPC_COMPUTE;
+                if (ecb::build_dispatch_barrier(prog + w, program_capacity - (prog_used + w), db) !=
+                    SCAL_PASS_MME_DISPATCH_BARRIER_BYTES) {
+                    return refuse(err, "grouped mme: dispatch barrier build failed");
+                }
+                w += SCAL_PASS_MME_DISPATCH_BARRIER_BYTES;
+            }
+            if ((uint64_t) w != prog_bytes_p) {
+                return refusef(err, "grouped mme list %u: program size mismatch (%u built, %llu planned)", r, w,
+                               (unsigned long long) prog_bytes_p);
+            }
+            if (plan != nullptr) {
+                plan->program_offset[r]     = prog_used;
+                plan->program_size[r]       = w;
+                plan->program_dispatches[r] = n_lists_p + 1;
+            }
+            if (w > max_prog) {
+                max_prog = w;
+            }
+            prog_used += w;
+            area_used += (uint32_t) area_p;
+            list_total += n_lists_p;
+        }
+        if (plan != nullptr) {
+            uint32_t n_engines = 0;
+            for (uint32_t m = engines; m != 0; m &= m - 1) {
+                n_engines++;
+            }
+            plan->n_lists                 = list_total + k_mme;
+            plan->n_descriptors           = desc_total;
+            plan->n_engines               = n_engines;
+            plan->program_bytes           = prog_used;
+            plan->area_bytes              = area_used;
+            plan->list_home               = o.list_home;
+            plan->staged_bytes            = 0;
+            plan->list_end                = o.list_end;
+            plan->bracket                 = bracket;
+            plan->skip_recipe_base_update = o.skip_recipe_base_update;
+            plan->n_programs              = k_mme;
+            plan->max_program_bytes       = max_prog;
+        }
+        return true;
+    }
+
     if (!o.mmes.empty()) {
         const uint32_t k_mme = (uint32_t) o.mmes.size();
         for (uint32_t r = 0; r < k_mme; r++) {
@@ -2054,6 +2329,12 @@ bool scal_tpc_pass_submit(int fd, const scal_pass_chunk * chunks, size_t n, cons
         // program (a watched SOB must be 0 before any monitor is armed, h1394).
         std::vector<scal_pass_mme::mme_lbw> resets;
         for (size_t rr = 0; rr < o.mmes.size(); rr++) {
+            // h1410: a multi-bank record owns its SOB pair (disjoint per
+            // record), so its arming program resets only its own pair; the
+            // shared K=2 cumulative / legacy records keep the all-record set.
+            if (m.multi_bank && rr != r) {
+                continue;
+            }
             const scal_pass_mme & mr = o.mmes[rr];
             for (uint32_t i = 0; i < mr.n_reset; i++) {
                 bool dup = false;

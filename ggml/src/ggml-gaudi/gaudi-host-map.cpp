@@ -31,8 +31,8 @@
 
 #include <cstdio>
 #include <cstdlib>
-#include <map>
 #include <mutex>
+#include <unordered_map>
 
 #include <sys/mman.h>
 
@@ -49,9 +49,11 @@ struct host_map_entry {
     const void * owner  = nullptr;  // the ggml_backend_buffer it was made for
 };
 
+using registry_t = std::unordered_map<uint64_t, host_map_entry>;
+
 // keyed by host base; one entry per buffer
-std::map<uint64_t, host_map_entry> & registry() {
-    static std::map<uint64_t, host_map_entry> m;
+registry_t & registry() {
+    static registry_t m;
     return m;
 }
 
@@ -60,16 +62,17 @@ std::mutex & registry_mu() {
     return mu;
 }
 
-// the entry containing [addr, addr + size), or end()
-std::map<uint64_t, host_map_entry>::iterator find_covering(uint64_t addr, uint64_t size) {
-    auto & reg = registry();
-    auto   it  = reg.upper_bound(addr);
-    if (it == reg.begin()) {
-        return reg.end();
+// the entry with the largest base <= addr when it contains [addr, addr + size), or end()
+registry_t::iterator find_covering(uint64_t addr, uint64_t size) {
+    auto & reg  = registry();
+    auto   best = reg.end();
+    for (auto it = reg.begin(); it != reg.end(); ++it) {
+        if (it->first <= addr && (best == reg.end() || it->first > best->first)) {
+            best = it;
+        }
     }
-    --it;
-    if (addr >= it->second.base && addr + size <= it->second.base + it->second.size) {
-        return it;
+    if (best != reg.end() && addr >= best->second.base && addr + size <= best->second.base + best->second.size) {
+        return best;
     }
     return reg.end();
 }

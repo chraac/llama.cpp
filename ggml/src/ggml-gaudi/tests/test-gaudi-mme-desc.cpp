@@ -2317,6 +2317,29 @@ TEST(GaudiMmeDesc, Fp8HostReferenceComparatorBites) {
     }
 }
 
+// h1410: the batched-MoE descriptor plan cache must return the same bound
+// descriptor bytes as a fresh planner call for every (shape, cb page) pair.
+TEST(GaudiMmeDesc, CachedPlanMatchesFresh) {
+    using namespace ggml::gaudi::mme;
+    const desc_shape shape = { 3, 32, 32 };
+    std::string      err;
+    seam_plan        p1{}, p2{}, fresh{};
+    ASSERT_TRUE(plan_fp16_pair_cached(shape, 0x1000u, 0x820u, &p1, &err, desc_dtype::fp8_143_c_bf16, true)) << err;
+    ASSERT_TRUE(plan_fp16_pair_cached(shape, 0x2000u, 0x820u, &p2, &err, desc_dtype::fp8_143_c_bf16, true)) << err;
+    EXPECT_EQ(p1.cb_va[0], 0x1820u);
+    EXPECT_EQ(p2.cb_va[0], 0x2820u);
+    seam_operands a{ 0x10000u, 0x20000u, 0x30000u, 0x401u, true };
+    seam_operands b{ 0x50000u, 0x60000u, 0x70000u, 0x402u, true };
+    ASSERT_TRUE(bind_seam_operands(&p1, a, &err)) << err;
+    ASSERT_TRUE(bind_seam_operands(&p2, b, &err)) << err;
+    ASSERT_TRUE(plan_fp16_abt_pair(shape, 0x2000u, 0x820u, nullptr, 0, &fresh, &err, desc_dtype::fp8_143_c_bf16))
+        << err;
+    ASSERT_TRUE(bind_seam_operands(&fresh, b, &err)) << err;
+    EXPECT_EQ(std::memcmp(p2.desc, fresh.desc, sizeof(fresh.desc)), 0);
+    EXPECT_EQ(p2.cb_va[1], fresh.cb_va[1]);
+    EXPECT_EQ(p2.cb_bytes, fresh.cb_bytes);
+}
+
 
 
 

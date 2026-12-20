@@ -114,6 +114,24 @@ struct timing {
     bucket moe_ids_sync;  // entry synchronize
     bucket moe_ids_read;  // ids host read-back / staging copies
     bucket moe_sync;      // exit synchronize
+    // h1410: host-path breakdown of one MUL_MAT_ID op (always counted;
+    // timed under GGML_GAUDI_LAUNCH_TIMING). moe_op is the whole op, the
+    // others are its named parts, and the size counters give the per-op
+    // launch / chunk / pass census the parts are divided by.
+    bucket moe_op;       // whole op body
+    bucket moe_upload;   // index / scale staging + h2d uploads
+    bucket moe_gather;   // gather launch call
+    bucket moe_route;    // per-expert dense route call (incl. its pass flushes)
+    bucket moe_scatter;  // scatter launch call
+    bucket moe_zero;     // skipped-slot zeroing
+    size_t moe_ops        = 0;
+    size_t moe_chunks     = 0;
+    size_t moe_gather_n   = 0;
+    size_t moe_scatter_n  = 0;
+    size_t moe_passes     = 0;
+    size_t moe_ops_passes = 0;
+    size_t moe_ops_gather = 0;
+    size_t moe_ops_scatter = 0;
     // D6 census: activation quantizers issued, and GEMVs that reused a cached
     // quantized activation instead. 112 -> 64 launches/token is the item's
     // headline; a hit that is not followed by a launch is the whole saving.
@@ -275,6 +293,18 @@ struct timing {
                 quant_hits);
         if (fused_launches != 0) {
             fprintf(stderr, "[gaudi-timing] --- fused q4 gemv: %zu launches ---\n", fused_launches);
+        }
+        if (moe_ops != 0) {
+            const double ops = (double) moe_ops;
+            auto         per = [&](const bucket & b) { return b.us / ops; };
+            fprintf(stderr,
+                    "[gaudi-timing] --- moe op: %zu ops, %.2f us/op (chunks/op %.2f, passes/op %.2f, "
+                    "gathers/op %.2f, scatters/op %.2f) | entry_sync %.2f, read %.2f, upload %.2f, "
+                    "gather %.2f, route %.2f, scatter %.2f, zero %.2f, exit_sync %.2f us/op ---\n",
+                    moe_ops, per(moe_op), (double) moe_chunks / ops, (double) moe_passes / ops,
+                    (double) moe_gather_n / ops, (double) moe_scatter_n / ops, per(moe_ids_sync),
+                    per(moe_ids_read), per(moe_upload), per(moe_gather), per(moe_route), per(moe_scatter),
+                    per(moe_zero), per(moe_sync));
         }
         if (moe_ids_sync.n + moe_ids_read.n + moe_sync.n != 0) {
             const double e_us = moe_ids_sync.n != 0 ? moe_ids_sync.us / (double) moe_ids_sync.n : 0.0;

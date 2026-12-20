@@ -34,8 +34,8 @@
 #include <cstdio>
 #include <cstring>
 #include <exception>
-#include <map>
-#include <tuple>
+#include <mutex>
+#include <unordered_map>
 
 #include "gaudi-ecb-list.h"  // ecb::md5_hex (RFC 1321, header-only, device-free)
 
@@ -260,14 +260,25 @@ struct activation_cache_key {
     desc_dtype dtype;
     bool       w_transposed;
 
-    bool operator<(const activation_cache_key & other) const {
-        return std::tie(m, n, k, dtype, w_transposed) <
-               std::tie(other.m, other.n, other.k, other.dtype, other.w_transposed);
+    bool operator==(const activation_cache_key & other) const {
+        return m == other.m && n == other.n && k == other.k && dtype == other.dtype &&
+               w_transposed == other.w_transposed;
+    }
+};
+
+struct activation_cache_key_hash {
+    size_t operator()(const activation_cache_key & x) const {
+        uint64_t h = (uint64_t) x.m * 0x9e3779b97f4a7c15ull;
+        h ^= (uint64_t) x.n + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2);
+        h ^= (uint64_t) x.k + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2);
+        h ^= (uint64_t) (uint32_t) x.dtype + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2);
+        h ^= (uint64_t) x.w_transposed + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2);
+        return (size_t) h;
     }
 };
 
 struct activation_cache {
-    std::map<activation_cache_key, bool> entries;
+    std::unordered_map<activation_cache_key, bool, activation_cache_key_hash> entries;
 };
 
 activation_cache & activation_cache_instance() {
@@ -348,6 +359,8 @@ desc_layout get_desc_layout() {
 
 // The shared plan body: `w_transposed` picks the B sense (`abt` for true,
 // `ab` for false); every other field, the trace format included, is the same.
+static uint32_t engine_nr_stride() { return seam_engine_stride; }
+
 static bool plan_fp16_pair_impl(const desc_shape & shape, uint64_t cb_base_va, uint32_t recipe_base_offset,
                                 uint8_t * cb_buffer, size_t cb_buffer_bytes, seam_plan * out,
                                 std::string * error, desc_dtype dt, bool w_transposed) {    if (out == nullptr) {
@@ -396,6 +409,61 @@ static bool plan_fp16_pair_impl(const desc_shape & shape, uint64_t cb_base_va, u
                   "static_chunks=%u eng_offset=%u ssc=%u",
                   shape.m, shape.n, shape.k, desc_dtype_name(dt),
                   (unsigned long long) out->cb_va[0], out->md5[0],
+                  (unsigned long long) out->cb_va[1], out->md5[1], out->static_chunks,
+                  out->static_ecb_list_eng_offset_chunks, out->single_static_chunk);
+    return true;
+}
+
+// h1410: batched-MoE descriptor plan cache. The generated descriptor words
+// depend only on (m,n,k,dtype,w_transposed); the CB VAs and recipe base are
+// re-derived per call and operand addresses are bound afterwards.
+bool plan_fp16_pair_cached(const desc_shape & shape, uint64_t cb_base_va, uint32_t recipe_base_offset,
+                           seam_plan * out, std::string * error, desc_dtype dt, bool w_transposed) {
+    struct key {
+        uint32_t m, n, k;
+        int      dt;
+        bool     wt;
+        bool operator==(const key & o) const {
+            return m == o.m && n == o.n && k == o.k && dt == o.dt && wt == o.wt;
+        }
+    };
+    struct key_hash {
+        size_t operator()(const key & x) const {
+            uint64_t h = (uint64_t) x.m * 0x9e3779b97f4a7c15ull;
+            h ^= (uint64_t) x.n + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2);
+            h ^= (uint64_t) x.k + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2);
+            h ^= (uint64_t) (uint32_t) x.dt + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2);
+            h ^= (uint64_t) x.wt + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2);
+            return (size_t) h;
+        }
+    };
+    static std::mutex                                   mu;
+    static std::unordered_map<key, seam_plan, key_hash> cache;
+    const key                                kk{ shape.m, shape.n, shape.k, (int) dt, w_transposed };
+    std::lock_guard<std::mutex>              lock(mu);
+    auto                                     it = cache.find(kk);
+    seam_plan                                tmpl{};
+    if (it == cache.end()) {
+        std::string e;
+        if (!plan_fp16_pair_impl(shape, cb_base_va, recipe_base_offset, nullptr, 0, &tmpl, &e, dt, w_transposed)) {
+            if (error != nullptr) {
+                *error = e;
+            }
+            return false;
+        }
+        cache.emplace(kk, tmpl);
+    } else {
+        tmpl = it->second;
+    }
+    *out                   = tmpl;
+    out->cb_va[0]          = cb_base_va + recipe_base_offset;
+    out->cb_va[1]          = out->cb_va[0] + (uint64_t) engine_nr_stride();
+    out->recipe_base_offset = recipe_base_offset;
+    std::snprintf(out->trace, sizeof(out->trace),
+                  "ggml-gaudi: mme-mulmat seam ENGAGED M=%u N=%u K=%u dt=%s "
+                  "cb0=0x%016llx md5_0=%s cb1=0x%016llx md5_1=%s "
+                  "static_chunks=%u eng_offset=%u ssc=%u",
+                  shape.m, shape.n, shape.k, desc_dtype_name(dt), (unsigned long long) out->cb_va[0], out->md5[0],
                   (unsigned long long) out->cb_va[1], out->md5[1], out->static_chunks,
                   out->static_ecb_list_eng_offset_chunks, out->single_static_chunk);
     return true;

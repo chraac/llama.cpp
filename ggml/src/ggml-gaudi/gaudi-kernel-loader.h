@@ -31,9 +31,9 @@
 #include "gaudi-hlthunk-session.h"
 #include "gaudi-tpc-elf.h"
 
-#include <map>
 #include <mutex>
 #include <string>
+#include <unordered_map>
 
 namespace ggml::gaudi {
 
@@ -79,8 +79,8 @@ class kernel_loader {
   private:
     bool upload(const std::string & name);
 
-    hlthunk_session &                  session_;
-    std::map<std::string, loaded_kernel> cache_;
+    hlthunk_session &                              session_;
+    std::unordered_map<std::string, loaded_kernel> cache_;
     size_t                             uploads_ = 0;
     uint64_t                           lut_vas_[4] = {0, 0, 0, 0};
     bool                               lut_tried_  = false;

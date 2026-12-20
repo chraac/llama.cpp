@@ -61,8 +61,8 @@
 #include <cstdint>
 #include <cstring>
 #include <functional>
-#include <map>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include "gaudi-launch.h"  // h1391: GAUDI_MME_REQ_* / per-record handshake geometry
@@ -283,6 +283,18 @@ struct scal_pass_mme {
     // groups (plus the reset writes), so a shape switch costs one small
     // program instead of the whole monitor set.
     uint32_t mon_arm_mask     = 0;
+    // h1410: grouped multi-program pass support. The record owns the pass's
+    // TPC chunk slice [prog_first, prog_last); after_chunks above is still the
+    // GLOBAL chunk index and the builder converts it to a per-program anchor.
+    // Both 0 for every pre-h1410 pass.
+    uint32_t prog_first       = 0;
+    uint32_t prog_last        = 0;
+    // h1410: true when this pass has more than one MME record and each record
+    // uses its own monitor id bank (base = 1300 + 28*ri + slot*...): cast
+    // monitors at bank+0/+1, the MME/fan-out monitor entries at bank+2+d.
+    // false keeps the shipped K=1 / K=2 id layout byte for byte.
+    bool     multi_bank       = false;
+    uint32_t mon_bank_base    = 0;
 };
 
 // h1391 gap B: build one record's scal_pass_mme from its queued L10 record
@@ -296,7 +308,8 @@ struct scal_pass_mme {
 // per-monitor armed-state question and is left false here. Templated on the
 // record type so this header stays free of the L10 pass-table include.
 template <typename Rec>
-inline scal_pass_mme prepared_mme_to_scal(const Rec & rec, uint32_t ri) {
+inline scal_pass_mme prepared_mme_to_scal(const Rec & rec, uint32_t ri, bool multi_bank = false,
+                                          uint32_t mon_bank_base = 0) {
     const gaudi_raw_dispatch & mme_raw = rec.raw;
     scal_pass_mme              m{};
     m.recipe_base_va    = mme_raw.cb_dev_va - mme_raw.recipe_base_offset;
@@ -310,6 +323,10 @@ inline scal_pass_mme prepared_mme_to_scal(const Rec & rec, uint32_t ri) {
     m.after_chunks      = rec.after_chunks;
     m.fenced            = rec.fenced;
     m.mme_req           = rec.mme_req;
+    m.prog_first        = rec.prog_first;
+    m.prog_last         = rec.prog_last;
+    m.multi_bank        = multi_bank;
+    m.mon_bank_base     = mon_bank_base;
     const uint32_t mme_sob  = gaudi_mme_sob_mme(ri);
     const uint32_t cast_sob = gaudi_mme_sob_cast(ri);
     if ((rec.mme_req & GAUDI_MME_REQ_RESETS) != 0u) {
@@ -319,11 +336,14 @@ inline scal_pass_mme prepared_mme_to_scal(const Rec & rec, uint32_t ri) {
     }
     uint32_t       nm       = 0;
     const uint32_t mon_base = gaudi_mme_mon_base(ri);
+    const uint32_t cast_id0 = multi_bank ? mon_bank_base + 0u : mon_base + 0u;
+    const uint32_t cast_id1 = multi_bank ? mon_bank_base + 1u : mon_base + 1u;
+    const uint32_t mme_id   = multi_bank ? mon_bank_base + 2u : mon_base + 2u;
     const uint16_t cast_sod = (uint16_t) rec.cast_sod;
     if ((rec.mme_req & GAUDI_MME_REQ_CAST_MONITORS) != 0u) {
-        m.mon[nm++] = { mon_base + 0u, 0x1000007ffc0ca2dcull,
+        m.mon[nm++] = { cast_id0, 0x1000007ffc0ca2dcull,
                         sm_objs::mon_arm_for_sob(cast_sob, cast_sod, false) };
-        m.mon[nm++] = { mon_base + 1u, 0x1000007ffc4ca2dcull,
+        m.mon[nm++] = { cast_id1, 0x1000007ffc4ca2dcull,
                         sm_objs::mon_arm_for_sob(cast_sob, cast_sod, false) };
     }
     if ((rec.mme_req & GAUDI_MME_REQ_MME_MONITOR) != 0u) {
@@ -332,19 +352,21 @@ inline scal_pass_mme prepared_mme_to_scal(const Rec & rec, uint32_t ri) {
             // performs up to 4 consecutive payload-bank writes (config wr_num),
             // so destination d uses bank id fanout_base + d and every d % 4 == 0
             // is its group's armed monitor. The tail group has count = n - d.
+            // h1410: multi_bank gives each record its own bank (mon_bank_base),
+            // disjoint from the K=1 1312..1335 range.
             const uint32_t n_dst = (uint32_t) rec.fence_tpc.size();
             for (uint32_t d = 0; d < n_dst && nm < scal_pass_mme::mme_max_mon; d++) {
                 const bool     armed = (d % gaudi_mme_fanout_group) == 0u;
                 const uint32_t cnt   = armed ? (n_dst - d < gaudi_mme_fanout_group ? n_dst - d : gaudi_mme_fanout_group) : 0u;
                 scal_pass_mme::mme_mon e{};
-                e.id       = gaudi_mme_fanout_mon_base(0u) + d;
+                e.id       = (multi_bank ? mon_bank_base + 2u : gaudi_mme_fanout_mon_base(0u)) + d;
                 e.pay      = gaudi_mme_tpc_fence3_addr(rec.fence_tpc[d]);
                 e.arm_word = armed ? sm_objs::mon_arm_for_sob(mme_sob, 2u, false) : 0u;
                 e.config   = armed ? ((cnt - 1u) << 5) : 0u;  // mon_config wr_num at [6:5]
                 m.mon[nm++] = e;
             }
         } else {
-            m.mon[nm++] = { mon_base + 2u, 0x1000007ffc00a2dcull,
+            m.mon[nm++] = { mme_id, 0x1000007ffc00a2dcull,
                             sm_objs::mon_arm_for_sob(mme_sob, 2u, false) };
         }
     }
@@ -837,7 +859,7 @@ class scal_list_cache {
     uint32_t                               budget_ = SCAL_PASS_LIST_CACHE_DEFAULT_BUDGET;
     uint32_t                               cursor_ = 0;
     uint64_t                               hits_ = 0, misses_ = 0, staged_bytes_ = 0;
-    std::map<uint64_t, scal_list_cache_entry> entries_;  // 64-bit key -> entry
+    std::unordered_map<uint64_t, scal_list_cache_entry> entries_;  // 64-bit key -> entry
     std::vector<uint8_t>                     key_scratch_;
 };
 

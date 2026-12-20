@@ -1211,7 +1211,8 @@ class hlthunk_launcher final : public launcher {
         // rebuilt as they recur, which is exactly the pre-S13-B behaviour.
         const bool arena_full = batch_ && img_arena_ && arena_used_ + arena_op_bytes(parts) > arena_bytes_;
         if (batch_ &&
-            (batch_ops_ >= batch_max_ops || batch_chunks_.size() >= batch_max_chunks_ ||
+            (batch_ops_ >= batch_max_ops ||
+             batch_chunks_.size() >= (moe_batch_ ? 448u : batch_max_chunks_) ||
              (arena_full && batch_ops_ > 0) ||
              // h1358/h1361/h1385: the op-count cut, decode only and guarded to
              // the small announced graph shape (decode_small_graph:
@@ -1222,7 +1223,10 @@ class hlthunk_launcher final : public launcher {
              // graphs are small (1..28 nodes on the current logs), the 1B's
              // main decode graph is 310 ops; an unannounced graph (0) and a
              // large one both keep their pass uncut.
-             (batch_cut_ops_ != 0 && d.n_tok == 1 && batch_ops_ >= batch_cut_ops_ && decode_small_graph())) &&
+             // h1410: a batched MoE op owns its pass sizing (explicit chunk-
+             // boundary flushes), so the decode op-count cut must not split it.
+             (batch_cut_ops_ != 0 && !moe_batch_ && d.n_tok == 1 && batch_ops_ >= batch_cut_ops_ &&
+              decode_small_graph())) &&
             batch_flush() != 0) {
             return -1;  // soft cap: flushing mid-graph is still correct
         }
@@ -1340,7 +1344,11 @@ class hlthunk_launcher final : public launcher {
                     }
                 }
             }
-            if (deps.empty() && batch_prevdep_) {
+            if (deps.empty() && batch_prevdep_ && !moe_drop_prevdep_) {
+                // h1410: a batched MoE op tracks every intra-op edge by range
+                // (per-chunk scratch + gather/scatter/route ranges), so the
+                // conservative previous-op fallback would only serialize the
+                // rotated chunks behind one another.
                 // Conservative "wait for the previous op". ON by default even
                 // though the range tracking above normally finds every edge:
                 // measured 2026-10-28, disabling it turns the output to salad,
@@ -1534,9 +1542,12 @@ class hlthunk_launcher final : public launcher {
             // the knob is on and the default wait_idx regime is the one running.
             // Round 2: the fold is decode-only -- `d.n_tok == 1` (0 = unknown
             // never folds), so prefill keeps the product two-chunk list.
-            const bool merge_wait_ctx = merge_wait_ && d.n_tok == 1 && batch_ && wait_idx_kernel_ != nullptr &&
-                                        !order_fence_ && !order_drv_wait_ && !order_nospin_ && !batch_sync_kernel_ &&
-                                        !batch_noorder_;
+            // h1410: a batched MoE op folds its waits for every token count so
+            // a chunk's launches stay one chunk per partition and its grouped
+            // program fits the 256-B window.
+            const bool merge_wait_ctx = merge_wait_ && (d.n_tok == 1 || moe_batch_) && batch_ &&
+                                        wait_idx_kernel_ != nullptr && !order_fence_ && !order_drv_wait_ &&
+                                        !order_nospin_ && !batch_sync_kernel_ && !batch_noorder_;
             std::vector<std::vector<uint8_t>> wait_by_part;
             std::vector<uint64_t>             wait_key_by_part;
             // h1326 Item 1: whether each captured wait program was built with
@@ -1550,7 +1561,10 @@ class hlthunk_launcher final : public launcher {
             }
 
             for (uint32_t part = 0; part < parts; part++) {
-                const uint32_t qid   = gaudi2_tpc_qid(tpc_ids_[part], 0);
+                // h1410: rotate the partition onto enabled TPC (tpc_offset +
+                // part) % n_tpc; 0 keeps the shipped TPC 0..parts-1 order.
+                const uint32_t tpc_i = sram_parts_ != 0 ? (uint32_t) ((d.tpc_offset + part) % sram_parts_) : part;
+                const uint32_t qid   = gaudi2_tpc_qid(tpc_ids_[tpc_i], 0);
                 const uint32_t dcore = gaudi2_qid_dcore(qid);
 
                 const uint32_t tid_base = part * rows_per;
@@ -1807,7 +1821,16 @@ class hlthunk_launcher final : public launcher {
                     }
                 }
                 mme_fence_next_fanout_ = false;
-                mme_fence_fanout_done_ = !mme_fence_tpcs_.empty();
+                // h1410: attach the destinations to the record this launch
+                // fences immediately (the record queued just before it), so a
+                // grouped pass of several MME records keeps one fence list per
+                // record instead of only the pass's last one.
+                if (batch_ && !pending_mme_.empty() && !mme_fence_tpcs_.empty()) {
+                    auto & rec = pending_mme_.back();
+                    rec.mme_req |= GAUDI_MME_REQ_TPC_FANOUT;
+                    rec.fence_tpc = mme_fence_tpcs_;
+                }
+                mme_fence_fanout_done_ = false;
             }
 
             h579_mark(ggml::gaudi::h579::l_pre_plan);
@@ -2605,6 +2628,132 @@ class hlthunk_launcher final : public launcher {
     // answers 0 without touching batch_flush().
     int flush_pass() override { return batch_ ? batch_flush() : 0; }
 
+    uint64_t pass_count() const override { return batch_passes_; }
+
+    // h1410: MoE one-pass batching. moe_batch_begin() arms the per-chunk
+    // program grouping (only on the merged scal-pass launcher; otherwise the
+    // op keeps the shipped per-chunk flush behavior). moe_chunk_begin() closes
+    // the previous chunk record's TPC-chunk slice and opens the next one;
+    // queue_mme_in_pass() stamps the record with the open slice's first chunk.
+    bool moe_batch_begin() {
+        if (!mme_in_pass_mode()) {
+            return false;
+        }
+        moe_batch_          = true;
+        moe_group_first_    = (uint32_t) batch_chunks_.size();
+        moe_chunks_started_ = 0;
+        moe_chunk_idx_      = 0;
+        moe_drop_prevdep_   = false;
+        return true;
+    }
+    void moe_batch_end() {
+        moe_batch_          = false;
+        moe_tpc_offset_     = 0;
+        moe_parts_cap_      = 0;
+        moe_drop_prevdep_   = false;
+    }
+    void moe_batch_set_drop_prevdep(bool drop) { moe_drop_prevdep_ = drop; }
+    void moe_chunk_place(uint32_t tpc_offset, uint32_t parts_cap) {
+        moe_tpc_offset_ = tpc_offset;
+        moe_parts_cap_  = parts_cap;
+    }
+    void moe_group_reset() {
+        if (!moe_batch_) {
+            return;
+        }
+        moe_chunks_started_ = 0;
+        moe_chunk_idx_      = 0;
+        moe_scratch_used_   = 0;
+        moe_scratch_map_.clear();
+    }
+    bool moe_batch_active() const { return moe_batch_; }
+    void moe_chunk_begin() {
+        if (!moe_batch_) {
+            return;
+        }
+        const uint32_t now = (uint32_t) batch_chunks_.size();
+        if (!pending_mme_.empty() && pending_mme_.back().prog_last == 0) {
+            pending_mme_.back().prog_last = now;
+        }
+        moe_group_first_ = now;
+        moe_chunk_idx_   = moe_chunks_started_++;
+    }
+    uint64_t moe_record_scratch(uint32_t tag, size_t bytes) {
+        if (!moe_batch_ || moe_scratch_base_ == 0) {
+            return scratch_slot(tag, bytes);
+        }
+        const uint32_t ri = moe_chunk_idx_;
+        const uint64_t key = ((uint64_t) ri << 32) | (uint64_t) tag;
+        const auto     it  = moe_scratch_map_.find(key);
+        if (it != moe_scratch_map_.end()) {
+            return it->second;
+        }
+        const size_t need = (bytes + 4095u) & ~static_cast<size_t>(4095u);
+        if (moe_scratch_used_ + need > moe_scratch_bytes_) {
+            return 0;
+        }
+        const uint64_t va = moe_scratch_base_ + moe_scratch_used_;
+        moe_scratch_used_ += need;
+        moe_scratch_map_[key] = va;
+        return va;
+    }
+    bool moe_scratch_reserve(size_t bytes) {
+        if (!moe_batch_) {
+            return false;
+        }
+        size_t rounded = 1u << 20;
+        while (rounded < bytes) {
+            rounded <<= 1;
+        }
+        static constexpr uint32_t kMoeOpScratchTag = 0x72u;
+        const uint64_t            base             = scratch_slot(kMoeOpScratchTag, rounded);
+        if (base == 0) {
+            return false;
+        }
+        moe_scratch_base_  = base;
+        moe_scratch_bytes_ = rounded;
+        moe_scratch_used_  = 0;
+        moe_scratch_map_.clear();
+        return true;
+    }
+    uint32_t pass_chunks_left() const {
+        if (!batch_) {
+            return 0xFFFFFFFFu;
+        }
+        const uint32_t used = (uint32_t) batch_chunks_.size();
+        // A batched MoE op may grow its pass to 448 chunks (the driver rejects
+        // more than 512 per CS); its explicit chunk-boundary flush uses this.
+        const uint32_t cap = moe_batch_ ? 448u : batch_max_chunks_;
+        return cap > used ? cap - used : 0u;
+    }
+    // h1410: the claim's chain slot. In a batched MoE op every queued record
+    // gets its own SOB pair (0x400+2*ri / 0x401+2*ri) and its own 4 KiB CB
+    // scratch page; returns false outside batch mode (legacy 0x400/0x401 +
+    // slot-3 4 KiB scratch).
+    bool mme_claim_slot(uint32_t & mme_sob_id, uint32_t & cast_sob_id, uint64_t & cb_va, uint32_t & cb_slot_bytes,
+                        uint32_t & tpc_offset, uint32_t & parts_cap) {
+        if (!moe_batch_) {
+            return false;
+        }
+        const uint32_t ri = (uint32_t) pending_mme_.size();
+        if (ri >= kMoeBatchMaxRecords) {
+            return false;
+        }
+        static constexpr uint32_t kMoeCbSlotTag = 0x71u;
+        const uint32_t            page         = 0x1000u;
+        const uint64_t            base         = scratch_slot(kMoeCbSlotTag, (size_t) kMoeBatchMaxRecords * page);
+        if (base == 0) {
+            return false;
+        }
+        mme_sob_id    = gaudi_mme_sob_mme(ri);
+        cast_sob_id   = gaudi_mme_sob_cast(ri);
+        cb_va         = base + (uint64_t) ri * page;
+        cb_slot_bytes = page;
+        tpc_offset    = moe_tpc_offset_;
+        parts_cap     = moe_parts_cap_;
+        return true;
+    }
+
     // h1400: the K=2 cumulative pair's arena reservation (see launcher in
     // gaudi-launch.h). Only the append-only image arena needs the guarantee;
     // the per-pass image path and a launcher without a pass answer 0 so the
@@ -2697,6 +2846,11 @@ class hlthunk_launcher final : public launcher {
         pending_mme_.reserve(pending_mme_.size() + 1);
         if (!prepared_mme_queue(pending_mme_, raw, anchor, prepared_mme_cb0_, prepared_mme_cb1_, req, sod)) {
             return false;
+        }
+        if (moe_batch_) {
+            pending_mme_.back().prog_first  = moe_group_first_;
+            pending_mme_.back().prog_last   = 0;  // closed by the next chunk_begin / flush
+            pending_mme_.back().cb_deferred = true;
         }
         prepared_mme_cb0_.clear();
         prepared_mme_cb1_.clear();
@@ -3478,6 +3632,23 @@ class hlthunk_launcher final : public launcher {
     // and each consumer queue gets a wait chunk that spins on the producer's
     // words before its own chunks (kernels/wait_so_gaudi2.c). Both halves are
     // card-proven with `gaudi-bringup s11_order`.
+    static constexpr uint32_t kMoeBatchMaxRecords = 12u;
+    struct mme_bank_state {
+        bool                 armed = false;
+        std::vector<uint8_t> tpcs;
+    };
+    std::unordered_map<uint32_t, mme_bank_state> mme_banks_;
+    bool     moe_batch_          = false;
+    uint32_t moe_group_first_    = 0;
+    uint32_t moe_chunks_started_ = 0;
+    uint32_t moe_chunk_idx_      = 0;
+    uint32_t moe_tpc_offset_     = 0;
+    uint32_t moe_parts_cap_      = 0;
+    bool     moe_drop_prevdep_   = false;
+    uint64_t moe_scratch_base_   = 0;
+    uint32_t moe_scratch_bytes_ = 0;
+    uint32_t moe_scratch_used_ = 0;
+    std::unordered_map<uint64_t, uint64_t> moe_scratch_map_;
     bool     batch_            = false;
     bool     batch_ready_      = false;
     bool     batch_flush_each_ = false;  // GGML_GAUDI_BATCH_FLUSH_EACH (diagnostic)
@@ -7823,6 +7994,12 @@ class hlthunk_launcher final : public launcher {
         for (const hlthunk_session::cb_at & c : batch_chunks_) {
             chunks.push_back({ c.cb_va, c.cb_size, c.qid });
         }
+        // h1410: the pass tail (publish tails + closer) is appended after the
+        // op chunks, so a grouped pass last program must cover them too.
+        if (!pass_cache_mme_cur_.empty() && pass_cache_mme_cur_[0].prog_last > pass_cache_mme_cur_[0].prog_first &&
+            pass_cache_mme_cur_.back().prog_last < chunks.size()) {
+            pass_cache_mme_cur_.back().prog_last = (uint32_t) chunks.size();
+        }
         // h1331: mark the chunks that begin a round with the parallel record the
         // launcher kept as they were pushed. Nothing about a chunk's bytes or its
         // position in this array changes; the default `split` rounding ignores
@@ -7854,10 +8031,50 @@ class hlthunk_launcher final : public launcher {
         // h1357: read the flush's captured cursor, not the live pending members
         // -- batch_flush() took ownership of them before the submit, so the
         // store site can still see this pass's dispatch after the submit.
+        bool                                                                  grouped = false;
+        std::vector<std::pair<uint32_t, std::vector<uint8_t>>>                bank_updates;
+        // h1410: publish the deferred batched-MoE CB pairs in ONE h2d copy.
+        {
+            uint64_t lo = ~0ull, hi = 0;
+            for (const auto & rec : pass_cache_mme_cur_) {
+                if (!rec.cb_deferred || rec.cb0.size() != rec.raw.cb_bytes ||
+                    rec.cb1.size() != rec.raw.cb_bytes || rec.raw.cb_dev_va == 0) {
+                    continue;
+                }
+                const uint64_t end = rec.raw.cb_dev_va + prepared_mme_engine_stride + rec.raw.cb_bytes;
+                if (rec.raw.cb_dev_va < lo) {
+                    lo = rec.raw.cb_dev_va;
+                }
+                if (end > hi) {
+                    hi = end;
+                }
+            }
+            if (lo < hi) {
+                std::vector<uint8_t> pair((size_t) (hi - lo), 0);
+                for (const auto & rec : pass_cache_mme_cur_) {
+                    if (!rec.cb_deferred || rec.cb0.size() != rec.raw.cb_bytes ||
+                        rec.cb1.size() != rec.raw.cb_bytes) {
+                        continue;
+                    }
+                    const size_t off = (size_t) (rec.raw.cb_dev_va - lo);
+                    std::memcpy(pair.data() + off, rec.cb0.data(), rec.cb0.size());
+                    std::memcpy(pair.data() + off + prepared_mme_engine_stride, rec.cb1.data(), rec.cb1.size());
+                }
+                if (!gaudi_session_copy_h2d(session_->fd(), lo, pair.data(), pair.size())) {
+                    GGML_LOG_ERROR("ggml-gaudi: scal-pass: deferred CB publish failed (%zu B)\n", pair.size());
+                    return false;
+                }
+            }
+        }
         if (!pass_cache_mme_cur_.empty()) {
             const uint32_t k_mme      = (uint32_t) pass_cache_mme_cur_.size();
             const bool     cumulative =
                 (pass_cache_mme_cur_[0].mme_req & GAUDI_MME_REQ_CUMULATIVE) != 0u;
+            // h1410: one program per record, each with its own SOB pair and
+            // monitor id bank (1344 + (ri*2+slot)*28; two destination-set
+            // slots per record index cached in mme_banks_).
+            grouped = !cumulative && k_mme > 1 &&
+                      pass_cache_mme_cur_[0].prog_last > pass_cache_mme_cur_[0].prog_first;
             opts.mmes.reserve(k_mme);
             for (uint32_t ri = 0; ri < k_mme; ri++) {
                 // h1391: the record's full scal_pass_mme form (disjoint SOB
@@ -7865,12 +8082,46 @@ class hlthunk_launcher final : public launcher {
                 // device-free builder; only arm_due is the launcher's state.
                 // h1394: a cumulative-chain record shares SOB 0x400/0x401 and
                 // carries its cumulative cast/MME targets and monitor ids.
+                const bool fanout =
+                    !cumulative && (pass_cache_mme_cur_[ri].mme_req & GAUDI_MME_REQ_TPC_FANOUT) != 0u;
+                if (grouped) {
+                    const std::vector<uint8_t> & tpcs = fanout ? pass_cache_mme_cur_[ri].fence_tpc :
+                                                                 std::vector<uint8_t>{};
+                    uint32_t slot  = 0;
+                    bool     found = false;
+                    for (uint32_t s = 0; s < 2u && !found; s++) {
+                        const auto it = mme_banks_.find(ri * 2u + s);
+                        if (it != mme_banks_.end() && it->second.armed && it->second.tpcs == tpcs) {
+                            slot  = s;
+                            found = true;
+                        }
+                    }
+                    if (!found) {
+                        for (uint32_t s = 0; s < 2u; s++) {
+                            const auto it = mme_banks_.find(ri * 2u + s);
+                            if (it == mme_banks_.end() || !it->second.armed) {
+                                slot = s;
+                                break;
+                            }
+                        }
+                    }
+                    const uint32_t mon_base = 1344u + (ri * 2u + slot) * 28u;
+                    scal_pass_mme  m = prepared_mme_to_scal(pass_cache_mme_cur_[ri], ri, /*multi_bank=*/true, mon_base);
+                    m.arm_due = false;
+                    const uint32_t key = ri * 2u + slot;
+                    const auto     it  = mme_banks_.find(key);
+                    if (it == mme_banks_.end() || !it->second.armed || it->second.tpcs != tpcs) {
+                        m.arm_due      = true;
+                        m.mon_arm_mask = 0;  // arm every monitor entry of the bank
+                        bank_updates.push_back({ key, tpcs });
+                    }
+                    opts.mmes.push_back(m);
+                    continue;
+                }
                 scal_pass_mme m = cumulative ? prepared_mme_cumulative_to_scal(pass_cache_mme_cur_.data(), k_mme, ri,
                                                                                mme_cumulative_plant) :
                                                prepared_mme_to_scal(pass_cache_mme_cur_[ri], ri);
                 m.arm_due       = false;
-                const bool fanout =
-                    !cumulative && (pass_cache_mme_cur_[ri].mme_req & GAUDI_MME_REQ_TPC_FANOUT) != 0u;
                 if (fanout) {
                     // h1403 (W8): the fan-out monitors are configured once per
                     // armed id and re-configured only when their destination
@@ -7942,6 +8193,13 @@ class hlthunk_launcher final : public launcher {
         // into `pass_cache_mme_cur_` by batch_flush(), so nothing is consumed
         // here; the cursor is cleared by the store site or the next flush.
         if (submitted) {
+            if (grouped) {
+                for (const auto & bu : bank_updates) {
+                    mme_bank_state & st = mme_banks_[bu.first];
+                    st.armed            = true;
+                    st.tpcs             = bu.second;
+                }
+            } else {
             // h1391: record every monitor id whose one-time arming program went
             // out before this pass (K=1: the one triple, as before). h1403: a
             // fan-out record also records the destination list its monitors
@@ -7967,6 +8225,7 @@ class hlthunk_launcher final : public launcher {
                         }
                     }
                 }
+            }
             }
         }
         if (timing) {
@@ -8015,6 +8274,10 @@ class hlthunk_launcher final : public launcher {
         // anchors. The full ordered vector is moved.
         pass_cache_mme_cur_.clear();
         if (!pending_mme_.empty()) {
+            // h1410: close the open MoE chunk group on the last record.
+            if (moe_batch_ && pending_mme_.back().prog_last == 0) {
+                pending_mme_.back().prog_last = (uint32_t) batch_chunks_.size();
+            }
             pass_cache_mme_cur_ = std::move(pending_mme_);
             pending_mme_.clear();
         }
@@ -9311,6 +9574,83 @@ bool gaudi_launcher_mme_fence_widen_fanout(launcher & l) {
 bool gaudi_launcher_mme_cumulative(launcher & l, bool on, bool plant) {
     hlthunk_launcher * h = dynamic_cast<hlthunk_launcher *>(&l);
     return h != nullptr && h->mme_cumulative_chain(on, plant);
+}
+
+bool gaudi_launcher_moe_batch_begin(launcher & l) {
+    hlthunk_launcher * h = dynamic_cast<hlthunk_launcher *>(&l);
+    return h != nullptr && h->moe_batch_begin();
+}
+
+void gaudi_launcher_moe_batch_end(launcher & l) {
+    if (hlthunk_launcher * h = dynamic_cast<hlthunk_launcher *>(&l)) {
+        h->moe_batch_end();
+    }
+}
+
+bool gaudi_launcher_moe_batch_active(const launcher & l) {
+    const hlthunk_launcher * h = dynamic_cast<const hlthunk_launcher *>(&l);
+    return h != nullptr && h->moe_batch_active();
+}
+
+void gaudi_launcher_moe_chunk_begin(launcher & l) {
+    if (hlthunk_launcher * h = dynamic_cast<hlthunk_launcher *>(&l)) {
+        h->moe_chunk_begin();
+    }
+}
+
+void gaudi_launcher_moe_chunk_place(launcher & l, uint32_t tpc_offset, uint32_t parts_cap) {
+    if (hlthunk_launcher * h = dynamic_cast<hlthunk_launcher *>(&l)) {
+        h->moe_chunk_place(tpc_offset, parts_cap);
+    }
+}
+
+void gaudi_launcher_moe_batch_set_drop_prevdep(launcher & l, bool drop) {
+    if (hlthunk_launcher * h = dynamic_cast<hlthunk_launcher *>(&l)) {
+        h->moe_batch_set_drop_prevdep(drop);
+    }
+}
+
+uint32_t gaudi_launcher_pass_chunks_left(const launcher & l) {
+    const hlthunk_launcher * h = dynamic_cast<const hlthunk_launcher *>(&l);
+    return h != nullptr ? h->pass_chunks_left() : 0xFFFFFFFFu;
+}
+
+bool gaudi_launcher_mme_claim_slot(launcher & l, mme_claim_slot * slot) {
+    hlthunk_launcher * h = dynamic_cast<hlthunk_launcher *>(&l);
+    if (h == nullptr || slot == nullptr) {
+        return false;
+    }
+    uint32_t mme_sob = 0, cast_sob = 0, bytes = 0, tpc_off = 0, pcap = 0;
+    uint64_t cb_va = 0;
+    if (!h->mme_claim_slot(mme_sob, cast_sob, cb_va, bytes, tpc_off, pcap)) {
+        return false;
+    }
+    slot->mme_sob_id    = mme_sob;
+    slot->cast_sob_id   = cast_sob;
+    slot->cb_va         = cb_va;
+    slot->cb_slot_bytes = bytes;
+    slot->tpc_offset    = tpc_off;
+    slot->parts_cap     = pcap;
+    return true;
+}
+
+bool gaudi_launcher_moe_scratch_reserve(launcher & l, size_t bytes) {
+    hlthunk_launcher * h = dynamic_cast<hlthunk_launcher *>(&l);
+    return h != nullptr && h->moe_scratch_reserve(bytes);
+}
+
+uint64_t gaudi_launcher_claim_scratch(launcher & l, uint32_t tag, size_t bytes) {
+    hlthunk_launcher * h = dynamic_cast<hlthunk_launcher *>(&l);
+    if (h == nullptr) {
+        return l.scratch_slot(tag, bytes);
+    }
+    return h->moe_record_scratch(tag, bytes);
+}
+
+void gaudi_launcher_moe_group_reset(launcher & l) {
+    if (hlthunk_launcher * h = dynamic_cast<hlthunk_launcher *>(&l)) {
+        h->moe_group_reset();
+    }
 }
 
 bool gaudi_launcher_mme_buffers_fenced(launcher & l) {

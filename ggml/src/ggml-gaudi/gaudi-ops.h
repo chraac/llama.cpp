@@ -31,9 +31,11 @@
 
 #include <cstddef>
 #include <cstdint>
-#include <map>
+#include <functional>
 #include <mutex>
 #include <tuple>
+#include <type_traits>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -226,13 +228,37 @@ static constexpr uint32_t kQ4FuseScratchSlotBase = 0x51;
 // history and the launcher scratch handout generations all still match; the
 // owning context's gaudi_dispatch_state holds the state below.
 
+// Hash functors for the pair/tuple keys of gaudi_dispatch_state: std::hash has
+// no std::pair / std::tuple specialization, so mix the element hashes.
+struct gaudi_pair_hash {
+    template <typename A, typename B>
+    size_t operator()(const std::pair<A, B> & p) const noexcept {
+        uint64_t h = (uint64_t) std::hash<A>{}(p.first) * 0x9e3779b97f4a7c15ull;
+        h ^= (uint64_t) std::hash<B>{}(p.second) + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2);
+        return (size_t) h;
+    }
+};
+
+struct gaudi_tuple_hash {
+    template <typename... Ts>
+    size_t operator()(const std::tuple<Ts...> & t) const noexcept {
+        size_t h   = 0;
+        auto   mix = [&h](const auto & v) {
+            h = (size_t) (h ^ ((uint64_t) std::hash<std::decay_t<decltype(v)>>{}(v) + 0x9e3779b97f4a7c15ull +
+                               ((uint64_t) h << 6) + ((uint64_t) h >> 2)));
+        };
+        std::apply([&mix](const auto &... xs) { (mix(xs), ...); }, t);
+        return h;
+    }
+};
+
 struct gaudi_dispatch_state {
     // scalar-f32 broadcast cache (inventory row: "scalar-f32 broadcast
     // cache"): RMS_NORM's eps, SCALE's factor and the attention scale are
     // 4-byte immutable operands; TPC kernels only see tensors, so each
     // distinct bit pattern is uploaded once per fd and reused. Still guarded
     // by g_repack_mu: the upload sub-allocates from the shared arena.
-    std::map<int, std::map<uint32_t, uint64_t>> scalar_f32;
+    std::unordered_map<int, std::unordered_map<uint32_t, uint64_t>> scalar_f32;
 
     // h272: the blk128 packed activation-plane cache, moved off file scope.
     // Key = (fd, plane bytes, activation tensor); value = the plane's arena
@@ -242,7 +268,7 @@ struct gaudi_dispatch_state {
     // the context. The value is an arena sub-allocation: like scalar_f32, this
     // struct must NOT free device memory on destruction (see above); the
     // context teardown drops the keys and release_fd_arena frees the chunks.
-    std::map<std::tuple<int, size_t, const struct ggml_tensor *>, uint64_t> blk128_act;
+    std::unordered_map<std::tuple<int, size_t, const struct ggml_tensor *>, uint64_t, gaudi_tuple_hash> blk128_act;
 
     // h272/D17: the four immutable-table caches (256-byte LUTs and RoPE
     // direction/table planes). They were function-local fd-keyed statics, i.e.
@@ -252,10 +278,10 @@ struct gaudi_dispatch_state {
     // die with the context and a released fd arena can never leave a stale VA
     // behind for a re-created context. All are arena VAs, so this struct still
     // must not free device memory.
-    std::map<int, uint64_t>                    mxfp4_lut;
-    std::map<int, uint64_t>                    iq4_xs_lut;
-    std::map<int, uint64_t>                    rope_dirs;
-    std::map<std::pair<int, uint64_t>, uint64_t> rope_tabs;
+    std::unordered_map<int, uint64_t>                              mxfp4_lut;
+    std::unordered_map<int, uint64_t>                              iq4_xs_lut;
+    std::unordered_map<int, uint64_t>                              rope_dirs;
+    std::unordered_map<std::pair<int, uint64_t>, uint64_t, gaudi_pair_hash> rope_tabs;
 
     // h1201: the scalar-fold constant plane. The l2-norm SCALE folds into the
     // RMS_NORM by handing the fused body a {K} all-equal-s weight; the content
@@ -263,7 +289,7 @@ struct gaudi_dispatch_state {
     // (K=128, s=1/sqrt(128) in practice -> one 512-B slot, not per node). Keyed
     // by (fd, K, s_bits) -> arena VA. An arena sub-allocation like scalar_f32,
     // so this struct must not free device memory on destruction.
-    std::map<std::tuple<int, uint32_t, uint32_t>, uint64_t> rms_scale_consts;
+    std::unordered_map<std::tuple<int, uint32_t, uint32_t>, uint64_t, gaudi_tuple_hash> rms_scale_consts;
 
     // D17: the owning device's arena (arena + lock + per-device counters). The
     // context sets this once in its constructor from the device object; it is
@@ -283,6 +309,15 @@ struct gaudi_dispatch_state {
     // ffn gate and up, Kcur and Vcur) write different planes and the launcher
     // orders neither through the other. Reset at graph entry beside the D6 key.
     uint32_t fused_in_graph = 0;
+
+    // h1410: per-chunk TPC placement for a batched MUL_MAT_ID op's TPC routes.
+    // moe_tpc_offset rotates the chunk's partitions onto a disjoint TPC subset;
+    // moe_parts_cap caps its launches' partition count to that subset size.
+    // Both 0 outside a rotated MoE chunk.
+    uint32_t moe_tpc_offset     = 0;
+    uint32_t moe_parts_cap      = 0;
+    bool     moe_batch_scratch  = false;
+    bool     moe_rotate_gemv_only = false;
 
     // D17/h1359: the D6 cache, moved off file scope to the owning context.
     // quant_cache_state owns the activation-snapshot entries, the epoch counter

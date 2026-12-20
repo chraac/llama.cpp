@@ -256,6 +256,11 @@ struct gaudi_launch_desc {
     // it -- split-K multiplies the work-item count, so the decode cap (S7b)
     // would leave TPCs idle. 0 = use the policy.
     uint32_t          parts_hint;
+    // h1410: rotate partition p onto enabled TPC (tpc_offset + p) % n_tpc.
+    // Used by batched MUL_MAT_ID expert chunks so disjoint chunks of one pass
+    // occupy disjoint TPC subsets instead of all serializing on TPC 0..parts-1.
+    // 0 (the default) keeps every pre-h1410 launch byte-identical.
+    uint32_t          tpc_offset = 0;
     // h1312 Round 2: the number of tokens (columns) this launch processes.
     // The launcher folds a partition's wait launch into its op launch only
     // when this is exactly 1, so a prefill launch keeps the product chunk
@@ -336,6 +341,11 @@ class launcher {
     // the graph's batch_inflight_expected_/words intact for the normal drain.
     // Default: the full synchronize() (the shipped path, byte-identical).
     virtual int drain_claim_cast() { return synchronize(); }
+
+    // h1410: how many passes this launcher has submitted since creation (the
+    // MoE host breakdown divides the delta over one op by the op count). The
+    // mock/stubs never submit a pass and keep 0.
+    virtual uint64_t pass_count() const { return 0; }
 
     // h1357: close the pass being built and submit it. The MME claim calls this
     // before its cast and again after its trim so the claimed op rides a pass of
