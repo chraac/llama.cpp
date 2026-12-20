@@ -144,6 +144,13 @@ set(ELF_MANIFEST_ROWS
     "gemv_f8_e4m3_lanes|1|0|-|gemv_f8_e4m3|-1||||1"
     "gemv_flat|1|0|-||-1||||1"
     "gemv_iq4_xs_lanes|1|1|generic|gemv_iq4_xs|41|ggml_gemv_iq4_xs_lanes|instantiate_gemv_mxfp4|GGML_GAUDI2_KERNEL_GEMV_IQ4_XS|1"
+    # h1413: the CARD-ONLY, deliberately wrong-arithmetic timing control -- the
+    # shipped IQ4_XS decode body with the per-block x_d scalar load replaced by
+    # the constant 1.0f (source under kernels/tests/). Own ELF, loaded by name
+    # through the raw-name seam GGML_GAUDI_IQX_KERNEL (decode, n_tok==1); never
+    # selected by default, no glue blob, no sim test by design. Measured 33 VRF
+    # / 0 VLM / 0 SLM (below the default 40/0/0 spill gate).
+    "gemv_iq4_xs_lanes_constxprobe|1|0|-||-1||||1"
     "gemv_iq4_xs_lanes_tok4|0|1|generic|gemv_iq4_xs|42|ggml_gemv_iq4_xs_lanes_tok4|instantiate_gemv_mxfp4|GGML_GAUDI2_KERNEL_GEMV_IQ4_XS_TOK4|1"
     "gemv_kdim|1|0|-||-1||||1"
     "gemv_lanes|1|0|-||-1||||1"
@@ -333,6 +340,15 @@ set(ELF_MANIFEST_ROWS
     "gemv_q8_0_lanes_splitk4_tok2_diet|0|1|generic|gemv_q8_splitk|52|ggml_gemv_q8_0_lanes_splitk4_tok2_diet|instantiate_q8_splitk|GGML_GAUDI2_KERNEL_Q8_SPLITK_TOK2_DIET|1"
     "gemv_q8_0_lanes_tok4|0|1|generic|gemv_q8_0|23|ggml_gemv_q8_0_lanes_tok4|instantiate_gemv_quant|i,false|1"
     "gemv_q8_0_lanes_tok4_bc|1|1|generic|gemv_q8_0_lanes_tok4_bc|66|ggml_gemv_q8_0_lanes_tok4_bc|instantiate_gemv_q8_0_lanes_bc|GGML_GAUDI2_KERNEL_GEMV_Q8_0_TOK4_BC|1"
+    # h1413: the Q8_0 decode in-plane probe bodies (own ELFs). The shipped
+    # `_lanes` operand list plus an x_pack plane inserted after x_d: xdp reads
+    # the activation bytes from x_q and only the block scale from x_pack; xp
+    # reads both from x_pack. Sim twins bitwise vs the shipped `_lanes` body;
+    # seam-only -- none is dispatched by default, and the default dispatch
+    # allocates no x_pack plane. Measured: xdp 19 VRF, xp 37 VRF, both 0 VLM /
+    # 0 SLM. Own blobs (ids 99 / 98).
+    "gemv_q8_0_lanes_xdp|1|1|generic|gemv_q8_0_lanes_xdp|99|ggml_gemv_q8_0_lanes_xdp|instantiate_gemv_q8_0_lanes_xp|GGML_GAUDI2_KERNEL_GEMV_Q8_0_LANES_XDP|1"
+    "gemv_q8_0_lanes_xp|1|1|generic|gemv_q8_0_lanes_xp|98|ggml_gemv_q8_0_lanes_xp|instantiate_gemv_q8_0_lanes_xp|GGML_GAUDI2_KERNEL_GEMV_Q8_0_LANES_XP|1"
     "gemv_q8_0_splitk16|0|0|-||-1||||1"
     "gemv_q8_0_splitk2|0|0|-||-1||||1"
     "gemv_q8_0_splitk4|0|0|-||-1||||1"

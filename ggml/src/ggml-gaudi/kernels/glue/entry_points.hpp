@@ -313,7 +313,15 @@ enum ggml_gaudi2_kernel : uint32_t {
     // body's. Own ELF so the shipped body stays the A/B control by name; decode
     // dispatch names it through GGML_GAUDI_Q8_KERNEL.
     GGML_GAUDI2_KERNEL_GEMV_Q8_0_LANES_C = 97,
-    GGML_GAUDI2_KERNEL_COUNT    = 98,
+    // h1413: the Q8_0 decode in-plane probe bodies (the shipped `_lanes` operand
+    // list plus an x_pack activation plane inserted after x_d). xp reads the
+    // activation bytes AND the block scale from x_pack; xdp reads the bytes from
+    // x_q and only the scale from x_pack. Own ELFs, sim twins bitwise vs the
+    // shipped body; reached only through the sim and the model-free probe rung
+    // by name -- NOT dispatched by default (the default allocate no x_pack).
+    GGML_GAUDI2_KERNEL_GEMV_Q8_0_LANES_XP = 98,
+    GGML_GAUDI2_KERNEL_GEMV_Q8_0_LANES_XDP = 99,
+    GGML_GAUDI2_KERNEL_COUNT    = 100,
 };
 
 // gated_delta_net row ranges per head: the launch's index-space dim0 is

@@ -44,6 +44,14 @@ set(SPILL_BUDGETS
     # (the campaign's 1B A/B) is a later slot. Reduce the spill before shipping
     # if the price does not clear the bar.
     "gemv_q8_0_lanes_c           21    0   52"
+    # h1413: the Q8_0 decode in-plane probe bodies (sim-tested, seam-only, not
+    # dispatched by default). Measured on the single-file compile at the
+    # project's exact flags (tpc-clang 2.7.33, -Wall -march=gaudi2 -O2): xp
+    # 37 printed VRF (%V0..%V35 + %V_LANE_ID_32) / 0 VLM / 0 SLM; xdp 19 VRF /
+    # 0 VLM / 0 SLM. Pinned to the measured figures so a schedule regression
+    # cannot slide under the default 40-VRF wall.
+    "gemv_q8_0_lanes_xp           37    0    0"
+    "gemv_q8_0_lanes_xdp          19    0    0"
     # h1265: the h307 gemv_q4_0_blk128c4 wright-addressing probe was retired
     # (source deleted).
     # h1180: the SSM_CONV depthwise-conv body. 41 is 40 general VRF +
