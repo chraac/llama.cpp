@@ -4798,6 +4798,83 @@ static bool probe_knob_has_flag(const char * name, unsigned flag) {
     return false;
 }
 
+// h1413: the seam-only probe bodies the model-free SPMU rung launches by name.
+// They are not rows in probe_bodies.def: the builder's card-only registry
+// (docker-gaudi/tools/probe_registry_card_only.def) already classifies each of
+// them as a KERNEL row, and probe_registry_check.py rejects a KERNEL row that
+// is also a PROBE_BODY row ("already a PROBE_BODY row (stale)"). The resolver
+// takes the short alias or the exact ggml_-prefixed name; a bare kernel name
+// is refused (the h1258 two-resolver trap: the fixture's table and the
+// loader's ggml_-strip must agree on one string).
+struct probe_named_body {
+    const char * alias;
+    const char * kernel;
+};
+static constexpr probe_named_body k_probe_named_bodies[] = {
+    { "xp",          "ggml_gemv_q8_0_lanes_xp" },
+    { "xdp",         "ggml_gemv_q8_0_lanes_xdp" },
+    { "iq4_xs",      "ggml_gemv_iq4_xs_lanes" },
+    { "constxprobe", "ggml_gemv_iq4_xs_lanes_constxprobe" },
+};
+
+static const probe_named_body * probe_named_body_for(const char * name, const char * kernel_prefix) {
+    if (name == nullptr || name[0] == '\0') {
+        return nullptr;
+    }
+    const size_t plen = strlen(kernel_prefix);
+    for (const auto & r : k_probe_named_bodies) {
+        if (strncmp(r.kernel, kernel_prefix, plen) != 0) {
+            continue;
+        }
+        if (strcmp(name, r.alias) == 0 || strcmp(name, r.kernel) == 0) {
+            return &r;
+        }
+    }
+    return nullptr;
+}
+
+// h1413: the md5 of the kernel object the hlthunk loader reads for
+// `kernel_name` -- the same path rule as gaudi-kernel-loader.cpp::upload
+// (strip one "ggml_" prefix, append "_gaudi2.o"; $GGML_GAUDI_KERNEL_PATH or
+// ./kernels). The engagement proof is the launcher's `launch trace: <name>`
+// line (GGML_GAUDI_Q8_TRACE=1) plus this md5, printed beside the arm label, so
+// a name that silently selects another ELF cannot pass as the arm.
+static std::string probe_kernel_object_md5(const char * kernel_name, std::string * out_path = nullptr) {
+    std::string base = kernel_name != nullptr ? kernel_name : "";
+    if (base.rfind("ggml_", 0) == 0) {
+        base.erase(0, 5);
+    }
+    const char *      dir  = getenv("GGML_GAUDI_KERNEL_PATH");
+    const std::string path = std::string(dir != nullptr && dir[0] != '\0' ? dir : "./kernels") + "/" + base +
+                             "_gaudi2.o";
+    if (out_path != nullptr) {
+        *out_path = path;
+    }
+    FILE * f = fopen(path.c_str(), "rb");
+    if (f == nullptr) {
+        return "(object-missing)";
+    }
+    if (fseek(f, 0, SEEK_END) != 0) {
+        fclose(f);
+        return "(object-unreadable)";
+    }
+    const long size = ftell(f);
+    if (size <= 0) {
+        fclose(f);
+        return "(object-empty)";
+    }
+    rewind(f);
+    std::vector<uint8_t> bytes((size_t) size);
+    const bool           ok = fread(bytes.data(), 1, bytes.size(), f) == bytes.size();
+    fclose(f);
+    if (!ok) {
+        return "(object-unreadable)";
+    }
+    char md5[33];
+    ecb::md5_hex(bytes.data(), bytes.size(), md5);
+    return std::string(md5);
+}
+
 int rung_gemv_probe() {
     const uint32_t k = gemv_env_u32("GAUDI_GEMV_K", 256);
     const uint32_t n = gemv_env_u32("GAUDI_GEMV_N", 16);
@@ -10773,7 +10850,40 @@ struct spmu_q8_fixture {
     // h1264 item 0: true when the const-x timing control is launched, so the
     // spot-check reference folds xs = 1 instead of the x_d block scale.
     bool              const_x  = false;
+    // h1413: xp/xdp read the packed activation plane; the arm label/origin and
+    // the object md5 are the engagement proof printed beside the launch.
+    bool              xpack_body  = false;
+    uint64_t          xpack_bytes = 0;
+    std::string       arm_label;
+    std::string       object_md5;
+    std::string       object_path;
 };
+
+// h1413: the packed activation plane the xp/xdp Q8_0 readers consume, built
+// exactly as kernels/tests/quantize_q8_1_packprobe_gaudi2.c's PACK=1
+// XD_IN_PLANE=1 contract writes it (and as kernels/tests/gemv_q8_0_lanes_xp_test.cpp
+// models it): per 32-k block b, four 256-B vectors at b*1024 + j*256; byte l
+// of vector j carries x_q[b*32 + 8*j + (l & 7)]; the block's exact x_d f32
+// bits sit at bytes 8..11 of every 64-B group (offsets 8, 72, 136, 200) of
+// every vector.
+static void spmu_q8_fill_xpack(const std::vector<int8_t> & xq, const std::vector<float> & xd,
+                               uint32_t nb, std::vector<int8_t> & xpack) {
+    xpack.assign((size_t) nb * 1024u, 0);
+    for (uint32_t b = 0; b < nb; b++) {
+        for (uint32_t j = 0; j < 4; j++) {
+            for (uint32_t l = 0; l < 256; l++) {
+                xpack[(size_t) b * 1024u + (size_t) j * 256u + l] =
+                    xq[(size_t) b * 32u + (size_t) j * 8u + (l & 7u)];
+            }
+        }
+        for (uint32_t j = 0; j < 4; j++) {
+            for (uint32_t g = 0; g < 4; g++) {
+                const size_t off = (size_t) b * 1024u + (size_t) j * 256u + (size_t) g * 64u + 8u;
+                std::memcpy(&xpack[off], &xd[b], sizeof(float));
+            }
+        }
+    }
+}
 
 static void spmu_q8_fixture_close(spmu_q8_fixture & f) {
     delete f.l;
@@ -10859,6 +10969,75 @@ static bool spmu_q8_fixture_open(spmu_q8_fixture & f, const char * tag,
                              : (q8body_env != nullptr && q8body_env[0] != '\0' ? q8body_env : nullptr);
     const bool   c_body      = q8_alias != nullptr && strcmp(q8_alias, "ggml_gemv_q8_0_lanes_c") == 0;
 
+    // h1413: resolve the body BEFORE the planes so the in-plane arms (xp/xdp)
+    // allocate/fill their extra x_pack operand and every other arm's allocation
+    // stays byte for byte what it was. The precedence is the pre-h1413 one:
+    // GAUDI_SPMU_Q8_KERNEL (split-1 raw override) > shipped_splitk > splitk >
+    // GAUDI_Q8_CONST / GAUDI_SPMU_Q8_BODY > the shipped lanes default.
+    char                     kb[40];
+    const char *             q8name_env = getenv("GAUDI_SPMU_Q8_KERNEL");
+    const probe_named_body * named_body = nullptr;
+    if (q8name_env != nullptr && q8name_env[0] != '\0') {
+        // the h1258 trap: a bare kernel name satisfies two different lookups;
+        // refuse the bare spelling of the h1413 bodies outright.
+        if (strcmp(q8name_env, "gemv_q8_0_lanes_xp") == 0 || strcmp(q8name_env, "gemv_q8_0_lanes_xdp") == 0) {
+            printf("[%s FAIL] GAUDI_SPMU_Q8_KERNEL='%s' is a bare name (use the ggml_ prefix, or"
+                   " GAUDI_SPMU_Q8_BODY=xp|xdp)\n", tag, q8name_env);
+            return false;
+        }
+        // PB_SPLIT1 is the registry's statement that this knob selects split-1
+        // bodies. The guard reads the attribute, so the classification is the
+        // table's, not a second hand-written rule.
+        if ((shipped_splitk || f.splitk != 0) &&
+            probe_knob_has_flag("GAUDI_SPMU_Q8_KERNEL", PB_SPLIT1)) {
+            printf("[%s FAIL] GAUDI_SPMU_Q8_KERNEL is a split-1-only knob (shipped_splitk=%d splitk=%u)\n",
+                   tag, (int) shipped_splitk, f.splitk);
+            return false;
+        }
+        f.kname = q8name_env;
+    } else if (shipped_splitk) {
+        f.kname = probe_body_by_alias(PF_SPMU_Q8, "splitk4")->kernel;
+    } else if (f.splitk != 0) {
+        snprintf(kb, sizeof(kb), "ggml_gemv_q8_0_splitk%u", f.splitk);
+        f.kname = kb;
+    } else if (q8_alias != nullptr) {
+        // h1264 item 0: the const arm (GAUDI_Q8_CONST=1) or a named PF_SPMU_Q8
+        // body (GAUDI_SPMU_Q8_BODY, the prefixed C name included). The alias is
+        // resolved against the table, so a typo is a refusal, not a silent
+        // fallback to the shipped body (the h1249 bare-name trap). h1413: the
+        // seam-only in-plane bodies resolve through probe_named_body_for.
+        const probe_body_row * brow = probe_body_by_alias(PF_SPMU_Q8, q8_alias);
+        if (brow == nullptr) {
+            named_body = probe_named_body_for(q8_alias, "ggml_gemv_q8_0_lanes_");
+        }
+        if (brow == nullptr && named_body == nullptr) {
+            printf("[%s FAIL] unknown q8 body alias '%s' (xp | xdp | ggml_gemv_q8_0_lanes_xp |"
+                   " ggml_gemv_q8_0_lanes_xdp | const | ggml_gemv_q8_0_lanes_c)\n",
+                   tag, q8_alias);
+            return false;
+        }
+        f.kname   = brow != nullptr ? brow->kernel : named_body->kernel;
+        f.const_x = strcmp(f.kname.c_str(), "ggml_gemv_q8_0_lanes_const") == 0;
+    } else {
+        f.kname = probe_body_default(PF_SPMU_Q8);
+    }
+    f.xpack_body = strcmp(f.kname.c_str(), "ggml_gemv_q8_0_lanes_xp") == 0 ||
+                   strcmp(f.kname.c_str(), "ggml_gemv_q8_0_lanes_xdp") == 0;
+    if (f.xpack_body && (shipped_splitk || f.splitk != 0)) {
+        printf("[%s FAIL] %s is a split-1-only body (shipped_splitk=%d splitk=%u)\n", tag,
+               f.kname.c_str(), (int) shipped_splitk, f.splitk);
+        return false;
+    }
+    if (q8_alias != nullptr) {
+        f.arm_label = q8_alias;
+    } else if (q8name_env != nullptr && q8name_env[0] != '\0') {
+        f.arm_label = q8name_env;
+    } else if (f.kname == "ggml_gemv_q8_0_lanes") {
+        f.arm_label = "lanes";
+    } else {
+        f.arm_label = f.kname;
+    }
+
     f.fd = open_device_retry();
     if (f.fd < 0) {
         printf("[%s FAIL] open\n", tag);
@@ -10884,7 +11063,7 @@ static bool spmu_q8_fixture_open(spmu_q8_fixture & f, const char * tag,
     f.wd_bytes = (uint64_t) n * nb * 2;
     f.o_bytes  = (uint64_t) n * 4 * (f.splitk != 0 ? f.splitk : 1);
     f.x_bytes  = f.xq_bytes + f.xd_bytes;
-    uint64_t xq_va = 0, xd_va = 0, wq_va = 0, wd_va = 0, o_va = 0;
+    uint64_t xq_va = 0, xd_va = 0, wq_va = 0, wd_va = 0, o_va = 0, xpack_va = 0;
     {
         const uint64_t sizes[5] = { f.xq_bytes, f.xd_bytes, f.wq_bytes, f.wd_bytes, f.o_bytes };
         uint64_t *     vas[5]   = { &xq_va, &xd_va, &wq_va, &wd_va, &o_va };
@@ -10898,12 +11077,24 @@ static bool spmu_q8_fixture_open(spmu_q8_fixture & f, const char * tag,
             }
         }  // handles leak with the process (bring-up rung)
     }
+    if (f.xpack_body) {
+        // h1413: one extra plane, {nb*1024, 1} i8 bytes (the producer's layout).
+        f.xpack_bytes = (uint64_t) nb * 1024u;
+        const uint64_t h = hlthunk_device_memory_alloc(f.fd, f.xpack_bytes, 0, true, false);
+        xpack_va         = h != 0 ? hlthunk_device_memory_map(f.fd, h, 0) : 0;
+        if (xpack_va == 0) {
+            printf("[%s FAIL] DRAM alloc x_pack (%llu B)\n", tag, (unsigned long long) f.xpack_bytes);
+            spmu_q8_fixture_close(f);
+            return false;
+        }
+    }
 
     std::vector<int8_t>   xq(k);
     std::vector<float>    xd((size_t) nb + (c_body ? 64u : 0u), 0.0f);
     std::vector<int8_t>   wq((size_t) n * k);
     std::vector<uint16_t> wd((size_t) n * nb);
     std::vector<float>    out((size_t) n * (f.splitk != 0 ? f.splitk : 1), -1.0f);
+    std::vector<int8_t>   xpack;
     // rung_q8_perf's fill, verbatim: realistic magnitudes (32 chained products
     // wrap an int16 accumulator, and a 1x1 fixture hid the wrap) and the
     // row-interleaved weight plane (the inverse of the shipped x2 MAC map;
@@ -10913,6 +11104,15 @@ static bool spmu_q8_fixture_open(spmu_q8_fixture & f, const char * tag,
     }
     for (uint32_t b = 0; b < nb; b++) {
         xd[b] = 0.5f + (float) (b % 5) * 0.25f;
+    }
+    if (f.xpack_body) {
+        // h1413 exactness: the in-plane arms get a block scale that is NOT
+        // periodic in b (the sim twin's xd_value form), so a body that reads
+        // another block's scale cannot match. The existing arms keep the fill
+        // above byte for byte, so their staged inputs and output are unchanged.
+        for (uint32_t b = 0; b < nb; b++) {
+            xd[b] = 0.25f + 0.00390625f * (float) ((b * 37u + 11u) % 251u) + 0.5f * (float) (b / 64u);
+        }
     }
     for (uint32_t r = 0; r < n; r++) {
         const uint32_t blk = r / 256, loc = r % 256;
@@ -10925,12 +11125,20 @@ static bool spmu_q8_fixture_open(spmu_q8_fixture & f, const char * tag,
                 ggml_fp32_to_fp16(0.25f + (float) ((row * 13 + b * 7) % 9) * 0.125f);
         }
     }
+    if (f.xpack_body) {
+        spmu_q8_fill_xpack(xq, xd, nb, xpack);
+    }
     if (!(s.copy_h2d_direct(xq_va, xq.data(), f.xq_bytes) &&
           s.copy_h2d_direct(xd_va, xd.data(), f.xd_bytes) &&
           s.copy_h2d_direct(wq_va, wq.data(), f.wq_bytes) &&
           s.copy_h2d_direct(wd_va, wd.data(), f.wd_bytes) &&
           s.copy_h2d_direct(o_va, out.data(), f.o_bytes))) {
         printf("[%s FAIL] staging\n", tag);
+        spmu_q8_fixture_close(f);
+        return false;
+    }
+    if (f.xpack_body && !s.copy_h2d_direct(xpack_va, xpack.data(), (size_t) f.xpack_bytes)) {
+        printf("[%s FAIL] staging x_pack\n", tag);
         spmu_q8_fixture_close(f);
         return false;
     }
@@ -10941,69 +11149,103 @@ static bool spmu_q8_fixture_open(spmu_q8_fixture & f, const char * tag,
         spmu_q8_fixture_close(f);
         return false;
     }
-    char kb[40];
-    // 2026-11-09: the K2 unroll sweep re-run. GAUDI_SPMU_Q8_KERNEL points this
-    // fixture at a split-1 probe body (ggml_gemv_q8_0_k2_u{1,2,4,8,16}); the
-    // k2 bodies take the same planes and descriptor as the lanes body and are
-    // bit-identical in arithmetic. Only legal on the split-1 path.
-    const char * q8name = getenv("GAUDI_SPMU_Q8_KERNEL");
-    if (q8name != nullptr && q8name[0] != '\0') {
-        // PB_SPLIT1 is the registry's statement that this knob selects split-1
-        // bodies. The guard reads the attribute, so the classification is the
-        // table's, not a second hand-written rule.
-        if ((shipped_splitk || f.splitk != 0) &&
-            probe_knob_has_flag("GAUDI_SPMU_Q8_KERNEL", PB_SPLIT1)) {
-            printf("[%s FAIL] GAUDI_SPMU_Q8_KERNEL is a split-1-only knob (shipped_splitk=%d splitk=%u)\n",
-                   tag, (int) shipped_splitk, f.splitk);
-            return false;
-        }
-        f.kname = q8name;
-    } else if (shipped_splitk) {
-        f.kname = probe_body_by_alias(PF_SPMU_Q8, "splitk4")->kernel;
-    } else if (f.splitk != 0) {
-        snprintf(kb, sizeof(kb), "ggml_gemv_q8_0_splitk%u", f.splitk);
-        f.kname = kb;
-    } else if (q8_alias != nullptr) {
-        // h1264 item 0: the const arm (GAUDI_Q8_CONST=1) or a named PF_SPMU_Q8
-        // body (GAUDI_SPMU_Q8_BODY, the prefixed C name included). The alias is
-        // resolved against the table, so a typo is a refusal, not a silent
-        // fallback to the shipped body (the h1249 bare-name trap).
-        const probe_body_row * brow = probe_body_by_alias(PF_SPMU_Q8, q8_alias);
-        if (brow == nullptr) {
-            printf("[%s FAIL] unknown q8 body alias '%s' (const | ggml_gemv_q8_0_lanes_c)\n",
-                   tag, q8_alias);
-            spmu_q8_fixture_close(f);
-            return false;
-        }
-        f.kname   = brow->kernel;
-        f.const_x = strcmp(brow->kernel, "ggml_gemv_q8_0_lanes_const") == 0;
-    } else {
-        f.kname = probe_body_default(PF_SPMU_Q8);
-    }
     f.d = {};
     f.d.kernel_name    = f.kname.c_str();
     // split-K multiplies the item count: (N/256) row blocks x S slices
     f.d.index_space[0] = ((n + 255) / 256) * (f.splitk != 0 ? f.splitk : 1);
     f.d.index_space[1] = 1;  // an unset dim1 empties the column loop (K16)
-    // h155/W-B: the `_bc` body reads x_q through a 4-byte-element i32 view
-    // {K/4, n} (one packed load feeds four broadcasts); every other q8 body
-    // takes one byte per element. The raw bytes and the spot-check below are
-    // unchanged -- the arithmetic is identical.
-    const bool q8_bc = f.kname.size() > 3 &&
-                       f.kname.compare(f.kname.size() - 3, 3, "_bc") == 0;
-    if (q8_bc) {
-        f.d.tensors[0] = { xq_va, { k / 4, 1, 0, 0, 0 }, 4, {} };
-    } else {
+    if (f.xpack_body) {
+        // h1413: xp/xdp take x_pack in the kernel's tensor order
+        // (x_q, x_d, x_pack, w_q, w_d, output) with the same index space as
+        // the shipped body (dim0 = N_pad/256, dim1 = n columns = 1 here).
+        // The launcher appends mailbox/dep_idx/word after the caller's
+        // operands, so the kernel's 9-parameter signature matches this form.
         f.d.tensors[0] = { xq_va, { k, 1, 0, 0, 0 }, 1, {} };
+        f.d.tensors[1] = { xd_va, { nb, 1, 0, 0, 0 }, 4, {} };
+        f.d.tensors[2] = { xpack_va, { (uint32_t) ((uint64_t) nb * 1024u), 1, 0, 0, 0 }, 1, {} };
+        f.d.tensors[3] = { wq_va, { n * k, 0, 0, 0, 0 }, 1, {} };
+        f.d.tensors[4] = { wd_va, { n, nb, 0, 0, 0 }, 2, {} };
+        f.d.tensors[5] = { o_va, { n, 1, 0, 0, 0 }, 4, {} };
+        f.d.n_inputs   = 5;
+    } else {
+        // h155/W-B: the `_bc` body reads x_q through a 4-byte-element i32 view
+        // {K/4, n} (one packed load feeds four broadcasts); every other q8 body
+        // takes one byte per element. The raw bytes and the spot-check below are
+        // unchanged -- the arithmetic is identical.
+        const bool q8_bc = f.kname.size() > 3 &&
+                           f.kname.compare(f.kname.size() - 3, 3, "_bc") == 0;
+        if (q8_bc) {
+            f.d.tensors[0] = { xq_va, { k / 4, 1, 0, 0, 0 }, 4, {} };
+        } else {
+            f.d.tensors[0] = { xq_va, { k, 1, 0, 0, 0 }, 1, {} };
+        }
+        f.d.tensors[1] = { xd_va, { nb, 1, 0, 0, 0 }, 4, {} };
+        f.d.tensors[2] = { wq_va, { n * k, 0, 0, 0, 0 }, 1, {} };  // flat bytes
+        f.d.tensors[3] = { wd_va, { n, nb, 0, 0, 0 }, 2, {} };
+        f.d.tensors[4] = { o_va, { n, f.splitk != 0 ? f.splitk : 1, 0, 0, 0 }, 4, {} };
+        f.d.n_inputs   = 4;
     }
-    f.d.tensors[1]     = { xd_va, { nb, 1, 0, 0, 0 }, 4, {} };
-    f.d.tensors[2]     = { wq_va, { n * k, 0, 0, 0, 0 }, 1, {} };  // flat bytes
-    f.d.tensors[3]     = { wd_va, { n, nb, 0, 0, 0 }, 2, {} };
-    f.d.tensors[4]     = { o_va, { n, f.splitk != 0 ? f.splitk : 1, 0, 0, 0 }, 4, {} };
-    f.d.n_inputs       = 4;
-    f.d.n_outputs      = 1;
+    f.d.n_outputs = 1;
 
-    if (f.l->launch(f.d) != 0 || !s.copy_d2h_direct(out.data(), o_va, f.o_bytes)) {
+    // h1413 engagement proof: the arm label, the name the descriptor actually
+    // launched, and the md5 of the object the loader reads for that name.
+    f.object_md5 = probe_kernel_object_md5(f.d.kernel_name, &f.object_path);
+    printf("[SPMU q8] arm=%s desc_body=%s object_md5=%s obj=%s index_space={%u,%u} n_in=%u n_out=%u"
+           " parts=%u mask=0x%x\n",
+           f.arm_label.c_str(), f.d.kernel_name, f.object_md5.c_str(), f.object_path.c_str(),
+           f.d.index_space[0], f.d.index_space[1], f.d.n_inputs, f.d.n_outputs, f.parts, f.mask);
+
+    if (f.xpack_body) {
+        // h1413 exactness: the shipped `_lanes` body on the SAME planes and
+        // index space (its 4-input descriptor) vs the in-plane arm, compared
+        // word for word on the device readback. Any bit mismatch fails the rung.
+        const char *      ref_kname = probe_body_default(PF_SPMU_Q8);
+        gaudi_launch_desc ref_d     = f.d;
+        ref_d.kernel_name           = ref_kname;
+        ref_d.tensors[0]            = f.d.tensors[0];  // x_q
+        ref_d.tensors[1]            = f.d.tensors[1];  // x_d
+        ref_d.tensors[2]            = f.d.tensors[3];  // w_q
+        ref_d.tensors[3]            = f.d.tensors[4];  // w_d
+        ref_d.tensors[4]            = f.d.tensors[5];  // output
+        ref_d.tensors[5]            = {};
+        ref_d.n_inputs              = 4;
+        ref_d.n_outputs             = 1;
+        std::vector<float> ref_out((size_t) n, 0.0f);
+        if (f.l->launch(ref_d) != 0 || !s.copy_d2h_direct(ref_out.data(), o_va, (uint64_t) n * 4)) {
+            printf("[%s FAIL] q8 exactness reference launch/readback\n", tag);
+            spmu_q8_fixture_close(f);
+            return false;
+        }
+        if (f.l->launch(f.d) != 0 || !s.copy_d2h_direct(out.data(), o_va, f.o_bytes)) {
+            printf("[%s FAIL] launch/readback\n", tag);
+            spmu_q8_fixture_close(f);
+            return false;
+        }
+        uint32_t  mismatches = 0;
+        long long first_diff = -1;
+        for (uint32_t i = 0; i < n; i++) {
+            uint32_t a = 0, b = 0;
+            std::memcpy(&a, &ref_out[i], sizeof(a));
+            std::memcpy(&b, &out[i], sizeof(b));
+            if (a != b) {
+                if (first_diff < 0) {
+                    first_diff = (long long) i;
+                }
+                mismatches++;
+            }
+        }
+        const std::string ref_md5 = probe_kernel_object_md5(ref_kname);
+        printf("[%s q8 exactness] ref_body=%s ref_md5=%s vs arm=%s body=%s md5=%s words=%u"
+               " mismatches=%u first_diff=%lld -> %s\n",
+               tag, ref_kname, ref_md5.c_str(), f.arm_label.c_str(), f.d.kernel_name,
+               f.object_md5.c_str(), n, mismatches, first_diff, mismatches == 0 ? "PASS" : "FAIL");
+        if (mismatches != 0) {
+            printf("[%s FAIL] q8 exactness: %u/%u words differ (first at %lld)\n", tag, mismatches, n,
+                   first_diff);
+            spmu_q8_fixture_close(f);
+            return false;
+        }
+    } else if (f.l->launch(f.d) != 0 || !s.copy_d2h_direct(out.data(), o_va, f.o_bytes)) {
         printf("[%s FAIL] launch/readback\n", tag);
         spmu_q8_fixture_close(f);
         return false;
@@ -11048,8 +11290,9 @@ static bool spmu_q8_fixture_open(spmu_q8_fixture & f, const char * tag,
     }
 
     printf("[%s] q8 stimulus: kernel=%s K=%u N=%u splitk=%u parts=%u mask=0x%x (dcore %u)"
-           " warmup %u (GAUDI_SPMU_WARMUP)\n",
-           tag, f.kname.c_str(), k, n, f.splitk, f.parts, f.mask, f.dcore, f.warm);
+           " warmup %u (GAUDI_SPMU_WARMUP) desc_body=%s md5=%s\n",
+           tag, f.kname.c_str(), k, n, f.splitk, f.parts, f.mask, f.dcore, f.warm,
+           f.d.kernel_name, f.object_md5.c_str());
     return true;
 }
 
@@ -12888,6 +13131,13 @@ static bool spmu_q4x_gu_fixture_run(spmu_q4x_gu_fixture & f, uint32_t n, const c
     return true;
 }
 
+// T21: the mxfp4/iq4_xs decode fixture (h1413: GAUDI_SPMU_STIM=iq4_xs runs
+// the IQ4_XS arm on this same fixture: kvalues_iq4nl LUT, signed f32 w_d, the
+// h25 anchor shape 4096 x 14336, default body ggml_gemv_iq4_xs_lanes;
+// GAUDI_SPMU_MX_KERNEL=ggml_gemv_iq4_xs_lanes_constxprobe, or alias
+// `constxprobe`, launches the const-x probe that is WRONG ARITHMETIC BY
+// DESIGN -- timing only, no spot-check, marked in the output). The planes and
+// row interleave are gemv_mxfp4_lanes_gaudi2.c / gemv_iq4_xs_lanes_gaudi2.c's.
 struct spmu_mx_fixture {
     int               fd   = -1;
     launcher *        l    = nullptr;
@@ -12900,6 +13150,14 @@ struct spmu_mx_fixture {
     uint32_t          mask  = 0x1;
     uint32_t          dcore = 0;
     uint32_t          warm  = 0;
+    // h1413: the same fixture serves the IQ4_XS anchor (kvalues_iq4nl LUT,
+    // signed f32 w_d) and its const-x probe, which is wrong arithmetic by
+    // design (timing only, no spot-check).
+    bool              iq4_xs      = false;
+    bool              wrong_arith = false;
+    std::string       arm_label;
+    std::string       object_md5;
+    std::string       object_path;
 };
 
 static void spmu_mx_fixture_close(spmu_mx_fixture & f) {
@@ -12911,7 +13169,8 @@ static void spmu_mx_fixture_close(spmu_mx_fixture & f) {
     }
 }
 
-static bool spmu_mx_fixture_open(spmu_mx_fixture & f, const char * tag) {
+static bool spmu_mx_fixture_open(spmu_mx_fixture & f, const char * tag,
+                                 const bool iq4_xs = false) {
     const uint32_t k = gemv_env_u32("GAUDI_MX_K", 14336);
     const uint32_t n = gemv_env_u32("GAUDI_MX_N", 4096);
     f.warm           = gemv_env_u32("GAUDI_SPMU_WARMUP", 3);
@@ -12924,12 +13183,72 @@ static bool spmu_mx_fixture_open(spmu_mx_fixture & f, const char * tag) {
     f.n = n;
     f.nb = nb;
 
-    // single-TPC launch: the counter is dcore0/TPC0's EML (see spmu_q8_fixture_open)
-    f.parts = 1;
-    f.mask  = 0x1;
-    f.dcore = 0;
-    env_writer::setenv("GGML_GAUDI_TPC_PARTS", "1", 1);
-    env_writer::setenv("GGML_GAUDI_TPC_DCORE_MASK", "0x1", 1);
+    // h1413: body before planes -- IQ4_XS mode changes the LUT and the signed
+    // weight scale. The short alias or the exact ggml_-prefixed name is
+    // accepted (a bare gemv_iq4_xs_* name is refused, h1258 trap); any other
+    // string keeps the pre-h1413 mx raw-name override for mp4 ablations.
+    const char * env_k    = getenv("GAUDI_SPMU_MX_KERNEL");
+    bool         iq4_mode = iq4_xs;
+    if (env_k != nullptr && env_k[0] != '\0') {
+        const probe_named_body * nb_body = probe_named_body_for(env_k, "ggml_gemv_iq4_xs_lanes");
+        if (nb_body != nullptr) {
+            f.kname  = nb_body->kernel;
+            iq4_mode = true;
+        } else if (std::string(env_k).rfind("gemv_iq4_xs", 0) == 0) {
+            printf("[%s FAIL] GAUDI_SPMU_MX_KERNEL='%s' is a bare name (use the ggml_ prefix;"
+                   " h1258 trap)\n", tag, env_k);
+            return false;
+        } else {
+            f.kname = env_k;
+        }
+    } else {
+        f.kname = iq4_mode ? "ggml_gemv_iq4_xs_lanes" : probe_body_default(PF_SPMU_MX);
+    }
+    if (f.kname.rfind("ggml_gemv_iq4_xs_", 0) == 0) {
+        iq4_mode = true;
+    }
+    if (iq4_xs && !iq4_mode) {
+        printf("[%s FAIL] GAUDI_SPMU_MX_KERNEL='%s' is not an IQ4_XS body (want"
+               " ggml_gemv_iq4_xs_lanes or ggml_gemv_iq4_xs_lanes_constxprobe)\n", tag, f.kname.c_str());
+        return false;
+    }
+    f.iq4_xs      = iq4_mode;
+    f.wrong_arith = strcmp(f.kname.c_str(), "ggml_gemv_iq4_xs_lanes_constxprobe") == 0;
+    f.arm_label   = (env_k != nullptr && env_k[0] != '\0') ? std::string(env_k) : f.kname;
+
+    if (iq4_mode) {
+        // h1413: the IQ4_XS arm takes the h25 anchor's launch regime from the
+        // forwarded launcher knobs when set (GGML_GAUDI_TPC_PARTS=16 and
+        // GGML_GAUDI_TPC_DCORE_MASK=0xF reproduce the single-graph decode
+        // policy that measured 120.24 us); unset = 1 TPC / dcore0 as before.
+        const char * pv = getenv("GGML_GAUDI_TPC_PARTS");
+        const char * mv = getenv("GGML_GAUDI_TPC_DCORE_MASK");
+        f.parts = (pv != nullptr && pv[0] != '\0') ? (uint32_t) strtoul(pv, nullptr, 0) : 1u;
+        if (f.parts == 0) {
+            f.parts = 1;
+        }
+        f.mask = (mv != nullptr && mv[0] != '\0') ? ((uint32_t) strtoul(mv, nullptr, 0) & 0xFu) : 0x1u;
+        if (f.mask == 0) {
+            f.mask = 0x1;
+        }
+        for (f.dcore = 0; f.dcore < 4 && ((f.mask >> f.dcore) & 1u) == 0; f.dcore++) {
+        }
+        if (f.dcore >= 4) {
+            f.dcore = 0;
+        }
+        char eb[24];
+        snprintf(eb, sizeof(eb), "%u", f.parts);
+        env_writer::setenv("GGML_GAUDI_TPC_PARTS", eb, 1);
+        snprintf(eb, sizeof(eb), "0x%x", f.mask);
+        env_writer::setenv("GGML_GAUDI_TPC_DCORE_MASK", eb, 1);
+    } else {
+        // single-TPC launch: the counter is dcore0/TPC0's EML (see spmu_q8_fixture_open)
+        f.parts = 1;
+        f.mask  = 0x1;
+        f.dcore = 0;
+        env_writer::setenv("GGML_GAUDI_TPC_PARTS", "1", 1);
+        env_writer::setenv("GGML_GAUDI_TPC_DCORE_MASK", "0x1", 1);
+    }
 
     f.fd = open_device_retry();
     if (f.fd < 0) {
@@ -12967,9 +13286,12 @@ static bool spmu_mx_fixture_open(spmu_mx_fixture & f, const char * tag) {
     }
 
     // E2M1 doubled decode values (gemv_mxfp4_lanes_gaudi2.c header / ggml
-    // kvalues_fp4), replicated 16x over the 256-byte LUT exactly as the host
-    // repack leaves it.
-    static const int8_t kvals[16] = { 0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12 };
+    // kvalues_fp4), or (IQ4_XS mode) ggml's kvalues_iq4nl, replicated 16x over
+    // the 256-byte LUT exactly as the host repack leaves it.
+    static const int8_t kvals_e2m1[16] = { 0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12 };
+    static const int8_t kvals_iq4nl[16] = { -127, -104, -83, -65, -49, -35, -22, -10,
+                                            1,    13,   25,   38,  53,  69,  89,  113 };
+    const int8_t *      kvals = iq4_mode ? kvals_iq4nl : kvals_e2m1;
     std::vector<int8_t> xq(k);
     std::vector<float>  xd(nb);
     std::vector<uint8_t> wq((size_t) (k / 2) * n);
@@ -12998,7 +13320,14 @@ static bool spmu_mx_fixture_open(spmu_mx_fixture & f, const char * tag) {
                 const uint8_t hi = (uint8_t) ((row * 3 + (k0 + j + 16) * 5) & 0xF);
                 wq[(size_t) (m0 + j) * n + r] = (uint8_t) (lo | (hi << 4));
             }
-            wd[(size_t) b * n + row] = (float) (1 << (b % 3));  // 2^(e-128), e = 128..130
+            if (iq4_mode) {
+                // signed f32 (d * (ls - 32)) is legal for IQ4_XS; keep a
+                // sign-varying exact power of two so a clamp cannot pass.
+                const float mag = (float) (1 << (b % 3));
+                wd[(size_t) b * n + row] = ((row + b) & 1u) ? -mag : mag;
+            } else {
+                wd[(size_t) b * n + row] = (float) (1 << (b % 3));  // 2^(e-128), e = 128..130
+            }
         }
     }
     if (!(s.copy_h2d_direct(xq_va, xq.data(), xq_bytes) &&
@@ -13018,11 +13347,6 @@ static bool spmu_mx_fixture_open(spmu_mx_fixture & f, const char * tag) {
         spmu_mx_fixture_close(f);
         return false;
     }
-    // 2026-11-12: raw-name override for the mx ablation probes (same planes + LUT)
-    {
-        const char * v = getenv("GAUDI_SPMU_MX_KERNEL");
-        f.kname           = (v != nullptr && v[0] != '\0') ? v : probe_body_default(PF_SPMU_MX);
-    }
     f.d               = {};
     f.d.kernel_name   = f.kname.c_str();
     f.d.index_space[0] = (n + 255) / 256;
@@ -13035,13 +13359,24 @@ static bool spmu_mx_fixture_open(spmu_mx_fixture & f, const char * tag) {
     f.d.tensors[5]     = { o_va, { n, 1, 0, 0, 0 }, 4, {} };
     f.d.n_inputs       = 5;
     f.d.n_outputs      = 1;
+    if (f.iq4_xs) {
+        // h1413 engagement proof for the IQ4_XS arms: arm label, the name the
+        // descriptor actually launched, and the md5 of the object loaded for it.
+        f.object_md5 = probe_kernel_object_md5(f.d.kernel_name, &f.object_path);
+        printf("[SPMU iq4_xs] arm=%s desc_body=%s object_md5=%s obj=%s K=%u N=%u n=1"
+               " index_space={%u,%u} parts=%u mask=0x%x%s\n",
+               f.arm_label.c_str(), f.d.kernel_name, f.object_md5.c_str(), f.object_path.c_str(), k, n,
+               f.d.index_space[0], f.d.index_space[1], f.parts, f.mask,
+               f.wrong_arith ? " WRONG-ARITHMETIC PROBE" : "");
+    }
 
     if (f.l->launch(f.d) != 0 || !s.copy_d2h_direct(out.data(), o_va, o_bytes)) {
         printf("[%s FAIL] launch/readback\n", tag);
         spmu_mx_fixture_close(f);
         return false;
     }
-    {  // first-rows spot-check against a double reference (the q8 form)
+    const char * kind = f.iq4_xs ? "iq4_xs" : "mx";
+    if (!f.wrong_arith) {  // first-rows spot-check against a double reference (the q8 form)
         uint32_t       bad          = 0;
         const uint32_t rows_checked = n < 8 ? n : 8;
         for (uint32_t row = 0; row < rows_checked; row++) {
@@ -13052,24 +13387,36 @@ static bool spmu_mx_fixture_open(spmu_mx_fixture & f, const char * tag) {
                 want += (double) xq[kk] * xd[b] * kv * wd[(size_t) b * n + row];
             }
             if (fabs(out[row] - want) > 1e-3 * fabs(want) + 1e-2) {
-                printf("[%s mx] row %u: got %g want %g\n", tag, row, out[row], want);
+                printf("[%s %s] row %u: got %g want %g\n", tag, kind, row, out[row], want);
                 bad++;
             }
         }
-        printf("[%s mx %s] spot-check (first rows checked)\n", tag, bad == 0 ? "PASS" : "FAIL");
+        printf("[%s %s %s] spot-check (first rows checked)\n", tag, kind, bad == 0 ? "PASS" : "FAIL");
         // 2026-11-12: the mx ablation arms are wrong-arithmetic BY DESIGN
         if (bad != 0 && gemv_env_u32("GAUDI_MX_NOSCHECK", 0) != 0) {
-            printf("[%s mx] spot-check skipped by GAUDI_MX_NOSCHECK (ablation arm)\n", tag);
+            printf("[%s %s] spot-check skipped by GAUDI_MX_NOSCHECK (ablation arm)\n", tag, kind);
             bad = 0;
         }
         if (bad != 0) {
             spmu_mx_fixture_close(f);
             return false;
         }
+    } else {
+        // h1413: the const-x probe forces xs = 1.0f -- wrong arithmetic by
+        // design. No correctness check; the rung prints timing and marks it.
+        printf("[%s %s] WRONG-ARITHMETIC PROBE: spot-check skipped by design\n", tag, kind);
     }
 
-    printf("[%s] mx stimulus: kernel=%s K=%u N=%u parts=%u mask=0x%x (dcore %u) warmup %u\n",
-           tag, f.kname.c_str(), k, n, f.parts, f.mask, f.dcore, f.warm);
+    if (f.iq4_xs) {
+        printf("[%s] iq4_xs stimulus: kernel=%s desc_body=%s md5=%s obj=%s K=%u N=%u n=1"
+               " parts=%u mask=0x%x (dcore %u) warmup %u%s\n",
+               tag, f.kname.c_str(), f.d.kernel_name, f.object_md5.c_str(), f.object_path.c_str(), k, n,
+               f.parts, f.mask, f.dcore, f.warm,
+               f.wrong_arith ? " WRONG-ARITHMETIC PROBE" : "");
+    } else {
+        printf("[%s] mx stimulus: kernel=%s K=%u N=%u parts=%u mask=0x%x (dcore %u) warmup %u\n",
+               tag, f.kname.c_str(), k, n, f.parts, f.mask, f.dcore, f.warm);
+    }
     return true;
 }
 
@@ -13339,14 +13686,17 @@ int rung_spmu_probe() {
     const bool   stim_gemv = strcmp(stim, "gemv") == 0;
     const bool   stim_q8s  = strcmp(stim, "q8s") == 0;
     const bool   stim_q8   = strcmp(stim, "q8") == 0 || stim_q8s;
-    const bool   stim_mx   = strcmp(stim, "mx") == 0;
+    // h1413: `iq4_xs` is the IQ4_XS anchor arm of the mx sibling fixture
+    // (kvalues_iq4nl LUT, signed f32 w_d; h25 shape = 4096x14336).
+    const bool   stim_iq4  = strcmp(stim, "iq4_xs") == 0;
+    const bool   stim_mx   = strcmp(stim, "mx") == 0 || stim_iq4;
     const bool   stim_fa   = strcmp(stim, "fa") == 0;
     const bool   stim_q6k  = strcmp(stim, "q6k") == 0;
     const bool   stim_q4x  = strcmp(stim, "q4x") == 0;
     const bool   stim_q4x_gu = strcmp(stim, "q4x_gu") == 0;
     if (!stim_gemv && !stim_q8 && !stim_mx && !stim_fa && !stim_q6k && !stim_q4x && !stim_q4x_gu &&
         strcmp(stim, "stream") != 0) {
-        printf("[SPMU FAIL] unknown GAUDI_SPMU_STIM '%s' (stream | gemv | q8 | q8s | mx | fa | q6k | q4x | q4x_gu)\n", stim);
+        printf("[SPMU FAIL] unknown GAUDI_SPMU_STIM '%s' (stream | gemv | q8 | q8s | mx | iq4_xs | fa | q6k | q4x | q4x_gu)\n", stim);
         return 1;
     }
     // only the stream control warms up inside the counted window (h86/h88);
@@ -13375,7 +13725,7 @@ int rung_spmu_probe() {
     } else if (stim_q8) {
         opened = spmu_q8_fixture_open(q, "SPMU", stim_q8s);
     } else if (stim_mx) {
-        opened = spmu_mx_fixture_open(mx, "SPMU");
+        opened = spmu_mx_fixture_open(mx, "SPMU", stim_iq4);
     } else if (stim_fa) {
         opened = spmu_fa_fixture_open(fa, "SPMU");
     } else if (stim_q6k) {
@@ -13670,7 +14020,9 @@ int rung_spmu_probe() {
         // activation plane re-read once per output row — the regime the f32
         // arm contrasts; split-K adds only the partials already in o_bytes.
         const uint64_t w_bytes    = q.wq_bytes + q.wd_bytes;
-        const uint64_t x_once     = q.x_bytes;
+        // h1413: the in-plane arms stage one extra x_pack plane (0 for every
+        // existing arm, so their lines are unchanged).
+        const uint64_t x_once     = q.x_bytes + q.xpack_bytes;
         const uint64_t o_bytes    = q.o_bytes;
         const uint64_t exp_once   = w_bytes + x_once + o_bytes;
         const uint64_t exp_reread = w_bytes + (uint64_t) q.n * x_once + o_bytes;
@@ -13685,6 +14037,10 @@ int rung_spmu_probe() {
                (unsigned long long) q.wd_bytes, (unsigned long long) x_once,
                (unsigned long long) q.xq_bytes, (unsigned long long) q.xd_bytes,
                (unsigned long long) o_bytes, (unsigned long long) exp_once);
+        if (q.xpack_bytes != 0) {
+            printf("[SPMU q8] x_pack plane: %llu B (%u blocks x 1024) | arm %s body %s\n",
+                   (unsigned long long) q.xpack_bytes, q.nb, q.arm_label.c_str(), q.d.kernel_name);
+        }
         printf("[SPMU q8] activation re-read per row would add %llu B -> %llu B"
                " (kernel %s splitk %u)\n", (unsigned long long) (exp_reread - exp_once),
                (unsigned long long) exp_reread, q.kname.c_str(), q.splitk);
@@ -13694,6 +14050,22 @@ int rung_spmu_probe() {
                per_launch / (double) exp_once, per_launch / (double) exp_reread);
         printf("[SPMU q8] %.1f GB/s at %.1f us/launch median (from the %llu B once expectation,"
                " not from event[0])\n", gbps, med, (unsigned long long) exp_once);
+    } else if (stim_mx && stim_iq4) {
+        // h1413: timing only. The const-x arm is WRONG ARITHMETIC by design
+        // (xs = 1.0f) and is never checked; the body name, descriptor name and
+        // object md5 beside it are the engagement proof.
+        if (mx.wrong_arith) {
+            printf("[SPMU iq4_xs] WRONG-ARITHMETIC PROBE body=%s desc_body=%s md5=%s K=%u N=%u n=1"
+                   " parts=%u mask=0x%x | wall %.1f us/launch median (min %.1f max %.1f) over %u"
+                   " launches (no correctness check)\n",
+                   mx.kname.c_str(), mx.d.kernel_name, mx.object_md5.c_str(), mx.k, mx.n, mx.parts,
+                   mx.mask, med, lo, hi, launches);
+        } else {
+            printf("[SPMU iq4_xs] body=%s desc_body=%s md5=%s K=%u N=%u n=1 parts=%u mask=0x%x"
+                   " | wall %.1f us/launch median (min %.1f max %.1f) over %u launches\n",
+                   mx.kname.c_str(), mx.d.kernel_name, mx.object_md5.c_str(), mx.k, mx.n, mx.parts,
+                   mx.mask, med, lo, hi, launches);
+        }
     } else {
         printf("[SPMU] wall %.1f us/run median (min %.1f max %.1f) | N x plane = %.2f MB\n", med, lo,
                hi, (double) runs * f.plane_bytes / 1e6);
