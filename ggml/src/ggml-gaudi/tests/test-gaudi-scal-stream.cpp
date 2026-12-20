@@ -1904,12 +1904,14 @@ TEST(ScalListCacheHost, DifferentListsSameLengthDifferentKeys) {
     scal_pass_chunk b[2] = { { 0x10000u, 24u, tpc_qid(0) }, { 0x10900u, 24u, tpc_qid(0) } };  // 2nd differs
     scal_pass_opts  opts{};
     opts.recipe_base_va = 0x10000u;
-    const auto ma  = scal_list_cache_key_material(a, 2, opts, opts.recipe_base_va);
-    const auto mb  = scal_list_cache_key_material(b, 2, opts, opts.recipe_base_va);
-    const auto ma2 = scal_list_cache_key_material(a, 2, opts, opts.recipe_base_va);
+    const auto ma = scal_list_cache_key_material(a, 2, opts, opts.recipe_base_va);
+    const auto mb = scal_list_cache_key_material(b, 2, opts, opts.recipe_base_va);
     EXPECT_EQ(ma.size(), mb.size());  // same length
-    EXPECT_NE(scal_list_cache_key(ma), scal_list_cache_key(mb));
-    EXPECT_EQ(scal_list_cache_key(ma), scal_list_cache_key(ma2));  // determinism
+    const uint64_t ka  = scal_list_cache_key_fast_fields(a, 2, opts, opts.recipe_base_va);
+    const uint64_t kb  = scal_list_cache_key_fast_fields(b, 2, opts, opts.recipe_base_va);
+    const uint64_t ka2 = scal_list_cache_key_fast_fields(a, 2, opts, opts.recipe_base_va);
+    EXPECT_NE(ka, kb);
+    EXPECT_EQ(ka, ka2);  // determinism
 }
 
 // (d) an evicted entry is staged again.
@@ -2010,10 +2012,10 @@ TEST(ScalListCacheHost, EvictionLeavesNoOldGenerationEntry) {
     ASSERT_TRUE(run_cache_pass(cache, &c, 1, opts, opts.recipe_base_va, &probe, nullptr, &err)) << err;
     EXPECT_EQ(cache.entries(), 1u);
     // a and b belong to the evicted generation: neither key is found.
-    const auto ma = scal_list_cache_key_material(&a, 1, opts, opts.recipe_base_va);
-    const auto mb = scal_list_cache_key_material(&b, 1, opts, opts.recipe_base_va);
-    EXPECT_EQ(cache.find(ma), nullptr);
-    EXPECT_EQ(cache.find(mb), nullptr);
+    const uint64_t ka = scal_list_cache_key_fast_fields(&a, 1, opts, opts.recipe_base_va);
+    const uint64_t kb = scal_list_cache_key_fast_fields(&b, 1, opts, opts.recipe_base_va);
+    EXPECT_EQ(cache.find_fast(ka, &a, 1, opts, opts.recipe_base_va), nullptr);
+    EXPECT_EQ(cache.find_fast(kb, &b, 1, opts, opts.recipe_base_va), nullptr);
     EXPECT_EQ(cache.hits(), 0u);  // the two lookups above did not hit
 }
 
@@ -2115,7 +2117,8 @@ TEST(ScalListCacheHost, PrefixedFlagChangesTheListCacheKey) {
     const auto mp = scal_list_cache_key_material(plain, 3, opts, opts.recipe_base_va);
     const auto mf = scal_list_cache_key_material(prefixed, 3, opts, opts.recipe_base_va);
     EXPECT_NE(mp, mf);
-    EXPECT_NE(scal_list_cache_key(mp), scal_list_cache_key(mf));
+    EXPECT_NE(scal_list_cache_key_fast_fields(plain, 3, opts, opts.recipe_base_va),
+              scal_list_cache_key_fast_fields(prefixed, 3, opts, opts.recipe_base_va));
 
     // No cross-hit: the plain list is staged first, then the prefixed list
     // misses (it is not served the plain list) and stages its own entry.
@@ -2174,117 +2177,16 @@ TEST(ScalListCacheHost, PrefixAndRoundIndicesComposeAndReplayIdentically) {
     const auto m_replayed = scal_list_cache_key_material(replayed.data(), replayed.size(), opts,
                                                          opts.recipe_base_va);
     EXPECT_EQ(m_build, m_replayed);
-    EXPECT_EQ(scal_list_cache_key(m_build), scal_list_cache_key(m_replayed));
+    EXPECT_EQ(scal_list_cache_key_fast_fields(built, 4, opts, opts.recipe_base_va),
+              scal_list_cache_key_fast_fields(replayed.data(), replayed.size(), opts, opts.recipe_base_va));
 }
 
 // ---------------------------------------------------------------------------
-// h1375/h1385: GGML_GAUDI_LIST_KEY_FAST — the fast list-cache key path
-// (word-wise field hash, no material build on hits, full verdict). Default ON
-// since h1385; exactly "0" is the OFF arm. Host-only.
+// The fast list-cache key path: word-wise field hash, no material build on
+// hits, full field-vs-material verdict. Host-only.
 // ---------------------------------------------------------------------------
-struct list_key_fast_guard {
-    explicit list_key_fast_guard(bool on) {
-        // h1385: the fast key path is default ON; exactly "0" opts out.
-        env_writer::setenv("GGML_GAUDI_LIST_KEY_FAST", on ? "1" : "0", 1);
-        scal_pass_knobs::instance().reset();  // explicit: the knob is read once per process
-    }
-    ~list_key_fast_guard() {
-        env_writer::unsetenv("GGML_GAUDI_LIST_KEY_FAST");
-        scal_pass_knobs::instance().reset();
-    }
-};
-
-struct cache_pass_record {
-    uint32_t             stage_calls   = 0;
-    uint32_t             last_off      = 0;
-    uint32_t             area_bytes    = 0;
-    uint32_t             program_bytes = 0;
-    uint32_t             staged_bytes  = 0;
-    uint32_t             n_lists       = 0;
-    std::vector<uint8_t> program;
-    uint64_t             hits = 0, misses = 0, staged = 0;
-    size_t               entries = 0;
-};
-
-// The same pass sequence on a fresh cache, under the requested arm: misses,
-// hits, a second distinct pass, an all-or-nothing eviction and a 2-chunk pass.
-// The test asserts the two arms produce identical records pass by pass.
-static std::vector<cache_pass_record> run_cache_arm_sequence(bool fast) {
-    list_key_fast_guard guard(fast);
-    scal_pass_opts      opts{};
-    opts.recipe_base_va = 0x10000u;
-    scal_list_cache cache;
-    cache.configure(true, 1024);  // two 512-B list slots -> eviction happens
-    list_cache_probe probe;
-    std::string      err;
-    scal_pass_chunk  a       = { 0x10000u, 24u, tpc_qid(0) };
-    scal_pass_chunk  b       = { 0x10100u, 24u, tpc_qid(0) };
-    scal_pass_chunk  c       = { 0x10200u, 24u, tpc_qid(0) };
-    scal_pass_chunk  two[2]  = { { 0x10000u, 24u, tpc_qid(0) }, { 0x10100u, 24u, tpc_qid(0) } };
-
-    std::vector<cache_pass_record> out;
-    auto record = [&](uint32_t before_stage, const scal_tpc_pass_plan & plan) {
-        cache_pass_record r;
-        r.stage_calls   = probe.stage_calls - before_stage;
-        r.last_off      = probe.last_off;
-        r.area_bytes    = plan.area_bytes;
-        r.program_bytes = plan.program_bytes;
-        r.staged_bytes  = plan.staged_bytes;
-        r.n_lists       = plan.n_lists;
-        r.program       = probe.last_program;
-        r.hits          = cache.hits();
-        r.misses        = cache.misses();
-        r.staged        = cache.staged_bytes();
-        r.entries       = cache.entries();
-        out.push_back(std::move(r));
-    };
-    auto run = [&](const scal_pass_chunk * chunks, size_t n) {
-        const uint32_t      before = probe.stage_calls;
-        scal_tpc_pass_plan  plan;
-        EXPECT_TRUE(run_cache_pass(cache, chunks, n, opts, opts.recipe_base_va, &probe, &plan, &err)) << err;
-        record(before, plan);
-    };
-
-    run(&a, 1);      // miss, stage at 0
-    run(&a, 1);      // hit
-    run(&b, 1);      // miss, stage at 512
-    run(&a, 1);      // hit
-    run(&c, 1);      // miss, evicts a and b, stage at 0
-    run(&a, 1);      // miss, stage at 512
-    run(&a, 1);      // hit
-    run(two, 2);     // 2-chunk pass: different key (n), evicts, stage at 0
-    run(two, 2);     // hit
-    return out;
-}
-
-TEST(ScalListCacheHost, FastAndLegacyArmsAgreePassByPass) {
-    const std::vector<cache_pass_record> legacy = run_cache_arm_sequence(false);
-    const std::vector<cache_pass_record> fast   = run_cache_arm_sequence(true);
-    ASSERT_EQ(legacy.size(), fast.size());
-    ASSERT_EQ(legacy.size(), 9u);
-    for (size_t i = 0; i < legacy.size(); i++) {
-        SCOPED_TRACE(i);
-        EXPECT_EQ(fast[i].stage_calls, legacy[i].stage_calls);
-        EXPECT_EQ(fast[i].last_off, legacy[i].last_off);
-        EXPECT_EQ(fast[i].area_bytes, legacy[i].area_bytes);
-        EXPECT_EQ(fast[i].program_bytes, legacy[i].program_bytes);
-        EXPECT_EQ(fast[i].staged_bytes, legacy[i].staged_bytes);
-        EXPECT_EQ(fast[i].n_lists, legacy[i].n_lists);
-        EXPECT_EQ(fast[i].program, legacy[i].program);
-        EXPECT_EQ(fast[i].hits, legacy[i].hits);
-        EXPECT_EQ(fast[i].misses, legacy[i].misses);
-        EXPECT_EQ(fast[i].staged, legacy[i].staged);
-        EXPECT_EQ(fast[i].entries, legacy[i].entries);
-    }
-    // Sanity: the sequence really exercised misses, hits and eviction.
-    EXPECT_GT(fast.back().hits, 0u);
-    EXPECT_GT(fast.back().misses, 0u);
-    EXPECT_GT(fast.back().staged, 0u);
-}
-
 TEST(ScalListCacheHost, FastHitDoesNotBuildKeyMaterial) {
-    list_key_fast_guard guard(true);
-    scal_pass_opts      opts{};
+    scal_pass_opts opts{};
     opts.recipe_base_va = 0x10000u;
     scal_pass_chunk chunks[2] = { { 0x10000u, 24u, tpc_qid(0) }, { 0x10100u, 24u, tpc_qid(0) } };
     scal_list_cache cache;
@@ -2302,23 +2204,6 @@ TEST(ScalListCacheHost, FastHitDoesNotBuildKeyMaterial) {
     EXPECT_EQ(probe.stage_calls, 1u);
     EXPECT_EQ(cache.hits(), 1u);
     EXPECT_EQ(cache.key_scratch(), sentinel);
-    // The legacy arm builds the material into the scratch on every pass.
-    {
-        list_key_fast_guard legacy(false);
-        scal_list_cache      lcache;
-        lcache.configure(true, SCAL_PASS_LIST_CACHE_DEFAULT_BUDGET);
-        list_cache_probe lprobe;
-        ASSERT_TRUE(run_cache_pass(lcache, chunks, 2, opts, opts.recipe_base_va, &lprobe, nullptr, &err))
-            << err;
-        lcache.key_scratch() = sentinel;
-        ASSERT_TRUE(run_cache_pass(lcache, chunks, 2, opts, opts.recipe_base_va, &lprobe, nullptr, &err))
-            << err;
-        EXPECT_EQ(lprobe.stage_calls, 1u);
-        EXPECT_EQ(lcache.hits(), 1u);
-        EXPECT_NE(lcache.key_scratch(), sentinel);  // legacy rebuilt the material on the hit
-        EXPECT_EQ(lcache.key_scratch(),
-                  scal_list_cache_key_material(chunks, 2, opts, opts.recipe_base_va));
-    }
 }
 
 TEST(ScalListCacheHost, FastKeyAndVerdictDiscriminateEveryField) {
@@ -2329,7 +2214,6 @@ TEST(ScalListCacheHost, FastKeyAndVerdictDiscriminateEveryField) {
     const uint64_t base_rb  = opts.recipe_base_va;
     const auto     base_mat = scal_list_cache_key_material(base_chunks, 2, opts, base_rb);
     const uint64_t base_key = scal_list_cache_key_fast_fields(base_chunks, 2, opts, base_rb);
-    EXPECT_EQ(base_key, scal_list_cache_key_fast_material(base_mat));
     EXPECT_TRUE(scal_list_cache_material_matches_fields(base_mat, base_chunks, 2, opts, base_rb));
 
     auto expect_distinct = [&](const std::string & what, const scal_pass_chunk * ch, size_t n,
@@ -2337,7 +2221,6 @@ TEST(ScalListCacheHost, FastKeyAndVerdictDiscriminateEveryField) {
         const auto     m = scal_list_cache_key_material(ch, n, o, rb);
         const uint64_t k = scal_list_cache_key_fast_fields(ch, n, o, rb);
         EXPECT_NE(k, base_key) << what;
-        EXPECT_EQ(k, scal_list_cache_key_fast_material(m)) << what;
         EXPECT_TRUE(scal_list_cache_material_matches_fields(m, ch, n, o, rb)) << what;
         EXPECT_FALSE(scal_list_cache_material_matches_fields(base_mat, ch, n, o, rb)) << what;
     };
@@ -2350,8 +2233,6 @@ TEST(ScalListCacheHost, FastKeyAndVerdictDiscriminateEveryField) {
     EXPECT_EQ(m_null, m_zero);
     EXPECT_TRUE(scal_list_cache_material_matches_fields(m_null, nullptr, 0, opts, base_rb));
     EXPECT_TRUE(scal_list_cache_material_matches_fields(m_null, base_chunks, 0, opts, base_rb));
-    EXPECT_EQ(scal_list_cache_key_fast_fields(nullptr, 0, opts, base_rb),
-              scal_list_cache_key_fast_material(m_null));
 
     // n
     expect_distinct("n", base_chunks, 1, opts, base_rb);
@@ -2434,8 +2315,7 @@ TEST(ScalListCacheHost, FastKeyAndVerdictDiscriminateEveryField) {
 }
 
 TEST(ScalListCacheHost, FastKeyCollisionWithDifferentMaterialIsAMiss) {
-    list_key_fast_guard guard(true);
-    scal_pass_opts      opts{};
+    scal_pass_opts opts{};
     opts.recipe_base_va = 0x10000u;
     scal_pass_chunk a   = { 0x10000u, 24u, tpc_qid(0) };
     scal_pass_chunk b   = { 0x10100u, 24u, tpc_qid(0) };
@@ -2481,9 +2361,12 @@ TEST(ScalListCacheHost, FastKeyCollisionWithDifferentMaterialIsAMiss) {
     EXPECT_EQ(cache.find_fast(key_a, &b, 1, opts, opts.recipe_base_va), nullptr);
 }
 
-static void expect_hit_and_eviction(bool fast) {
-    list_key_fast_guard guard(fast);
-    scal_pass_opts      opts{};
+// Single-arm regression of the list cache's concrete outcomes: a miss stages at
+// the cursor and records an entry, a hit re-submits without staging, a distinct
+// pass misses, a full home clears all-or-nothing and restarts at 0, and an
+// evicted pass misses again.
+TEST(ScalListCacheHost, FastKeyHitMissAndAllOrNothingEvictionOutcomes) {
+    scal_pass_opts opts{};
     opts.recipe_base_va = 0x10000u;
     scal_list_cache cache;
     cache.configure(true, 1024);  // exactly two 512-B list slots
@@ -2498,6 +2381,8 @@ static void expect_hit_and_eviction(bool fast) {
     EXPECT_EQ(probe.last_off, 0u);
     const std::vector<uint8_t> first_program = probe.last_program;
     EXPECT_EQ(cache.entries(), 1u);
+    EXPECT_EQ(cache.misses(), 1u);
+    EXPECT_EQ(cache.hits(), 0u);
 
     // Hit re-submit: no stage, same offset, identical program bytes.
     ASSERT_TRUE(run_cache_pass(cache, &a, 1, opts, opts.recipe_base_va, &probe, nullptr, &err)) << err;
@@ -2505,61 +2390,29 @@ static void expect_hit_and_eviction(bool fast) {
     EXPECT_EQ(probe.last_off, 0u);
     EXPECT_EQ(probe.last_program, first_program);
     EXPECT_EQ(cache.hits(), 1u);
+    EXPECT_EQ(cache.misses(), 1u);
 
     ASSERT_TRUE(run_cache_pass(cache, &b, 1, opts, opts.recipe_base_va, &probe, nullptr, &err)) << err;
     EXPECT_EQ(probe.stage_calls, 2u);
     EXPECT_EQ(probe.last_off, SCAL_PASS_LIST_PAIR_BYTES);
     EXPECT_EQ(cache.entries(), 2u);
+    EXPECT_EQ(cache.misses(), 2u);
 
     // c does not fit: the table clears and c stages at 0.
     ASSERT_TRUE(run_cache_pass(cache, &c, 1, opts, opts.recipe_base_va, &probe, nullptr, &err)) << err;
     EXPECT_EQ(probe.stage_calls, 3u);
     EXPECT_EQ(probe.last_off, 0u);
     EXPECT_EQ(cache.entries(), 1u);
+    EXPECT_EQ(cache.misses(), 3u);
 
     // a was evicted, so it must build + stage again at the next slot.
     ASSERT_TRUE(run_cache_pass(cache, &a, 1, opts, opts.recipe_base_va, &probe, nullptr, &err)) << err;
     EXPECT_EQ(probe.stage_calls, 4u);
     EXPECT_EQ(probe.last_off, SCAL_PASS_LIST_PAIR_BYTES);
     EXPECT_EQ(cache.hits(), 1u);
-}
-
-TEST(ScalListCacheHost, FastAndLegacyArmsShareHitAndEvictionOutcomes) {
-    expect_hit_and_eviction(false);
-    expect_hit_and_eviction(true);
-}
-
-TEST(ScalListCacheHost, ListKeyFastKnobDefaultOnAndOptOut) {
-    // Pure parse: default ON since h1385; OFF only for exactly "0" (nullptr,
-    // empty, "1", "yes", "00" and "false" are all ON).
-    EXPECT_TRUE(scal_list_key_fast_value_on(nullptr));
-    EXPECT_TRUE(scal_list_key_fast_value_on(""));
-    EXPECT_FALSE(scal_list_key_fast_value_on("0"));
-    EXPECT_TRUE(scal_list_key_fast_value_on("1"));
-    EXPECT_TRUE(scal_list_key_fast_value_on("yes"));
-    EXPECT_TRUE(scal_list_key_fast_value_on("00"));
-    EXPECT_TRUE(scal_list_key_fast_value_on("false"));
-
-    // Through the process knob (env_writer resets the tables; reset() is the
-    // explicit re-read).
-    env_writer::unsetenv("GGML_GAUDI_LIST_KEY_FAST");
-    scal_pass_knobs::instance().reset();
-    EXPECT_TRUE(scal_pass_knobs::instance().list_key_fast());
-
-    env_writer::setenv("GGML_GAUDI_LIST_KEY_FAST", "", 1);
-    EXPECT_TRUE(scal_pass_knobs::instance().list_key_fast());
-    env_writer::setenv("GGML_GAUDI_LIST_KEY_FAST", "0", 1);
-    EXPECT_FALSE(scal_pass_knobs::instance().list_key_fast());
-    env_writer::setenv("GGML_GAUDI_LIST_KEY_FAST", "1", 1);
-    EXPECT_TRUE(scal_pass_knobs::instance().list_key_fast());
-    scal_pass_knobs::instance().reset();
-    EXPECT_TRUE(scal_pass_knobs::instance().list_key_fast());
-    env_writer::setenv("GGML_GAUDI_LIST_KEY_FAST", "00", 1);
-    EXPECT_TRUE(scal_pass_knobs::instance().list_key_fast());
-
-    env_writer::unsetenv("GGML_GAUDI_LIST_KEY_FAST");
-    scal_pass_knobs::instance().reset();
-    EXPECT_TRUE(scal_pass_knobs::instance().list_key_fast());
+    EXPECT_EQ(cache.misses(), 4u);
+    EXPECT_EQ(cache.entries(), 2u);
+    EXPECT_EQ(cache.staged_bytes(), 4u * SCAL_PASS_LIST_PAIR_BYTES);
 }
 
 // ---------------------------------------------------------------------------

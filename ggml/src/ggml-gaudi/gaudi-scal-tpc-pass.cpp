@@ -1377,7 +1377,7 @@ scal_pass_bracket effective_pass_bracket(const scal_pass_opts & o) {
                : (o.barrier_bracket ? scal_pass_bracket::dispatch : scal_pass_bracket::none);
 }
 
-// GGML_GAUDI_LIST_KEY_FAST: the word-wise 64-bit hash. The fields are packed
+// The word-wise 64-bit list-cache key hash. The fields are packed
 // injectively into 64-bit words (two u32 fields per word, one u64), so only the
 // hash can collide; every lookup verifies the full material as the verdict.
 constexpr uint64_t SCAL_LIST_FAST_KEY_BASIS = 0x6a09e667f3bcc909ull;
@@ -1395,15 +1395,6 @@ uint64_t scal_list_fast_finish(uint64_t h) {
     h *= 0x94d049bb133111ebull;
     h ^= h >> 31;
     return h;
-}
-
-uint32_t material_read_u32(const std::vector<uint8_t> & m, size_t pos) {
-    return (uint32_t) m[pos] | ((uint32_t) m[pos + 1] << 8) | ((uint32_t) m[pos + 2] << 16) |
-           ((uint32_t) m[pos + 3] << 24);
-}
-
-uint64_t material_read_u64(const std::vector<uint8_t> & m, size_t pos) {
-    return (uint64_t) material_read_u32(m, pos) | ((uint64_t) material_read_u32(m, pos + 4) << 32);
 }
 
 bool material_is_u32(const std::vector<uint8_t> & m, size_t pos, uint32_t v) {
@@ -1503,23 +1494,6 @@ void scal_list_cache::configure(bool on, uint32_t budget_bytes) {
     budget_ = budget_bytes;
 }
 
-const scal_list_cache_entry * scal_list_cache::find(const std::vector<uint8_t> & material) {
-    if (!on_ || material.empty()) {
-        return nullptr;
-    }
-    // OFF keeps the FNV key byte for byte; ON uses the word-wise key of the
-    // same material so legacy find(material) still finds fast-committed entries.
-    const uint64_t key = scal_pass_knobs::instance().list_key_fast()
-                             ? scal_list_cache_key_fast_material(material)
-                             : scal_list_cache_key(material);
-    const auto     it  = entries_.find(key);
-    if (it == entries_.end() || it->second.material != material) {
-        return nullptr;  // absent, or a 64-bit collision the verdict rejects
-    }
-    hits_++;
-    return &it->second;
-}
-
 const scal_list_cache_entry * scal_list_cache::find_fast(uint64_t key, const scal_pass_chunk * chunks, size_t n,
                                                           const scal_pass_opts & build_opts,
                                                           uint64_t recipe_base) {
@@ -1589,17 +1563,6 @@ void scal_list_cache::commit_keyed(uint64_t key, const std::vector<uint8_t> & ma
     cursor_ += plan.area_bytes;
 }
 
-void scal_list_cache::commit(const std::vector<uint8_t> & material, uint32_t off, const scal_tpc_pass_plan & plan,
-                             const std::vector<uint8_t> & program) {
-    if (!on_ || material.empty() || plan.area_bytes == 0) {
-        return;
-    }
-    const uint64_t key = scal_pass_knobs::instance().list_key_fast()
-                             ? scal_list_cache_key_fast_material(material)
-                             : scal_list_cache_key(material);
-    commit_keyed(key, material, off, plan, program);
-}
-
 void scal_list_cache::commit_fast(uint64_t key, const std::vector<uint8_t> & material, uint32_t off,
                                   const scal_tpc_pass_plan & plan, const std::vector<uint8_t> & program) {
     commit_keyed(key, material, off, plan, program);
@@ -1650,17 +1613,6 @@ std::vector<uint8_t> scal_list_cache_key_material(const scal_pass_chunk * chunks
     return m;
 }
 
-uint64_t scal_list_cache_key(const std::vector<uint8_t> & material) {
-    uint64_t h = 1469598103934665603ull;  // FNV-1a offset basis
-    for (uint8_t b : material) {
-        h ^= b;
-        h *= 1099511628211ull;
-    }
-    h ^= (uint64_t) material.size();  // fold the length in explicitly too
-    h *= 1099511628211ull;
-    return h;
-}
-
 uint64_t scal_list_cache_key_fast_fields(const scal_pass_chunk * chunks, size_t n,
                                          const scal_pass_opts & build_opts, uint64_t recipe_base) {
     if (chunks == nullptr) {
@@ -1680,38 +1632,6 @@ uint64_t scal_list_cache_key_fast_fields(const scal_pass_chunk * chunks, size_t 
         scal_list_fast_word(h, chunks[i].cb_va);
         scal_list_fast_word(h, ((uint64_t) chunks[i].cb_size) | ((uint64_t) chunks[i].qid << 32));
         scal_list_fast_word(h, (uint64_t) chunks[i].flags);
-    }
-    return scal_list_fast_finish(h);
-}
-
-uint64_t scal_list_cache_key_fast_material(const std::vector<uint8_t> & material) {
-    uint64_t h = SCAL_LIST_FAST_KEY_BASIS;
-    if (material.size() < 40u || (material.size() - 40u) % 20u != 0u) {
-        // Not a canonical material: mix the raw bytes defensively. The verdict
-        // compares the full material, so this can never produce a false hit.
-        for (uint8_t b : material) {
-            scal_list_fast_word(h, b);
-        }
-        return scal_list_fast_finish(h);
-    }
-    const size_t   n        = (material.size() - 40u) / 20u;
-    const uint32_t list_end = material_read_u32(material, 16);
-    const uint32_t bracket  = material_read_u32(material, 20);
-    const uint32_t skip     = material_read_u32(material, 24);
-    const uint32_t cpu_all  = material_read_u32(material, 28);
-    const uint32_t split    = material_read_u32(material, 32);
-    const uint32_t rounding = material_read_u32(material, 36);
-    scal_list_fast_word(h, material_read_u64(material, 0));
-    scal_list_fast_word(h, material_read_u64(material, 8));
-    scal_list_fast_word(h, ((uint64_t) list_end) | ((uint64_t) bracket << 32));
-    scal_list_fast_word(h, ((uint64_t) skip) | ((uint64_t) cpu_all << 32));
-    scal_list_fast_word(h, ((uint64_t) split) | ((uint64_t) rounding << 32));
-    for (size_t i = 0; i < n; i++) {
-        const size_t pos = 40u + i * 20u;
-        scal_list_fast_word(h, material_read_u64(material, pos));
-        scal_list_fast_word(h, ((uint64_t) material_read_u32(material, pos + 8)) |
-                                   ((uint64_t) material_read_u32(material, pos + 12) << 32));
-        scal_list_fast_word(h, (uint64_t) material_read_u32(material, pos + 16));
     }
     return scal_list_fast_finish(h);
 }
@@ -1772,23 +1692,14 @@ bool scal_tpc_pass_cache_select(scal_list_cache & cache, const scal_pass_chunk *
         return true;
     }
 
-    // h1327: build the key into the cache's scratch, so a pass allocates no
-    // vector; `material` is valid until the next call on this cache.
-    // GGML_GAUDI_LIST_KEY_FAST: hash the canonical fields directly and verify
-    // the stored material against the fields, so a hit never materialises the
-    // key bytes. The material is built only on a miss, for the committed entry.
-    const bool             fast     = scal_pass_knobs::instance().list_key_fast();
-    std::vector<uint8_t> & material = cache.key_scratch();
-    uint64_t               fast_key = 0;
-    const scal_list_cache_entry * hit = nullptr;
-    if (fast) {
-        fast_key = scal_list_cache_key_fast_fields(chunks, n, build_opts, recipe_base);
-        hit      = cache.find_fast(fast_key, chunks, n, build_opts, recipe_base);
-    } else {
-        material.clear();
-        scal_list_cache_key_material_into(material, chunks, n, build_opts, recipe_base);
-        hit = cache.find(material);
-    }
+    // h1327: the key material goes into the cache's scratch, so a miss allocates
+    // no vector; `material` is valid until the next call on this cache.
+    // The key hashes the canonical fields directly and the stored material is
+    // verified against the fields, so a hit never materialises the key bytes.
+    // The material is built only on a miss, for the committed entry.
+    std::vector<uint8_t> &       material = cache.key_scratch();
+    const uint64_t               fast_key = scal_list_cache_key_fast_fields(chunks, n, build_opts, recipe_base);
+    const scal_list_cache_entry * hit     = cache.find_fast(fast_key, chunks, n, build_opts, recipe_base);
     if (hit != nullptr) {
         scal_tpc_pass_plan p = hit->plan;
         p.staged_bytes       = 0;  // nothing was staged this pass
@@ -1802,10 +1713,8 @@ bool scal_tpc_pass_cache_select(scal_list_cache & cache, const scal_pass_chunk *
     }
 
     cache.note_miss();
-    if (fast) {
-        material.clear();
-        scal_list_cache_key_material_into(material, chunks, n, build_opts, recipe_base);
-    }
+    material.clear();
+    scal_list_cache_key_material_into(material, chunks, n, build_opts, recipe_base);
     // The worst case for this pass's list area is one list pair per chunk; the
     // builder never uses more than n_lists (<= n) pairs.
     uint32_t off     = 0;
@@ -1821,11 +1730,7 @@ bool scal_tpc_pass_cache_select(scal_list_cache & cache, const scal_pass_chunk *
         // Store only the program bytes the builder produced, not the whole
         // scratch capacity; then point the caller at it.
         built_program->resize(plan.program_bytes);
-        if (fast) {
-            cache.commit_fast(fast_key, material, off, plan, *built_program);
-        } else {
-            cache.commit(material, off, plan, *built_program);
-        }
+        cache.commit_fast(fast_key, material, off, plan, *built_program);
     } else {
         cache.skip(plan.area_bytes);
     }
@@ -2142,16 +2047,9 @@ bool scal_tpc_pass_submit(int fd, const scal_pass_chunk * chunks, size_t n, cons
                 GGML_LOG_INFO("[gaudi-scal-cache] scal list cache: on, budget %u B (%s)\n", cfg.budget,
                               cfg.budget_is_default ? "default" : "set");
             }
-            // h1375/h1385: the fast key path, default ON since h1385, named
-            // once at engagement (never per pass). The OFF line names the
-            // literal "0" opt-out so a log says which arm ran.
-            if (scal_pass_knobs::instance().list_key_fast()) {
-                GGML_LOG_INFO("[gaudi-scal-cache] scal list cache: fast key path on "
-                              "(GGML_GAUDI_LIST_KEY_FAST)\n");
-            } else {
-                GGML_LOG_INFO("[gaudi-scal-cache] scal list cache: fast key path off "
-                              "(GGML_GAUDI_LIST_KEY_FAST=0)\n");
-            }
+            // The fast key path is the only key path; named once at engagement
+            // (never per pass).
+            GGML_LOG_INFO("[gaudi-scal-cache] scal list cache: fast key path on\n");
         }
         scal_copy * sc = sess.scal_copy_transport();
         if (sc == nullptr) {  // the check above passed; this is unreachable
