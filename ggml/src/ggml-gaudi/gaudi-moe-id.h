@@ -721,10 +721,13 @@ inline const char * add_id_refusal(const ggml_tensor * op) {
 //   ((const uint8_t *) as->data) + e*as->nb[2] + n*K + k):
 //   - each expert is mapped by rule A independently: the mapped [N, K] image
 //     (1 B/element) at plane offset e*N*K in the MME `abt` sense;
-//   - its row_mult vector (f32, 1.0 or 2.0 per row) at e*N floats;
-//   - its TPC N-fastest image at e*tpc_padded_rows(N)*K bytes (h1404
-//     map_tpc_plane applied to that expert's mapped image; NP = N rounded up
-//     to 256).
+//   - its row_mult vector (f32, 1.0 or 2.0 per row) at e*N floats.
+//     These two are the DEFAULT plane (h1409): 1× weight bytes + row_mult.
+//   - OPTIONAL (h1404 geometry, built only with GGML_GAUDI_FP8_TPC_PLANE=1,
+//     default OFF): its TPC N-fastest image at e*tpc_padded_rows(N)*K bytes
+//     (h1404 map_tpc_plane applied to that expert's mapped image; NP = N
+//     rounded up to 256). tpc_expert_bytes()/tpc_bytes() are that opt-in
+//     geometry; the default builder does not allocate it.
 // A strided `as` view (m_v) may carry rows in its base beyond N; the plane
 // builder must use the op view's geometry (N = as->ne[1]) or slice the base
 // plane consistently, and the per-expert scale is model scale_as indexed by
@@ -735,7 +738,7 @@ struct expert_plane_contract {
     uint32_t k                = 0;
     size_t   mme_expert_bytes = 0;  // N*K
     size_t   row_mult_expert  = 0;  // N floats
-    size_t   tpc_expert_bytes = 0;  // padded(N)*K
+    size_t   tpc_expert_bytes = 0;  // padded(N)*K (opt-in TPC image only)
 
     size_t mme_bytes() const { return static_cast<size_t>(n_as) * mme_expert_bytes; }
     size_t row_mult_floats() const { return static_cast<size_t>(n_as) * row_mult_expert; }

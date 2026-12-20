@@ -183,6 +183,14 @@ class backend_knobs {
     // as OFF and warns once in the constructor. Default OFF on landing.
     bool fp8() const { return fp8_; }
 
+    // GGML_GAUDI_FP8_TPC_PLANE (h1409): also build the h1404 TPC decode GEMV
+    // N-fastest weight image (a second plane, 2× weight bytes resident; n_tok
+    // == 1 then runs the TPC GEMV body). STRICT opt-in, default OFF: without
+    // it the plane is one MME `abt` image (1× weight bytes) + row_mult and
+    // n_tok == 1 uses the h1403 MME fp8 claim. Same strict parse as
+    // GGML_GAUDI_FP8.
+    bool fp8_tpc_plane() const { return fp8_tpc_plane_; }
+
     // GGML_GAUDI_MUL_MAT_ID (h1406): the MoE MUL_MAT_ID / ADD_ID claim seam.
     // Same strict parse as GGML_GAUDI_FP8: unset/empty/"0" OFF, "1" ON,
     // anything else invalid -> OFF + one warning. Default OFF on landing.
@@ -294,6 +302,15 @@ class backend_knobs {
             }
         }
         {
+            const char * v = knob_getenv("GGML_GAUDI_FP8_TPC_PLANE");
+            const fp8::knob_parse_result r = fp8::knob_parse(v);
+            fp8_tpc_plane_ = r.enabled;
+            if (!r.ok) {
+                GGML_LOG_WARN("ggml-gaudi: ignoring GGML_GAUDI_FP8_TPC_PLANE=\"%s\" (want \"0\" or \"1\"); "
+                              "the fp8 plane stays one image (no TPC GEMV plane)\n", v);
+            }
+        }
+        {
             const char * v = knob_getenv("GGML_GAUDI_MUL_MAT_ID");
             const moe::knob_parse_result r = moe::knob_parse(v);
             mul_mat_id_ = r.enabled;
@@ -372,6 +389,7 @@ class backend_knobs {
     bool        f16_gemm_         = false;
     bool        mme_mul_mat_      = true;
     bool        fp8_              = false;
+    bool        fp8_tpc_plane_    = false;
     bool        mul_mat_id_       = false;
     bool        claim_extra_      = false;
     bool        claim_scale_off_  = false;

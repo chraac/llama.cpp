@@ -217,6 +217,30 @@ TEST(GaudiFp8, KnobDefaultOffStrictParseAndReadOnce) {
     EXPECT_FALSE(ops_knobs::instance().fp8());
 }
 
+// h1409: GGML_GAUDI_FP8_TPC_PLANE (the optional second weight image) is a
+// strict opt-in, default OFF, parsed once in backend_knobs.
+TEST(GaudiFp8, TpcPlaneKnobDefaultOffStrictParseAndReadOnce) {
+    auto clear = [] { env_writer::unsetenv("GGML_GAUDI_FP8_TPC_PLANE"); };
+    clear();
+    EXPECT_FALSE(backend_knobs::instance().fp8_tpc_plane());
+    for (const char * v : { "", "0" }) {
+        env_writer::setenv("GGML_GAUDI_FP8_TPC_PLANE", v, 1);
+        EXPECT_FALSE(backend_knobs::instance().fp8_tpc_plane()) << v;
+    }
+    env_writer::setenv("GGML_GAUDI_FP8_TPC_PLANE", "1", 1);
+    EXPECT_TRUE(backend_knobs::instance().fp8_tpc_plane());
+    for (const char * v : { "2", "00", "on", "true", " 1", "1 ", "01" }) {
+        env_writer::setenv("GGML_GAUDI_FP8_TPC_PLANE", v, 1);
+        EXPECT_FALSE(backend_knobs::instance().fp8_tpc_plane()) << v;
+    }
+    env_writer::setenv("GGML_GAUDI_FP8_TPC_PLANE", "1", 1);
+    ASSERT_TRUE(backend_knobs::instance().fp8_tpc_plane());
+    raw_env::set("GGML_GAUDI_FP8_TPC_PLANE", "0");
+    EXPECT_TRUE(backend_knobs::instance().fp8_tpc_plane());
+    clear();
+    EXPECT_FALSE(backend_knobs::instance().fp8_tpc_plane());
+}
+
 // ---------------------------------------------------------------------------
 // Mapping rule A (Item 1): exact on normals, scale adjust, row policy.
 // ---------------------------------------------------------------------------
@@ -338,12 +362,17 @@ TEST(GaudiFp8, PlaneSpecSizeAndRefusals) {
     EXPECT_EQ(spec.bytes, (size_t) 5120 * 1024);  // 1 B/element, no expansion
     EXPECT_EQ(spec.row_mult_bytes, (size_t) 1024 * 4);
     EXPECT_EQ(spec.bytes, ggml_nbytes(w));
+    // h1409: the default plane is ONE image (no TPC GEMV plane); the h1404
+    // TPC geometry is opt-in (GGML_GAUDI_FP8_TPC_PLANE=1).
+    EXPECT_EQ(spec.tpc_bytes, (size_t) 0);
+    ASSERT_TRUE(plane_spec_of(w, &spec, true));
+    EXPECT_EQ(spec.tpc_bytes, (size_t) 1 * 1024 * 5120);
 
     // type / rank / view refusals
     ggml_tensor * q4 = ggml_new_tensor_2d(ctx, GGML_TYPE_Q4_0, 5120, 1024);
     EXPECT_FALSE(plane_spec_of(q4, &spec));
-    // h1407: a contiguous 3-D [K, N, n_as] expert weight is admitted (three
-    // planes per expert: MME n_as*n*k, row_mult n_as*n floats, TPC n_as*pad(n)*k).
+    // h1407: a contiguous 3-D [K, N, n_as] expert weight is admitted (default:
+    // MME n_as*n*k + row_mult n_as*n floats; opt-in TPC n_as*pad(n)*k).
     ggml_tensor * w3 = ggml_new_tensor_3d(ctx, GGML_TYPE_F8_E4M3, 5120, 1024, 2);
     ASSERT_TRUE(plane_spec_of(w3, &spec));
     EXPECT_EQ(spec.n, 1024u);
@@ -352,6 +381,8 @@ TEST(GaudiFp8, PlaneSpecSizeAndRefusals) {
     EXPECT_EQ(spec.bytes, (size_t) 2 * 5120 * 1024);
     EXPECT_EQ(spec.row_mult_bytes, (size_t) 2 * 1024 * 4);
     EXPECT_EQ(spec.src_expert_stride, (size_t) 5120 * 1024);
+    EXPECT_EQ(spec.tpc_bytes, (size_t) 0);
+    ASSERT_TRUE(plane_spec_of(w3, &spec, true));
     EXPECT_EQ(spec.tpc_bytes, (size_t) 2 * 1024 * 5120);  // padded(1024) = 1024
     ggml_tensor * base = ggml_new_tensor_2d(ctx, GGML_TYPE_F8_E4M3, 5120, 1024);
     ggml_tensor * view = ggml_view_2d(ctx, base, 5120, 1024, base->nb[1], 0);
@@ -421,6 +452,15 @@ TEST(GaudiFp8, ExpertPlaneMapping) {
     std::vector<float>   rm_bad((size_t) n_as * n, 0.0f);
     map_expert_planes(src.data(), n, k, n_as, 0, plane_bad.data(), rm_bad.data(), nullptr);
     EXPECT_NE(plane_bad, plane);
+    // h1409: tpc == nullptr (the default 1× plane build) writes only the MME
+    // image and row_mult; the MME image is identical to the TPC-built one.
+    std::vector<uint8_t> plane_no_tpc((size_t) n_as * n * k, 0xA5);
+    std::vector<float>   rm_no_tpc((size_t) n_as * n, 0.0f);
+    const uint32_t       remapped_no_tpc =
+        map_expert_planes(src.data(), n, k, n_as, stride, plane_no_tpc.data(), rm_no_tpc.data(), nullptr);
+    EXPECT_EQ(remapped_no_tpc, remapped);
+    EXPECT_EQ(plane_no_tpc, plane);
+    EXPECT_EQ(rm_no_tpc, rm);
 }
 
 // ---------------------------------------------------------------------------
@@ -702,13 +742,16 @@ TEST(GaudiFp8, PlaneCacheStaleCheck) {
     EXPECT_EQ(pv.tpc_bytes, (size_t) 256 * 512);
     EXPECT_EQ(pv.remapped_rows, 7u);
     EXPECT_EQ(pv.bytes, (size_t) 512 * 64);
-    // h1404: an entry built before the TPC plane existed keeps the MME path
-    ex.fp8plane.allocs.resize(2);
+    // h1409: the default plane entry has two allocations (MME image,
+    // row_mult); tpc_plane_va stays 0 and the claim keeps the MME path at
+    // n_tok == 1.
+    ex.fp8plane.allocs      = { { 11, (uint64_t) 0x2000, 0, true, nullptr },
+                                { 11, (uint64_t) 0x4000, 0, true, nullptr } };
     ASSERT_TRUE(fp8_plane_cached(w, &pv));
+    EXPECT_EQ(pv.plane_va, (uint64_t) 0x2000);
+    EXPECT_EQ(pv.row_mult_va, (uint64_t) 0x4000);
     EXPECT_EQ(pv.tpc_plane_va, (uint64_t) 0);
     EXPECT_EQ(pv.tpc_bytes, (size_t) 0);
-    ex.fp8plane.allocs = { { 11, (uint64_t) 0x2000, 0, true, nullptr },
-                           { 11, (uint64_t) 0x4000, 0, true, nullptr } };
     // a rewritten tensor (new data VA) invalidates the entry
     w->data = (void *) (uintptr_t) 0xCAFEF00D;
     EXPECT_FALSE(fp8_plane_cached(w, &pv));

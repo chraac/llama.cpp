@@ -21,6 +21,9 @@
  */
 
 // gaudi-fp8.cpp — h1403 Item 1: the OCP E4M3 -> Gaudi2 fp8_143 weight plane.
+// h1409: the plane is ONE image of 1 B/weight (plus the f32 row_mult vector);
+// the second (TPC GEMV N-fastest) image is built only with
+// GGML_GAUDI_FP8_TPC_PLANE=1.
 //
 // Built at set_tensor from the host bytes that just arrived (the Q4 f16-copy
 // load-hook pattern): per output row, rule A (gaudi-fp8.h) maps e = 15 codes
@@ -50,7 +53,7 @@
 namespace ggml::gaudi {
 namespace fp8 {
 
-bool plane_spec_of(const ggml_tensor * w, plane_spec * out) {
+bool plane_spec_of(const ggml_tensor * w, plane_spec * out, bool with_tpc) {
     if (w == nullptr || out == nullptr) {
         return false;
     }
@@ -74,7 +77,7 @@ bool plane_spec_of(const ggml_tensor * w, plane_spec * out) {
     out->bytes             = bytes;
     out->row_mult_bytes    = static_cast<size_t>(n) * static_cast<size_t>(n_as) * sizeof(float);
     out->src_expert_stride = n_as > 1 ? w->nb[2] : static_cast<size_t>(n) * static_cast<size_t>(k);
-    out->tpc_bytes         = static_cast<size_t>(n_as) * tpc_plane_bytes(n, k);
+    out->tpc_bytes         = with_tpc ? static_cast<size_t>(n_as) * tpc_plane_bytes(n, k) : 0u;
     return true;
 }
 
@@ -107,7 +110,7 @@ void fp8_entry_clear(gaudi_arena & ar, gaudi_tensor_extra & ex) {
 
 uint64_t fp8_plane_materialise_experts(gaudi_arena & ar, int fd, const ggml_tensor * w, uint32_t n,
                                        uint32_t k, uint32_t n_as, size_t src_expert_stride,
-                                       const void * src, size_t src_size) {
+                                       const void * src, size_t src_size, bool with_tpc) {
     if (fd < 0 || w == nullptr || src == nullptr || n == 0 || k == 0 || n_as == 0) {
         return 0;
     }
@@ -121,7 +124,7 @@ uint64_t fp8_plane_materialise_experts(gaudi_arena & ar, int fd, const ggml_tens
         return 0;
     }
     const size_t mme_bytes = expert_bytes * static_cast<size_t>(n_as);
-    const size_t tpc_bytes = static_cast<size_t>(n_as) * fp8::tpc_plane_bytes(n, k);
+    const size_t tpc_bytes = with_tpc ? static_cast<size_t>(n_as) * fp8::tpc_plane_bytes(n, k) : 0u;
     const size_t rm_bytes  = static_cast<size_t>(n_as) * static_cast<size_t>(n) * sizeof(float);
     // Build the planes and the row_mult vector on the host before touching the
     // arena; the vectors are the only host copies and are freed on return.
@@ -131,13 +134,15 @@ uint64_t fp8_plane_materialise_experts(gaudi_arena & ar, int fd, const ggml_tens
     uint32_t             remapped = 0;
     try {
         plane.resize(mme_bytes);
-        tpc_plane.resize(tpc_bytes);
+        if (with_tpc) {
+            tpc_plane.resize(tpc_bytes);
+        }
         row_mult.resize(static_cast<size_t>(n_as) * static_cast<size_t>(n), 1.0f);
     } catch (const std::exception &) {
         return 0;
     }
     remapped = fp8::map_expert_planes(static_cast<const uint8_t *>(src), n, k, n_as, src_expert_stride, plane.data(),
-                                      row_mult.data(), tpc_plane.data());
+                                      row_mult.data(), with_tpc ? tpc_plane.data() : nullptr);
 
     std::lock_guard<std::mutex> lock(ar.mu);
     // Replace any existing (stale/rebuilt) plane: arena sub-allocations are
@@ -147,17 +152,18 @@ uint64_t fp8_plane_materialise_experts(gaudi_arena & ar, int fd, const ggml_tens
     }
     repack_alloc ap  = repack_alloc_device(ar, fd, mme_bytes);
     repack_alloc am  = repack_alloc_device(ar, fd, rm_bytes);
-    repack_alloc apt = repack_alloc_device(ar, fd, tpc_bytes);
-    if (ap.va == 0 || am.va == 0 || apt.va == 0) {
+    repack_alloc apt = with_tpc ? repack_alloc_device(ar, fd, tpc_bytes) : repack_alloc{};
+    if (ap.va == 0 || am.va == 0 || (with_tpc && apt.va == 0)) {
         return 0;
     }
     if (!gaudi_session_copy_h2d(fd, ap.va, plane.data(), mme_bytes) ||
         !gaudi_session_copy_h2d(fd, am.va, row_mult.data(), rm_bytes) ||
-        !gaudi_session_copy_h2d(fd, apt.va, tpc_plane.data(), tpc_bytes)) {
+        (with_tpc && !gaudi_session_copy_h2d(fd, apt.va, tpc_plane.data(), tpc_bytes))) {
         return 0;
     }
-    ex->fp8plane          = repack_entry{ fd, (uint64_t) w->data, { ap, am, apt } };
-    ex->has_fp8plane      = true;
+    ex->fp8plane     = repack_entry{ fd, (uint64_t) w->data, with_tpc ? std::vector<repack_alloc>{ ap, am, apt }
+                                                                     : std::vector<repack_alloc>{ ap, am } };
+    ex->has_fp8plane = true;
     ex->fp8_remapped_rows = remapped;
     ex->fp8_plane_n       = n;
     ex->fp8_plane_k       = k;
@@ -179,13 +185,13 @@ uint64_t fp8_plane_materialise_experts(gaudi_arena & ar, int fd, const ggml_tens
 }
 
 uint64_t fp8_plane_materialise(gaudi_arena & ar, int fd, const ggml_tensor * w, const void * src,
-                               size_t src_size) {
+                               size_t src_size, bool with_tpc) {
     fp8::plane_spec spec;
-    if (w == nullptr || src == nullptr || !fp8::plane_spec_of(w, &spec) || src_size != spec.bytes) {
+    if (w == nullptr || src == nullptr || !fp8::plane_spec_of(w, &spec, with_tpc) || src_size != spec.bytes) {
         return 0;
     }
     return fp8_plane_materialise_experts(ar, fd, w, spec.n, spec.k, spec.n_as, spec.src_expert_stride, src,
-                                         src_size);
+                                         src_size, with_tpc);
 }
 
 bool fp8_plane_cached(const ggml_tensor * w, fp8::plane_view * out) {
@@ -217,8 +223,9 @@ bool fp8_plane_cached(const ggml_tensor * w, fp8::plane_view * out) {
     out->row_mult_va   = ex->fp8plane.allocs[1].va;
     out->remapped_rows = ex->fp8_remapped_rows;
     out->bytes         = static_cast<size_t>(n) * static_cast<size_t>(k) * static_cast<size_t>(n_as);
-    // h1404: the TPC decode GEMV plane is optional — a plane entry built
-    // before it existed (or a partially failed build) keeps the MME path.
+    // h1404: the TPC decode GEMV plane is optional — an entry built without
+    // GGML_GAUDI_FP8_TPC_PLANE=1 (the h1409 default: two allocations) keeps the
+    // MME path at every n_tok, including n_tok == 1.
     out->tpc_plane_va = 0;
     out->tpc_bytes    = 0;
     if (ex->fp8plane.allocs.size() >= 3 && ex->fp8plane.allocs[2].va != 0) {
@@ -243,18 +250,19 @@ void fp8_plane_forget(gaudi_arena & ar, const ggml_tensor * w) {
 #else  // host-only or non-GNU toolchain
 
 uint64_t fp8_plane_materialise(gaudi_arena & ar, int fd, const ggml_tensor * w, const void * src,
-                               size_t src_size) {
+                               size_t src_size, bool with_tpc) {
     GGML_UNUSED(ar);
     GGML_UNUSED(fd);
     GGML_UNUSED(w);
     GGML_UNUSED(src);
     GGML_UNUSED(src_size);
+    GGML_UNUSED(with_tpc);
     return 0;
 }
 
 uint64_t fp8_plane_materialise_experts(gaudi_arena & ar, int fd, const ggml_tensor * w, uint32_t n,
                                        uint32_t k, uint32_t n_as, size_t src_expert_stride,
-                                       const void * src, size_t src_size) {
+                                       const void * src, size_t src_size, bool with_tpc) {
     GGML_UNUSED(ar);
     GGML_UNUSED(fd);
     GGML_UNUSED(w);
@@ -264,6 +272,7 @@ uint64_t fp8_plane_materialise_experts(gaudi_arena & ar, int fd, const ggml_tens
     GGML_UNUSED(src_expert_stride);
     GGML_UNUSED(src);
     GGML_UNUSED(src_size);
+    GGML_UNUSED(with_tpc);
     return 0;
 }
 

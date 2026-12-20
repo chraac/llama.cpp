@@ -60,6 +60,15 @@
 // claim): unset, empty and exactly "0" are OFF; exactly "1" is ON; anything
 // else is invalid, reads as OFF and warns once per table construction.
 // Default OFF on landing (opt-in until h1405).
+//
+// PLANE (h1409). The resident weight plane is ONE image of 1 B/weight (the
+// rule-A mapped MME `abt` image, byte-identical to the ggml [K, N]
+// K-contiguous weight) plus the f32 row_mult vector. The h1404 TPC decode GEMV
+// N-fastest image is a SECOND image of the same size, built only behind the
+// strict opt-in knob GGML_GAUDI_FP8_TPC_PLANE (default OFF, parsed once in
+// backend_knobs); without it n_tok == 1 runs the h1403 MME fp8 claim. A model
+// whose raw+scales F8 weights fit the card therefore needs ~2× raw bytes
+// resident (the raw tensor + the 1× plane), not 3×.
 
 #ifndef GAUDI_FP8_H_INCLUDED
 #define GAUDI_FP8_H_INCLUDED
@@ -354,8 +363,9 @@ struct plane_view {
     uint64_t row_mult_va  = 0;
     uint32_t remapped_rows = 0;
     size_t   bytes        = 0;
-    // h1404: the TPC decode GEMV plane (N-fastest {NP, K} in the fp8 MAC's
-    // 4-way row-interleaved order; NP = n rounded up to 256).
+    // h1404: the optional TPC decode GEMV plane (N-fastest {NP, K} in the fp8
+    // MAC's 4-way row-interleaved order; NP = n rounded up to 256). Zero
+    // unless the plane was built with GGML_GAUDI_FP8_TPC_PLANE=1 (h1409).
     uint64_t tpc_plane_va  = 0;
     size_t   tpc_bytes     = 0;
 };
@@ -414,10 +424,12 @@ struct plane_spec {
 };
 
 // Dense 2-D F8_E4M3 weight (or a contiguous 3-D [K, N, n_as] base) -> spec.
-// Planes: MME `abt` bytes = n_as*n*k, row_mult = n_as*n floats, TPC plane =
-// n_as*tpc_plane_bytes(n, k). A strided view is refused here (no eager plane);
-// use moe_weight_geometry_ok + fp8_plane_materialise_experts for it.
-bool plane_spec_of(const ggml_tensor * w, plane_spec * out);
+// Planes: MME `abt` bytes = n_as*n*k, row_mult = n_as*n floats; the optional
+// h1404 TPC decode GEMV plane = n_as*tpc_plane_bytes(n, k) is counted only
+// when `with_tpc` (GGML_GAUDI_FP8_TPC_PLANE, default OFF; spec.tpc_bytes is 0
+// otherwise). A strided view is refused here (no eager plane); use
+// moe_weight_geometry_ok + fp8_plane_materialise_experts for it.
+bool plane_spec_of(const ggml_tensor * w, plane_spec * out, bool with_tpc = false);
 
 // h1407: geometry-only readiness for an F8_E4M3 expert weight used by
 // MUL_MAT_ID (3-D [K, N, n_as], dim0 and rows dense, expert slices at nb[2]
@@ -439,8 +451,9 @@ inline bool moe_weight_geometry_ok(const ggml_tensor * w) {
 // h1407: pure host builder for the per-expert planes. `src` holds expert e's
 // [n][k] OCP bytes at offset e * src_expert_stride; `plane` receives
 // n_as*n*k rule-A mapped bytes, `row_mult` n_as*n floats, and `tpc` (when
-// non-null) n_as*tpc_plane_bytes(n,k) N-fastest bytes. Each expert is mapped
-// independently. Returns the total number of rule-A remapped rows.
+// non-null; h1409 default is nullptr, the knob-gated opt-in) n_as *
+// tpc_plane_bytes(n,k) N-fastest bytes. Each expert is mapped independently.
+// Returns the total number of rule-A remapped rows.
 inline uint32_t map_expert_planes(const uint8_t * src, uint32_t n, uint32_t k, uint32_t n_as,
                                   size_t src_expert_stride, uint8_t * plane, float * row_mult,
                                   uint8_t * tpc) {
@@ -463,9 +476,11 @@ inline constexpr uint32_t kScratchCSlot       = 26u;  // bf16 C {N, n_tok}
 inline constexpr uint32_t kScratchPartialSlot = 27u;  // amax partials {64} f32
 inline constexpr uint32_t kScratchXScaleSlot  = 28u;  // dynamic x_scale {1} f32
 
-// Load-hook bounds: the planes are twice the weight's own byte volume (the
-// MME `abt` image + the TPC GEMV N-fastest image); keep a small device-memory
-// margin for the row_mult vector and the allocator page rounding.
+// Load-hook bounds: the default plane is the weight's own byte volume (the
+// MME `abt` image, 1 B/weight) plus the row_mult vector; with the opt-in
+// GGML_GAUDI_FP8_TPC_PLANE=1 the TPC GEMV N-fastest image (spec.tpc_bytes)
+// adds a second image of the same volume. Keep a small device-memory margin
+// for the allocator page rounding.
 inline constexpr size_t kPlaneMemoryMarginBytes = size_t(1) << 30;
 inline constexpr uint32_t kAmaxPartials         = 64u;
 inline constexpr float    kFp8MaxMagnitude      = 240.0f;
@@ -483,18 +498,21 @@ struct gaudi_tensor_extra;
 
 // Materialise the mapped weight plane (+ row_mult vector) in the device arena
 // and install it on w->extra. Returns the plane VA or 0 on refusal/failure.
+// `with_tpc` (GGML_GAUDI_FP8_TPC_PLANE, default OFF) also builds and uploads
+// the h1404 TPC decode GEMV image as allocs[2]; without it the entry has two
+// allocations (MME image, row_mult) and n_tok == 1 uses the MME claim.
 uint64_t fp8_plane_materialise(gaudi_arena & ar, int fd, const ggml_tensor * w, const void * src,
-                               size_t src_size);
+                               size_t src_size, bool with_tpc = false);
 
 // h1407: materialise a 3-D expert-weight plane for an explicit op geometry
 // (n rows, k contraction, n_as experts, `src_expert_stride` bytes between
 // expert slices in `src`). Used for the m_v view (op geometry N < base rows)
 // and for any 3-D plane built lazily from the device bytes at dispatch.
 // Installs the entry on w->extra keyed by w->data; returns the MME plane VA or
-// 0 on refusal/failure.
+// 0 on refusal/failure. `with_tpc` as above.
 uint64_t fp8_plane_materialise_experts(gaudi_arena & ar, int fd, const ggml_tensor * w, uint32_t n,
                                        uint32_t k, uint32_t n_as, size_t src_expert_stride,
-                                       const void * src, size_t src_size);
+                                       const void * src, size_t src_size, bool with_tpc = false);
 
 // Cached plane metadata for w (stale check: entry src == w->data). False when
 // the tensor has no current plane.

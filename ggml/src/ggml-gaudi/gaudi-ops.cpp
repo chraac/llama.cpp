@@ -37,6 +37,7 @@
 #include "gaudi-mme-desc.h"   // h596: the `abt` emitter + the claim seam's plan
 #include "gaudi-moe-id.h"     // h1407: MoE grouping / scale descriptors / chunk planner
 #include "gaudi-ops-knobs.h"  // h1327: every knob read once, in one constructor
+#include "gaudi-backend-knobs.h"  // h1409: GGML_GAUDI_FP8_TPC_PLANE (lazy expert plane)
 #include "gaudi-q6-kernel-name.h"
 #include "gaudi-q8-kernel-name.h"
 #include "gaudi-qids.h"           // h597: gaudi2_qid_dcore for the MME sync-object address
@@ -4284,6 +4285,8 @@ bool mme_mul_mat_kxn_claim(ggml::gaudi::launcher & l,
 //       amax * (1/240), written to scratch)
 //   MME fp8_143_c_bf16 `abt` pair: A fp8 {K, n_tok} x B fp8 {N, K} -> C bf16
 //       {N, n_tok} (the weight plane is rule-A mapped at set_tensor)
+//   [h1404, n_tok == 1 and GGML_GAUDI_FP8_TPC_PLANE=1 only] TPC fp8 GEMV
+//       ggml_gemv_f8_e4m3_lanes over the N-fastest plane instead of the MME
 //   ggml_fp8_epilogue_f32: dst = C * ((w_scale * row_mult) * x_scale)
 // Ordering: quant's cast signal (SOB 0x401) -> MME cast monitors; MME fence ->
 // epilogue. Amax -> quant is the launcher's automatic scratch range RAW edge.
@@ -4368,8 +4371,10 @@ static bool fp8_mul_mat_core(ggml::gaudi::launcher & l, const fp8_claim_operands
     }
 
     // -- all pure guards passed: scratch slots are the first side effect -----
-    // h1404: n_tok == 1 with a TPC plane takes the TPC fp8 GEMV body (no MME C
-    // plane, no epilogue); every other case keeps the h1403 MME path.
+    // h1404: n_tok == 1 with a TPC plane (built only with the opt-in
+    // GGML_GAUDI_FP8_TPC_PLANE=1) takes the TPC fp8 GEMV body (no MME C
+    // plane, no epilogue); every other case, including the h1409 default
+    // n_tok == 1 (no TPC plane), keeps the h1403 MME path.
     const bool tpc_gemv   = (n_tok == 1) && (tpc_plane_va != 0);
     const size_t a_bytes  = (size_t) k * (size_t) n_tok;  // 1 B/element fp8_143
     const size_t c_bytes  = tpc_gemv ? 0u : (size_t) (((n + 127u) / 128u) * 128u) * (size_t) n_tok * 2u;
@@ -6521,7 +6526,8 @@ static bool gaudi_compute_mul_mat_id(ggml::gaudi::launcher &             l,
                 return false;
             }
             if (fp8_plane_materialise_experts(*state.arena, fd, as, (uint32_t) N, (uint32_t) K, (uint32_t) n_as,
-                                              as->nb[2], wbytes.data(), wbytes.size()) == 0) {
+                                              as->nb[2], wbytes.data(), wbytes.size(),
+                                              backend_knobs::instance().fp8_tpc_plane()) == 0) {
                 GGML_LOG_ERROR("ggml-gaudi: moe-id: F8 plane build failed\n");
                 return false;
             }

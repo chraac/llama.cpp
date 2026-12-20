@@ -626,18 +626,21 @@ struct ggml_backend_gaudi_buffer_impl {
             // h1403 Item 1: with GGML_GAUDI_FP8 on, an F8_E4M3 weight gets the
             // rule-A mapped fp8_143 device plane (same byte size as the weight,
             // MME `abt` sense: the ggml [K,N] K-contiguous image is already that
-            // order) plus its f32 [N] row_mult vector (1.0 or 2.0 per row) and
-            // (h1404) the N-fastest 4-way row-interleaved TPC GEMV plane.
+            // order) plus its f32 [N] row_mult vector (1.0 or 2.0 per row).
+            // h1409: the h1404 TPC GEMV N-fastest plane is a SECOND image of
+            // the same size, built only with GGML_GAUDI_FP8_TPC_PLANE=1
+            // (default OFF: n_tok == 1 runs the MME fp8 claim).
             // h1407: a contiguous 3-D [K, N, n_expert] expert weight gets the
-            // same three planes per expert (plane_spec_of accepts it); an m_v
+            // same planes per expert (plane_spec_of accepts it); an m_v
             // view is refused here (its strided layout is not what set_tensor
             // copies) and gets its plane lazily at MUL_MAT_ID dispatch.
             // Built from the host bytes that just arrived; any failure leaves
             // the tensor without a plane and supports_op/claim refuse it.
             if (ggml::gaudi::backend_knobs::instance().fp8() && tensor->type == GGML_TYPE_F8_E4M3 &&
                 tensor->extra != nullptr && data != nullptr && offset == 0 && size == ggml_nbytes(tensor)) {
+                const bool tpc_plane = ggml::gaudi::backend_knobs::instance().fp8_tpc_plane();
                 ggml::gaudi::fp8::plane_spec spec;
-                if (ggml::gaudi::fp8::plane_spec_of(tensor, &spec)) {
+                if (ggml::gaudi::fp8::plane_spec_of(tensor, &spec, tpc_plane)) {
                     size_t free_bytes  = 0;
                     size_t total_bytes = 0;
                     ggml_gaudi_device_memory(from_buffer(buffer)->fd, &free_bytes, &total_bytes);
@@ -647,7 +650,7 @@ struct ggml_backend_gaudi_buffer_impl {
                     if (!plane_failed) {
                         plane_failed = ggml::gaudi::fp8_plane_materialise(*from_buffer(buffer)->arena,
                                                                           from_buffer(buffer)->fd, tensor, data,
-                                                                          size) == 0;
+                                                                          size, tpc_plane) == 0;
                     }
                     if (plane_failed) {
                         static bool fp8_warned = false;
