@@ -2349,6 +2349,21 @@ bool scal_tpc_pass_submit(int fd, const scal_pass_chunk * chunks, size_t n, cons
                 }
             }
         }
+        // h1412: a cast-chain record's arming program also resets the previous
+        // record's cast SOB before arming its chain monitor (the monitor is
+        // level-triggered at arm; a stale value would credit the fence early).
+        if (m.has_arm_reset) {
+            bool dup = false;
+            for (const scal_pass_mme::mme_lbw & e : resets) {
+                if (e.addr == m.arm_reset.addr) {
+                    dup = true;
+                    break;
+                }
+            }
+            if (!dup) {
+                resets.push_back(m.arm_reset);
+            }
+        }
         // h1403 (W8): the arming writes may not fit ONE 256-B program once the
         // fan-out payload banks are included (an armed slot is 5 LBW = 60 B, a
         // payload bank 4 LBW = 48 B; a 4-destination group is 17 LBW = 204 B).

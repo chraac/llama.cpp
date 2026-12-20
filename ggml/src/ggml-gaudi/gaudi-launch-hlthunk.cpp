@@ -1534,6 +1534,10 @@ class hlthunk_launcher final : public launcher {
             // per-partition so_msg patch below (the flag is cleared after the
             // partition build, but the patch runs later).
             const bool mme_cast_launch = mme_cast_armed_;
+            // h1412: is THIS launch the armed cast-chain consumer? Its CB heads
+            // with packet_fence{id 2, target 1, dec 1} on its own TPC's fence 2.
+            const bool mme_cast_chain_launch = mme_cast_chain_next_;
+            mme_cast_chain_next_             = false;
 
             // h1312: when the wait fold is active, each partition's wait chunk
             // bytes and its O(1) content key are captured here (indexed like
@@ -1936,7 +1940,7 @@ class hlthunk_launcher final : public launcher {
                 // vice versa) is required. It is opt-in anyway; disable it while
                 // this form is active so the per-engine set stays authoritative.
                 const bool       cache_on = build_cache_on && batch_op_delay_ == 0 && !(batch_ && launch_form_ == 5) &&
-                                      !mme_fence_launch;
+                                      !mme_fence_launch && !mme_cast_chain_launch;
                 cb_key_rec       key_rec;
                 uint64_t         key = 0;
                 const built_cb * hit = nullptr;
@@ -2017,6 +2021,12 @@ class hlthunk_launcher final : public launcher {
                     // build_program's layout offsets then include the 8-B head, so
                     // the per-partition patches stay right. One-shot per launch.
                     const bool tpc_fence = mme_fence_launch;
+                    // h1412: the cast-chain consumer (quant / bf16 cast of a
+                    // grouped MoE record ri > 0) waits on its own TPC's fence 2,
+                    // credited when the previous record's cast SOB completes.
+                    if (mme_cast_chain_launch) {
+                        prog.fence(2, 1, 1, cb::barrier::msg);
+                    }
                     if (tpc_fence) {
                         prog.fence(3, 1, 1, cb::barrier::msg);
                     }
@@ -2651,6 +2661,8 @@ class hlthunk_launcher final : public launcher {
         moe_tpc_offset_     = 0;
         moe_parts_cap_      = 0;
         moe_drop_prevdep_   = false;
+        mme_cast_chain_next_   = false;
+        mme_cast_chain_record_ = false;
     }
     void moe_batch_set_drop_prevdep(bool drop) { moe_drop_prevdep_ = drop; }
     void moe_chunk_place(uint32_t tpc_offset, uint32_t parts_cap) {
@@ -2838,7 +2850,9 @@ class hlthunk_launcher final : public launcher {
         }
         const uint32_t anchor = (uint32_t) batch_chunks_.size();
         const uint32_t req    = mme_requirement_bits() |
-                             (mme_cumulative_ ? GAUDI_MME_REQ_CUMULATIVE : 0u);
+                             (mme_cumulative_ ? GAUDI_MME_REQ_CUMULATIVE : 0u) |
+                             (mme_cast_chain_record_ ? GAUDI_MME_REQ_CAST_CHAIN : 0u);
+        mme_cast_chain_record_ = false;
         // h1391 gap B: attach the producer launch's actual partition count as
         // this record's cast SOB target (1 when no armed cast was captured,
         // keeping every K=1 cast byte-identical). Consumed by this record.
@@ -2867,6 +2881,8 @@ class hlthunk_launcher final : public launcher {
         prepared_mme_cb0_.clear();
         prepared_mme_cb1_.clear();
         mme_cast_sod_      = 1;
+        mme_cast_chain_next_   = false;
+        mme_cast_chain_record_ = false;
         mme_cumulative_    = false;
         mme_cumulative_plant_ = false;
         mme_fence_next_fanout_ = false;
@@ -2916,6 +2932,19 @@ class hlthunk_launcher final : public launcher {
         mme_cast_sob_   = sob32;
         mme_cast_armed_ = true;
         mme_cast_sod_   = 1;  // re-captured by the armed launch's partition count
+        return true;
+    }
+
+    // h1412: arm the cast-chain fence for the NEXT launch (a grouped MoE record
+    // ri > 0's cast) and mark the next queued MME record so the pass builder
+    // adds the record's chain monitor (watching record ri-1's cast SOB and
+    // crediting this record's TPC fence 2).
+    bool mme_cast_chain_fence() {
+        if (!mme_in_pass_mode() || !moe_batch_) {
+            return false;
+        }
+        mme_cast_chain_next_   = true;
+        mme_cast_chain_record_ = true;
         return true;
     }
 
@@ -3834,6 +3863,10 @@ class hlthunk_launcher final : public launcher {
     // records which monitor ids the one-time arming program has scoped
     // (h1391: per monitor id, so each record's monitor triple is armed once).
     bool                  mme_cast_armed_           = false;
+    // h1412: one-shot cast-chain fence for the next launch, and the flag that
+    // stamps the MME record queued right after it with GAUDI_MME_REQ_CAST_CHAIN.
+    bool                  mme_cast_chain_next_     = false;
+    bool                  mme_cast_chain_record_   = false;
     // h1394: the next MME records queued into this pass use the cumulative-SOB
     // chain (shared 0x401/0x400, cumulative targets). Set by the claim/rung
     // through gaudi_launcher_mme_cumulative; consumed by the flush and cleared
@@ -8106,7 +8139,26 @@ class hlthunk_launcher final : public launcher {
                         }
                     }
                     const uint32_t mon_base = 1344u + (ri * 2u + slot) * 28u;
-                    scal_pass_mme  m = prepared_mme_to_scal(pass_cache_mme_cur_[ri], ri, /*multi_bank=*/true, mon_base);
+                    // h1412: a cast-chain record's cast-launch CB head-waits on
+                    // its own TPC's fence 2; the chain monitor watches the
+                    // previous record's cast SOB and writes that credit.
+                    uint32_t chain_mon_id = 0;
+                    uint32_t chain_sob    = 0;
+                    uint32_t chain_sod    = 0;
+                    uint64_t chain_pay    = 0;
+                    if ((pass_cache_mme_cur_[ri].mme_req & GAUDI_MME_REQ_CAST_CHAIN) != 0u) {
+                        if (ri == 0u || !fanout || pass_cache_mme_cur_[ri].fence_tpc.size() != 1u) {
+                            GGML_LOG_ERROR("ggml-gaudi: scal-pass: cast-chain record %u has no single-TPC "
+                                           "fan-out destination\n", ri);
+                            return false;
+                        }
+                        chain_mon_id = mon_base + 3u;
+                        chain_sob    = gaudi_mme_sob_cast(ri - 1u);
+                        chain_sod    = pass_cache_mme_cur_[ri - 1u].cast_sod;
+                        chain_pay    = gaudi_mme_tpc_fence2_addr(pass_cache_mme_cur_[ri].fence_tpc[0]);
+                    }
+                    scal_pass_mme  m = prepared_mme_to_scal(pass_cache_mme_cur_[ri], ri, /*multi_bank=*/true, mon_base,
+                                                            chain_mon_id, chain_sob, chain_sod, chain_pay);
                     m.arm_due = false;
                     const uint32_t key = ri * 2u + slot;
                     const auto     it  = mme_banks_.find(key);
@@ -8128,7 +8180,13 @@ class hlthunk_launcher final : public launcher {
                     // geometry changes. Build the mask of mon[] entries that
                     // need (re)writing: the cast monitors if never armed, and
                     // every fan-out group whose required count differs from the
-                    // count it was last configured with.
+                    // count it was last configured with OR whose destination
+                    // TPCs differ from the configured ones. h1412: each
+                    // destination's payload address is that TPC's fence
+                    // register, and a rotated single-record MoE chunk has an
+                    // arbitrary one-TPC destination list (count 1 every pass,
+                    // TPC varying), so the destination identity -- not just the
+                    // count -- is part of the geometry.
                     const std::vector<uint8_t> & tpcs = pass_cache_mme_cur_[ri].fence_tpc;
                     const uint32_t               n_dst = (uint32_t) tpcs.size();
                     const bool has_cast = (pass_cache_mme_cur_[ri].mme_req & GAUDI_MME_REQ_CAST_MONITORS) != 0u;
@@ -8148,7 +8206,10 @@ class hlthunk_launcher final : public launcher {
                         const uint32_t g = d / gaudi_mme_fanout_group;
                         const uint32_t cnt =
                             n_dst - d < gaudi_mme_fanout_group ? n_dst - d : gaudi_mme_fanout_group;
-                        if (g < gaudi_mme_fanout_max_groups && mme_fanout_group_cnt_[g] != cnt) {
+                        const bool dst_same =
+                            g < gaudi_mme_fanout_max_groups &&
+                            mme_fanout_group_matches(mme_fanout_armed_tpcs_, tpcs, g);
+                        if (g < gaudi_mme_fanout_max_groups && (!dst_same || mme_fanout_group_cnt_[g] != cnt)) {
                             for (uint32_t j = 0; j < cnt && fan_base + d + j < m.n_mon; j++) {
                                 mask |= 1u << (fan_base + d + j);
                             }
@@ -9559,6 +9620,11 @@ void gaudi_launcher_clear_pending_mme(launcher & l) {
 bool gaudi_launcher_mme_cast_signal(launcher & l, uint32_t sob32) {
     hlthunk_launcher * h = dynamic_cast<hlthunk_launcher *>(&l);
     return h != nullptr && h->mme_cast_signal(sob32);
+}
+
+bool gaudi_launcher_mme_cast_chain_fence(launcher & l) {
+    hlthunk_launcher * h = dynamic_cast<hlthunk_launcher *>(&l);
+    return h != nullptr && h->mme_cast_chain_fence();
 }
 
 bool gaudi_launcher_mme_fence_widen(launcher & l) {

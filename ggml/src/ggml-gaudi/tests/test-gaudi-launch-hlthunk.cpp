@@ -2926,6 +2926,79 @@ TEST(GaudiMmeFanout, MultiBankMonitorLayout) {
     EXPECT_EQ(m0.mon[2].id, 1312u);
 }
 
+// h1412: the legacy fan-out monitor re-arm must compare the destination TPC
+// identity, not only the destination count. A rotated single-record MoE chunk
+// has one destination on every pass (count 1) but a different TPC each time;
+// its monitor payload address is that TPC's fence register, so a count-only
+// check left the previous pass's fence address in place (the epilogue then
+// waits on a fence nobody credits).
+TEST(GaudiMmeFanout, CastChainMonitorLayout) {
+    using namespace ggml::gaudi;
+    prepared_pass_table::mme_record rec{};
+    rec.present                               = true;
+    rec.raw.present                           = 1;
+    rec.raw.cb_bytes                          = 776;
+    rec.raw.cb_dev_va                         = 0x100000820ull;
+    rec.raw.recipe_base_offset                = 0x820;
+    rec.raw.recipe_base_index                 = 0;
+    rec.raw.target_value                      = 5;
+    rec.raw.cmpt_group_index                  = 0;
+    rec.raw.static_chunks                     = 2;
+    rec.raw.static_ecb_list_eng_offset_chunks = 1;
+    rec.after_chunks                          = 3;
+    rec.prog_first                            = 0;
+    rec.prog_last                             = 5;
+    rec.fenced                                = true;
+    rec.mme_req = GAUDI_MME_REQ_CAST_MONITORS | GAUDI_MME_REQ_MME_MONITOR | GAUDI_MME_REQ_RESETS |
+                  GAUDI_MME_REQ_REARM | GAUDI_MME_REQ_TPC_FANOUT | GAUDI_MME_REQ_CAST_CHAIN;
+    rec.cast_sod  = 1;
+    rec.fence_tpc = { 7 };
+    const uint32_t mon_base      = 1344u + (2u * 2u + 0u) * 28u;
+    const uint32_t prev_cast_sob = gaudi_mme_sob_cast(1u);
+    const uint64_t chain_pay     = gaudi_mme_tpc_fence2_addr(7u);
+    // h1412: fence 2 is one fence-id stride (5 RDATA regs * 4 B = 0x14) below
+    // fence 3 on the same TPC, so the cast chain and the MME->epilogue widen
+    // never share a counter.
+    EXPECT_EQ(gaudi_mme_tpc_fence3_addr(7u) - gaudi_mme_tpc_fence2_addr(7u), 0x14ull);
+    const scal_pass_mme m = prepared_mme_to_scal(rec, 2u, /*multi_bank=*/true, mon_base, mon_base + 3u,
+                                                 prev_cast_sob, 4u, chain_pay);
+    ASSERT_EQ(m.n_mon, 4u);
+    EXPECT_EQ(m.mon[3].id, mon_base + 3u);
+    EXPECT_EQ(m.mon[3].pay, chain_pay);
+    EXPECT_EQ(m.mon[3].config, 0u);
+    EXPECT_EQ(m.mon[3].arm_word, sm_objs::mon_arm_for_sob(prev_cast_sob, 4u, false));
+    EXPECT_EQ(m.n_arm, 4u) << "the chain monitor is re-armed with the other armed monitors";
+    EXPECT_TRUE(m.has_arm_reset);
+    EXPECT_EQ(m.arm_reset_sob, prev_cast_sob);
+    EXPECT_EQ(m.arm_reset.addr, (uint32_t) (smsync::sob_addr(0, prev_cast_sob) & 0xFFFFFFFFull));
+    EXPECT_EQ(m.arm_reset.val, 0u);
+    // Without the chain arguments the monitor set is unchanged.
+    const scal_pass_mme m0 = prepared_mme_to_scal(rec, 2u, /*multi_bank=*/true, mon_base);
+    EXPECT_EQ(m0.n_mon, 3u);
+    EXPECT_FALSE(m0.has_arm_reset);
+}
+
+TEST(GaudiMmeFanout, ReArmOnDestinationTpcChange) {
+    using namespace ggml::gaudi;
+    // first use: nothing armed yet
+    EXPECT_FALSE(mme_fanout_group_matches({}, { 4 }, 0));
+    // same single destination: no re-arm
+    EXPECT_TRUE(mme_fanout_group_matches({ 4 }, { 4 }, 0));
+    // count unchanged (both 1) but the destination TPC moved: re-arm
+    EXPECT_FALSE(mme_fanout_group_matches({ 4 }, { 9 }, 0));
+    // dense prefix: same destinations / count match, longer list matches the
+    // prefix, an in-prefix identity change does not
+    EXPECT_TRUE(mme_fanout_group_matches({ 0, 1, 2, 3 }, { 0, 1, 2, 3 }, 0));
+    EXPECT_TRUE(mme_fanout_group_matches({ 0, 1, 2, 3, 4 }, { 0, 1 }, 0));
+    EXPECT_FALSE(mme_fanout_group_matches({ 0, 1, 2, 3 }, { 0, 1, 2, 4 }, 0));
+    // a group not yet covered by the armed list needs arming; a later group
+    // that matches the armed prefix does not
+    EXPECT_FALSE(mme_fanout_group_matches({ 0, 1, 2, 3 }, { 0, 1, 2, 3, 4 }, 1));
+    EXPECT_TRUE(mme_fanout_group_matches({ 0, 1, 2, 3, 4, 5, 6, 7 }, { 0, 1, 2, 3, 4, 5 }, 1));
+    EXPECT_FALSE(mme_fanout_group_matches({ 0, 1, 2, 3, 4, 5, 6, 7 }, { 0, 1, 2, 3, 4, 5, 9, 7 }, 1));
+    EXPECT_FALSE(mme_fanout_group_matches({}, {}, 0));
+}
+
 TEST(GaudiPassTable, GroupedMmeRecordValidation) {
     using namespace ggml::gaudi;
     prepared_pass_table::pass p;

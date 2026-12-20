@@ -683,6 +683,11 @@ void gaudi_launcher_clear_pending_mme(launcher & l);
 // `gaudi_launcher_mme_fence_widen` makes the next launch's per-partition CBs
 // head with the engine fence packet the MME monitors credit (id 3, target 1).
 bool gaudi_launcher_mme_cast_signal(launcher & l, uint32_t sob32);
+// h1412: make the NEXT launch's CB head with packet_fence{id 2, target 1,
+// dec 1} (the cast-chain credit a monitor writes into this TPC's fence 2 when
+// the previous record's cast completes) and mark the next queued MME record
+// GAUDI_MME_REQ_CAST_CHAIN. Only valid inside a batched MoE op.
+bool gaudi_launcher_mme_cast_chain_fence(launcher & l);
 bool gaudi_launcher_mme_fence_widen(launcher & l);
 // h1403 (W8): the fan-out widen. The next launch's per-partition CBs head
 // with the same engine fence packet, and the pass's MME record credits one

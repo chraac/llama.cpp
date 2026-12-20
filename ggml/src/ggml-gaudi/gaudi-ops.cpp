@@ -4306,7 +4306,8 @@ bool mme_mul_mat_kxn_claim(ggml::gaudi::launcher & l,
 }
 
 // ---------------------------------------------------------------------------
-// h1403 — the native FP8 (E4M3) MUL_MAT claim (GGML_GAUDI_FP8, default OFF).
+// h1403 — the native FP8 (E4M3) MUL_MAT claim (GGML_GAUDI_FP8, default ON
+// since h1411; GGML_GAUDI_FP8=0 opts out).
 //
 // Contract and mapping: gaudi-fp8.h. Sequence (one claimed op, one pass; the
 // h1357 rule):
@@ -4619,6 +4620,15 @@ static bool fp8_mul_mat_core(ggml::gaudi::launcher & l, const fp8_claim_operands
             GGML_LOG_ERROR("ggml-gaudi: mme-mulmat seam: fp8 claim: cast signal not armed\n");
             return false;
         }
+        // h1412: in a batched MoE op record ri > 0's cast launch waits behind
+        // the previous record's cast (per-record TPC fence credit), keeping
+        // the records' casts in completion order on the shared MME fence.
+        if (moe_batched && rec_scratch && slot.cast_sob_id != gaudi_mme_sob_cast(0u)) {
+            if (!gaudi_launcher_mme_cast_chain_fence(l)) {
+                GGML_LOG_ERROR("ggml-gaudi: mme-mulmat seam: fp8 claim: cast chain fence not armed\n");
+                return false;
+            }
+        }
         {
             gaudi_launch_desc d = build_quant();
             if (l.launch(d) != 0) {
@@ -4856,9 +4866,9 @@ static bool gaudi_compute_mul_mat(ggml::gaudi::launcher &             l,
         mme_mul_mat_kxn_claim(l, w, dst, n, k, n_tok)) {
         return true;
     }
-    // h1403: the native FP8 E4M3 claim (GGML_GAUDI_FP8, default OFF). Refuses
-    // immediately unless the weight is F8_E4M3, so the other weight types are
-    // untouched.
+    // h1403: the native FP8 E4M3 claim (GGML_GAUDI_FP8, default ON since
+    // h1411; GGML_GAUDI_FP8=0 opts out). Refuses immediately unless the weight
+    // is F8_E4M3, so the other weight types are untouched.
     if (mme_mul_mat_fp8_claim(l, w, dst, n, k, n_tok)) {
         return true;
     }
@@ -6369,6 +6379,15 @@ static bool moe_bf16_mme_chunk(ggml::gaudi::launcher &              l,
             GGML_LOG_ERROR("ggml-gaudi: moe-id: bf16 mme chunk: cast signal not armed\n");
             return false;
         }
+        // h1412: record ri > 0's cast waits behind the previous record's cast
+        // (per-record TPC fence credit) so the records' casts stay in order on
+        // the shared MME fence.
+        if (moe_batched && slot.cast_sob_id != gaudi_mme_sob_cast(0u)) {
+            if (!gaudi_launcher_mme_cast_chain_fence(l)) {
+                GGML_LOG_ERROR("ggml-gaudi: moe-id: bf16 mme chunk: cast chain fence not armed\n");
+                return false;
+            }
+        }
         {
             gaudi_launch_desc d = build_cast();
             if (l.launch(d) != 0) {
@@ -7029,6 +7048,10 @@ static bool gaudi_compute_mul_mat_id(ggml::gaudi::launcher &             l,
                 // Every MME chunk TPC stage runs on ONE TPC for both decode
                 // and prefill: same-queue FIFO orders the whole chunk with no
                 // cross-queue wait chunks, and chunks occupy disjoint TPCs.
+                // h1412: the records' cast completions are ordered by the
+                // launcher's cast-chain fence (a per-record TPC fence credit
+                // from the previous record's cast SOB), so the shared MME
+                // QMAN fence credit can never cross records.
                 chunk_parts_cap  = 1;
                 chunk_tpc_offset = as->type == GGML_TYPE_F16 ? 0u : (uint32_t) (ci % 24u);
             } else if (chunks.size() > 1) {

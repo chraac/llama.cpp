@@ -265,6 +265,14 @@ struct scal_pass_mme {
     static constexpr uint32_t mme_max_mon = 32;
     mme_lbw  reset[mme_max_lbw] = {};  // e.g. 0x400 (MME) and 0x401 (cast) -> 0
     uint32_t n_reset            = 0;
+    // h1412: the cast-chain monitor (appended to mon[] when present) watches
+    // the previous record's cast SOB; the one-time arming program resets that
+    // SOB before arming it so the level-triggered arm cannot fire on a stale
+    // value. The per-op program must NOT reset it again (the previous record's
+    // own program reset it before its cast ran).
+    mme_lbw  arm_reset          = {};
+    bool     has_arm_reset      = false;
+    uint32_t arm_reset_sob      = 0;  // watched SOB id (diagnostic / host test)
     mme_lbw  arm[mme_max_lbw]   = {};  // one arm word per ARMED monitor, per op
     uint32_t n_arm              = 0;
     // The one-time arming (config + payload address lo/hi + data + arm, once):
@@ -309,7 +317,9 @@ struct scal_pass_mme {
 // record type so this header stays free of the L10 pass-table include.
 template <typename Rec>
 inline scal_pass_mme prepared_mme_to_scal(const Rec & rec, uint32_t ri, bool multi_bank = false,
-                                          uint32_t mon_bank_base = 0) {
+                                          uint32_t mon_bank_base = 0, uint32_t chain_mon_id = 0,
+                                          uint32_t chain_sob = 0, uint32_t chain_sod = 0,
+                                          uint64_t chain_pay = 0) {
     const gaudi_raw_dispatch & mme_raw = rec.raw;
     scal_pass_mme              m{};
     m.recipe_base_va    = mme_raw.cb_dev_va - mme_raw.recipe_base_offset;
@@ -369,6 +379,16 @@ inline scal_pass_mme prepared_mme_to_scal(const Rec & rec, uint32_t ri, bool mul
             m.mon[nm++] = { mme_id, 0x1000007ffc00a2dcull,
                             sm_objs::mon_arm_for_sob(mme_sob, 2u, false) };
         }
+    }
+    if (chain_mon_id != 0u && nm < scal_pass_mme::mme_max_mon) {
+        // h1412: the cast-chain monitor (GAUDI_MME_REQ_CAST_CHAIN) watches the
+        // previous record's cast SOB and credits this record's TPC fence 2,
+        // which the record's cast-launch CB head fence waits on.
+        m.mon[nm++]    = { chain_mon_id, chain_pay,
+                           sm_objs::mon_arm_for_sob(chain_sob, (uint16_t) chain_sod, false), 0 };
+        m.has_arm_reset = true;
+        m.arm_reset_sob = chain_sob;
+        m.arm_reset     = { (uint32_t) (smsync::sob_addr(0, chain_sob) & 0xFFFFFFFFull), 0 };
     }
     m.n_mon = nm;
     if ((rec.mme_req & GAUDI_MME_REQ_REARM) != 0u) {

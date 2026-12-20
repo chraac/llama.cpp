@@ -660,9 +660,16 @@ constexpr uint32_t GAUDI_MME_REQ_CUMULATIVE    = 1u << 4;
 // gaudi_mme_fanout_mon_base(0) + d, and every d % 4 == 0 is the group's armed
 // monitor (its payload banks are d .. d+3 or the tail of the list).
 constexpr uint32_t GAUDI_MME_REQ_TPC_FANOUT    = 1u << 5;
+// h1412: the record's cast launch is head-fenced on its own TPC's fence 2,
+// credited by a monitor watching the previous record's cast SOB (the cast
+// chain). Only grouped rotated-TPC MoE records ri > 0 carry it; it keeps the
+// records' casts in completion order so the shared MME fence credit can
+// never release a record's MME before its own cast finished.
+constexpr uint32_t GAUDI_MME_REQ_CAST_CHAIN    = 1u << 6;
 constexpr uint32_t GAUDI_MME_REQ_KNOWN_MASK    = GAUDI_MME_REQ_CAST_MONITORS | GAUDI_MME_REQ_MME_MONITOR |
                                                  GAUDI_MME_REQ_RESETS | GAUDI_MME_REQ_REARM |
-                                                 GAUDI_MME_REQ_CUMULATIVE | GAUDI_MME_REQ_TPC_FANOUT;
+                                                 GAUDI_MME_REQ_CUMULATIVE | GAUDI_MME_REQ_TPC_FANOUT |
+                                                 GAUDI_MME_REQ_CAST_CHAIN;
 constexpr uint32_t gaudi_mme_fanout_mon_base(uint32_t g) { return 1312u + 4u * g; }
 constexpr uint32_t gaudi_mme_fanout_max_tpc    = 24u;  // enabled TPC indices 0..23
 constexpr uint32_t gaudi_mme_fanout_group      = 4u;   // max writes per monitor (wr_num 2 bits)
@@ -674,6 +681,37 @@ constexpr uint32_t gaudi_mme_fanout_max_groups = gaudi_mme_fanout_max_tpc / gaud
 constexpr uint64_t gaudi_mme_tpc_fence3_addr(uint32_t tpc_index) {
     return 0x1000007ffc00a2dcull + (uint64_t) (tpc_index / 6u) * 0x200000ull +
            (uint64_t) (tpc_index % 6u) * 0x10000ull;
+}
+// h1412: the same TPC queue's fence-2 register (CP_FENCE2_RDATA_4); the
+// packet_fence id and RDATA register stride is 0x14 (fence 0..3, 5 RDATA
+// slots each). The cast chain uses fence 2 while the MME -> epilogue widen
+// keeps fence 3, so their credits never share a counter.
+constexpr uint64_t gaudi_mme_tpc_fence2_addr(uint32_t tpc_index) {
+    return gaudi_mme_tpc_fence3_addr(tpc_index) - 0x14ull;
+}
+// h1412: does fan-out group `g` (destinations 4g .. 4g+cnt-1) match the
+// destination geometry the monitors were last configured with? Each
+// destination's payload address is that TPC's fence register, so both the
+// count and the destination TPC identity matter: a rotated single-record MoE
+// chunk has count 1 on every pass but a different TPC each time, and a
+// count-only check left the monitor writing a stale TPC's fence register.
+inline bool mme_fanout_group_matches(const std::vector<uint8_t> & armed_tpcs,
+                                     const std::vector<uint8_t> & tpcs, uint32_t g) {
+    const uint32_t d = g * gaudi_mme_fanout_group;
+    if (d >= tpcs.size()) {
+        return false;
+    }
+    const uint32_t cnt =
+        (uint32_t) tpcs.size() - d < gaudi_mme_fanout_group ? (uint32_t) tpcs.size() - d : gaudi_mme_fanout_group;
+    if (armed_tpcs.size() < (size_t) d + cnt) {
+        return false;
+    }
+    for (uint32_t p = 0; p < cnt; p++) {
+        if (armed_tpcs[d + p] != tpcs[d + p]) {
+            return false;
+        }
+    }
+    return true;
 }
 
 // h1391 Item 1 fallback: a strip-per-pass route. One MME strip per pass: after
