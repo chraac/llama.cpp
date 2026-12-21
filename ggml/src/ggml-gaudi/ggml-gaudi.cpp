@@ -3069,8 +3069,8 @@ struct ggml_backend_gaudi_device_impl {
         // i32-index variant. A padded destination (row stride > row bytes) is
         // the Qwen4 indexer layout: each cache row stores key | pooled key side
         // by side, so the pooled view is the second half of a 256-element row.
-        // That form is the strict opt-in GGML_GAUDI_SET_ROWS_STRIDED until its
-        // card gate; a dense destination keeps the shipped answer. The claim
+        // That form is GGML_GAUDI_SET_ROWS_STRIDED (default ON, "0" opts out);
+        // a dense destination keeps the shipped answer. The claim
         // reads layout only (never a buffer), so the scheduler's unallocated
         // and allocated passes always agree.
         if (op->op == GGML_OP_SET_ROWS) {

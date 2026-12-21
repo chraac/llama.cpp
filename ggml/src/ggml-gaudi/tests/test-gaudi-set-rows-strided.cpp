@@ -32,7 +32,7 @@
 // desc_set_rows emits explicit strides for the padded destination.
 //
 // What the test checks:
-//   1. supports_op(dev, out) is TRUE with the knob ON and identical before and
+//   1. supports_op(dev, out) is TRUE by default and identical before and
 //      after buffer allocation (the scheduler's unallocated and allocated
 //      buffer passes must give one answer).
 //   2. 32 iterations, each with a freshly sentinel-filled cache and fresh
@@ -59,12 +59,10 @@
 // present (ggml_backend_gaudi_init returns null in the build container).
 //
 // Card command (after the target is built and staged next to gaudi-bringup):
-//   LD_LIBRARY_PATH=/mnt/build_gaudi GGML_GAUDI_LAUNCH=hlthunk \
-//   GGML_GAUDI_KERNEL_PATH=/mnt/build_gaudi/kernels GGML_GAUDI_REQUIRE_DEVICE=1 \
-//   GGML_GAUDI_SET_ROWS_STRIDED=1 GGML_GAUDI_DUMP_DESC=1 \
-//   ./test-gaudi-set-rows-strided
-// The test also arms GGML_GAUDI_DUMP_DESC=1 before backend init, so the
-// descriptor dump appears even when the caller omits it.
+//   env LD_LIBRARY_PATH=/mnt/build_gaudi GGML_GAUDI_LAUNCH=hlthunk GGML_GAUDI_KERNEL_PATH=/mnt/build_gaudi/kernels GGML_GAUDI_REQUIRE_DEVICE=1 ./test-gaudi-set-rows-strided
+// GGML_GAUDI_SET_ROWS_STRIDED is default ON; GGML_GAUDI_SET_ROWS_STRIDED=0
+// opts out. The test also arms GGML_GAUDI_DUMP_DESC=1 before backend init, so
+// the descriptor dump appears even when the caller omits it.
 
 #include "ggml.h"
 #include "ggml-backend.h"
@@ -99,10 +97,10 @@ uint16_t sentinel_bits() { return f16_bits(-1024.0f); }
 
 }  // namespace
 
-// GGML_GAUDI_SET_ROWS_STRIDED is a strict opt-in (set_nonzero): unset, empty
-// and exactly "0" are OFF; any other non-empty value is ON. Read once in
+// GGML_GAUDI_SET_ROWS_STRIDED is default ON (not_zero): unset, empty and any
+// value except exactly "0" are ON; the literal "0" is the opt-out. Read once in
 // backend_knobs::load through knob_getenv.
-TEST(GaudiSetRowsStridedKnob, opt_in_set_nonzero) {
+TEST(GaudiSetRowsStridedKnob, default_on_zero_opt_out) {
     using ggml::gaudi::backend_knobs;
 
     // Preserve the caller's arm: the device test below needs the knob ON when
@@ -112,15 +110,13 @@ TEST(GaudiSetRowsStridedKnob, opt_in_set_nonzero) {
     const std::string saved = had ? old : std::string();
 
     env_writer::unsetenv("GGML_GAUDI_SET_ROWS_STRIDED");
+    EXPECT_TRUE(backend_knobs::instance().set_rows_strided());
+    for (const char * v : { "", "1", "on", "yes", "00", "0x0" }) {
+        env_writer::setenv("GGML_GAUDI_SET_ROWS_STRIDED", v, 1);
+        EXPECT_TRUE(backend_knobs::instance().set_rows_strided()) << "'" << v << "'";
+    }
+    env_writer::setenv("GGML_GAUDI_SET_ROWS_STRIDED", "0", 1);
     EXPECT_FALSE(backend_knobs::instance().set_rows_strided());
-    for (const char * v : { "", "0" }) {
-        env_writer::setenv("GGML_GAUDI_SET_ROWS_STRIDED", v, 1);
-        EXPECT_FALSE(backend_knobs::instance().set_rows_strided()) << "'" << v << "'";
-    }
-    for (const char * v : { "1", "on", "yes", "00", "0x0" }) {
-        env_writer::setenv("GGML_GAUDI_SET_ROWS_STRIDED", v, 1);
-        EXPECT_TRUE(backend_knobs::instance().set_rows_strided()) << v;
-    }
 
     if (had) {
         env_writer::setenv("GGML_GAUDI_SET_ROWS_STRIDED", saved.c_str(), 1);
@@ -132,8 +128,9 @@ TEST(GaudiSetRowsStridedKnob, opt_in_set_nonzero) {
 // The padded store itself, on the real backend (card only).
 TEST(GaudiSetRowsStridedDevice, PaddedSecondHalf) {
     const char * knob = std::getenv("GGML_GAUDI_SET_ROWS_STRIDED");
-    ASSERT_TRUE(knob != nullptr && knob[0] != '\0' && std::strcmp(knob, "0") != 0)
-        << "run with GGML_GAUDI_SET_ROWS_STRIDED=1: the padded-destination claim is opt-in";
+    if (knob != nullptr && std::strcmp(knob, "0") == 0) {
+        GTEST_SKIP() << "GGML_GAUDI_SET_ROWS_STRIDED=0 opts out of the padded-destination claim";
+    }
 
     // The launcher caches GGML_GAUDI_DUMP_DESC in its constructor, which runs
     // inside ggml_backend_gaudi_init below.
@@ -184,10 +181,10 @@ TEST(GaudiSetRowsStridedDevice, PaddedSecondHalf) {
     ASSERT_TRUE(ggml_is_contiguous(idxs));
 
     // The scheduler asks supports_op once before allocation and again after;
-    // the answer must be the same and must be TRUE with the knob on.
+    // the answer must be the same and must be TRUE with the default (knob on).
     const bool sup_unalloc = ggml_backend_dev_supports_op(dev, out);
     printf("[SET_ROWS STRIDED] supports_op unallocated=%d\n", (int) sup_unalloc);
-    EXPECT_TRUE(sup_unalloc) << "padded SET_ROWS not claimed (GGML_GAUDI_SET_ROWS_STRIDED missing?)";
+    EXPECT_TRUE(sup_unalloc) << "padded SET_ROWS not claimed (GGML_GAUDI_SET_ROWS_STRIDED=0?)";
 
     ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors_from_buft(ctx, buft);
     ASSERT_NE(buf, nullptr) << "device tensor allocation failed";

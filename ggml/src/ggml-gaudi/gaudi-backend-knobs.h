@@ -164,9 +164,8 @@ class backend_knobs {
     // GGML_GAUDI_SET_ROWS_STRIDED (h1418): admit a SET_ROWS destination whose
     // row stride is larger than the row (llama's indexer cache stores key and
     // pooled key side by side, so the pooled view is the second half of each
-    // row). STRICT opt-in, default OFF so host-KV runs and every other model
-    // keep today's dense-only claim until the card gate: OFF when unset, empty
-    // or exactly "0"; ON for any other non-empty value.
+    // row). Default ON: unset, empty and any value but exactly "0" are ON;
+    // the literal "0" is the same-binary opt-out.
     bool set_rows_strided() const { return set_rows_strided_; }
 
     // The quantized-weight type gates. Each is OFF (the claim refused) only
@@ -295,7 +294,7 @@ class backend_knobs {
         pc_diff_            = on("GGML_GAUDI_PC_DIFF");
         fault_trace_        = strict_on("GGML_GAUDI_FAULT_TRACE");
         host_buft_          = not_zero("GGML_GAUDI_HOST_BUFT");
-        set_rows_strided_   = strict_on("GGML_GAUDI_SET_ROWS_STRIDED");
+        set_rows_strided_   = not_zero("GGML_GAUDI_SET_ROWS_STRIDED");
         q6k_off_            = off("GGML_GAUDI_Q6_K");
         q4k_off_            = off("GGML_GAUDI_Q4_K");
         q5k_off_            = off("GGML_GAUDI_Q5_K");
@@ -390,7 +389,7 @@ class backend_knobs {
     bool        pc_diff_          = false;
     bool        fault_trace_      = false;
     bool        host_buft_        = true;
-    bool        set_rows_strided_ = false;
+    bool        set_rows_strided_ = true;
     bool        q6k_off_          = false;
     bool        q4k_off_          = false;
     bool        q5k_off_          = false;
