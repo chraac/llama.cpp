@@ -2809,6 +2809,16 @@ bool desc_copy_packed(ggml::gaudi::launcher & l,
 }
 
 // P1b: the KV-cache write. dst's descriptor is the cache plane itself.
+//
+// h1418: a padded destination (row stride > row bytes; the Qwen4 indexer
+// cache stores key | pooled key side by side, so the pooled view is the
+// second half of a 256-element row) must carry explicit element strides.
+// gaudi_tensor_view() leaves strides zero (dense FCD walk), which would
+// make the launcher emit row stride = width and write each row into the
+// neighbouring plane. make_tensor_strided() takes the stride array
+// verbatim, so strides[0] = 1 must be set too (a zero would fold all 128
+// lanes onto element 0). The decision is layout-only; the claim gates the
+// padded form behind GGML_GAUDI_SET_ROWS_STRIDED.
 bool desc_set_rows(ggml::gaudi::launcher & l,
                    const ggml_tensor *     dst,
                    const ggml_tensor *     rows,
@@ -2820,6 +2830,11 @@ bool desc_set_rows(ggml::gaudi::launcher & l,
                                        ggml::gaudi::in(rows),
                                        ggml::gaudi::raw(idx, { 2 * nr, 0, 0, 0, 0 }),  // i64 indices as i32 pairs
                                        ggml::gaudi::out(dst));
+    if (dst->nb[1] != ggml_row_size(dst->type, dst->ne[0])) {
+        const uint32_t es = (uint32_t) ggml_element_size(dst);
+        d.tensors[2].strides[0] = 1;
+        d.tensors[2].strides[1] = (uint32_t) (dst->nb[1] / es);
+    }
     // h1312 Round 2: the KV rows to store are {D, T}; nr is the token count.
     d.n_tok = nr;
     return l.launch(d) == 0;
@@ -8450,6 +8465,9 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher &             l,
                 // Under `-nkvo 1` that plane is host memory: P1a pins it and
                 // the descriptor carries the driver VA, which is what lets the
                 // write happen on the device without moving the cache.
+                // Under `-nkvo 0` it is device memory (the VA already folds
+                // the view offset), and a padded destination row (key | pooled
+                // side by side) gets explicit strides in desc_set_rows.
                 const ggml_tensor * rows = dst->src[0];
                 const ggml_tensor * idx  = dst->src[1];
                 if (rows == nullptr || idx == nullptr || l.device_fd() < 0) {

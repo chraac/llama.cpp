@@ -380,6 +380,17 @@ if (GGML_GAUDI_TESTS)
         target_link_libraries(test-gaudi-fp8-moe-hoist PRIVATE GTest::gtest_main ggml)
         target_link_options(test-gaudi-fp8-moe-hoist PRIVATE "LINKER:--no-as-needed")
 
+        # h1418: model-free exercise of the padded-destination SET_ROWS
+        # (GGML_GAUDI_SET_ROWS_STRIDED): the shipped backend writes the second
+        # half of a 256-element f16 row and the whole cache is compared with the
+        # CPU reference; skips without a card. Links the shipped backend only.
+        add_executable(test-gaudi-set-rows-strided tests/test-gaudi-set-rows-strided.cpp)
+        target_include_directories(test-gaudi-set-rows-strided PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}
+            ${CMAKE_CURRENT_SOURCE_DIR}/..)
+        target_link_libraries(test-gaudi-set-rows-strided PRIVATE GTest::gtest_main ggml)
+        target_link_options(test-gaudi-set-rows-strided PRIVATE "LINKER:--no-as-needed")
+
         # h890/h879 item 0: the numeric exactness comparator and its plants.
         # Pure host code -- no card, no backend, no ggml -- so it is the cheapest
         # gate in the tree: a plant that PASSES means the rung is blind before it

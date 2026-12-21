@@ -3060,8 +3060,13 @@ struct ggml_backend_gaudi_device_impl {
         // Claimed for f16/f32 caches with a 64-multiple row width (the kernel
         // writes whole 64-lane blocks and predicates only the tail); the
         // v_trans element-row form (ne0 == 1) stays on the CPU, as does the
-        // i32-index variant. Placement only becomes reachable with
-        // GGML_GAUDI_HOST_BUFT=1, which accepts the host cache buffer.
+        // i32-index variant. A padded destination (row stride > row bytes) is
+        // the Qwen4 indexer layout: each cache row stores key | pooled key side
+        // by side, so the pooled view is the second half of a 256-element row.
+        // That form is the strict opt-in GGML_GAUDI_SET_ROWS_STRIDED until its
+        // card gate; a dense destination keeps the shipped answer. The claim
+        // reads layout only (never a buffer), so the scheduler's unallocated
+        // and allocated passes always agree.
         if (op->op == GGML_OP_SET_ROWS) {
             if (!host_buft_on()) {
                 return false;
@@ -3095,9 +3100,26 @@ struct ggml_backend_gaudi_device_impl {
             if (op->ne[0] < 64 || (op->ne[0] % 64) != 0) {
                 return false;
             }
+            const size_t row_bytes = ggml_row_size(op->type, op->ne[0]);
+            const size_t es        = ggml_element_size(op);
+            if (op->nb[1] < row_bytes) {
+                return false;
+            }
+            if (op->nb[1] != row_bytes) {
+                // padded destination: opt-in, whole elements, and the element
+                // stride must fit the descriptor's uint32_t stride field.
+                // nb[1] >= row_bytes keeps the written rows disjoint. The row
+                // must also be a whole number of 128-lane stores: the kernel's
+                // partial-store branch (any other width) is only documented for
+                // dim0, so a padded destination of such a width is not claimed.
+                if (!kb.set_rows_strided() || (op->nb[1] % es) != 0 ||
+                    op->nb[1] / es > (size_t) UINT32_MAX || (op->ne[0] % 128) != 0) {
+                    return false;
+                }
+            }
             return ggml_is_contiguous_rows(rows) && ggml_is_contiguous_rows(op) &&
                    ggml_is_contiguous(idx) && rows->nb[0] == ggml_element_size(rows) &&
-                   ggml_row_size(op->type, op->ne[0]) == op->nb[1];
+                   rows->nb[1] == ggml_row_size(rows->type, rows->ne[0]);
         }
 
         // h54: GGML_OP_CONCAT along dim 0 — the dense (dim0-contiguous) form.
