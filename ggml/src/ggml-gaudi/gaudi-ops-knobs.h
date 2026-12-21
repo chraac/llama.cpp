@@ -30,6 +30,7 @@
 // Strings are the environment's pointers (stable for the process lifetime).
 
 #include "gaudi-d4-kernel-name.h"  // d4_pair_kernel_name, copy_packed_kernel_name, the xd predicates
+#include "gaudi-bf16-gemv-gate.h"  // h1422: the pure BF16 decode GEMV shape gate (auto default)
 #include "gaudi-kxn-strip.h"       // kxn_mode, kKxnAutoMinTok
 #include "gaudi-ops.h"             // knob_getenv
 #include "gaudi-fp8.h"             // h1403: GGML_GAUDI_FP8 parse
@@ -170,13 +171,18 @@ class ops_knobs {
     // environment.
     bool             bf16_cast_cache() const { return bf16_cast_cache_; }
     // h1422: the dense BF16 decode GEMV body selector (GGML_GAUDI_BF16_GEMV_BODY):
-    // "bf16a" (default) | "bf16a_r2" | "bf16a_r4" | "bf16a_r6" | "bf16a_r2g" |
-    // "bf16a_r4g" | "bf16a_k2". Parsed once in the constructor into the dispatch
-    // kernel name and its rows per work item (the index space is ceil(N/R));
-    // unknown text warns once and falls back to bf16a. No dispatch path reads
-    // the environment.
-    const char *     bf16_gemv_kernel() const { return bf16_gemv_kernel_; }
-    uint32_t         bf16_gemv_rows() const { return bf16_gemv_rows_; }
+    // "auto" (default; the shape gate in gaudi-bf16-gemv-gate.h picks from
+    // (k, n)) | "bf16a" (force the shipped body; the A/B control) | "bf16a_r2" |
+    // "bf16a_r4" | "bf16a_r6" (force), plus the registered guarded/K-unroll
+    // probe bodies "bf16a_r2g" | "bf16a_r4g" | "bf16a_k2". Parsed once in the
+    // constructor; unknown text warns once and falls back to auto. No dispatch
+    // path reads the environment.
+    const char * bf16_gemv_kernel(uint32_t k, uint32_t n) const {
+        return bf16_gemv_auto_ ? bf16_gemv_gate(k, n).kernel : bf16_gemv_kernel_;
+    }
+    uint32_t bf16_gemv_rows(uint32_t k, uint32_t n) const {
+        return bf16_gemv_auto_ ? bf16_gemv_gate(k, n).rows : bf16_gemv_rows_;
+    }
     // h1392: the Q4_0 multi-token KxN on-the-fly strip route, three-state and
     // DEFAULT AUTO: unset, empty or exactly "auto" is auto_ (strips only when
     // n_tok >= kKxnAutoMinTok = 256, the h1397e card crossing where the
@@ -408,37 +414,46 @@ class ops_knobs {
         // h1421: dense BF16 decode GEMV cast-plane cache. Default OFF
         // (set_nonzero: unset/empty/"0" off; any other non-empty on).
         bf16_cast_cache_ = set_nonzero("GGML_GAUDI_BF16_CAST_CACHE");
-        // h1422: dense BF16 decode GEMV body by name. Unset/empty/"bf16a" is
-        // the shipped body; the r2/r4/r6/r2g/r4g bodies own their rows-per-item
-        // index space (ceil(N/R)); k2 keeps N items. Unknown text warns once at
-        // parse and falls back to bf16a.
+        // h1422: dense BF16 decode GEMV body selector. Unset/empty/"auto" is
+        // the shape gate (gaudi-bf16-gemv-gate.h); the named force values
+        // bypass it (bf16a is the A/B control); the r2g/r4g/k2 probe bodies
+        // stay forceable. Unknown text warns once at parse and falls back to
+        // auto.
         {
             const char * v = str("GGML_GAUDI_BF16_GEMV_BODY");
-            if (v == nullptr || v[0] == '\0' || std::strcmp(v, "bf16a") == 0) {
-                bf16_gemv_kernel_ = "ggml_gemv_bf16a";
-                bf16_gemv_rows_   = 1u;
+            bf16_gemv_auto_   = true;
+            bf16_gemv_kernel_ = "ggml_gemv_bf16a";
+            bf16_gemv_rows_   = 1u;
+            if (v == nullptr || v[0] == '\0' || std::strcmp(v, "auto") == 0) {
+                // auto: gate decides per (k, n)
+            } else if (std::strcmp(v, "bf16a") == 0) {
+                bf16_gemv_auto_ = false;
             } else if (std::strcmp(v, "bf16a_r2") == 0) {
+                bf16_gemv_auto_   = false;
                 bf16_gemv_kernel_ = "ggml_gemv_bf16a_r2";
                 bf16_gemv_rows_   = 2u;
             } else if (std::strcmp(v, "bf16a_r4") == 0) {
+                bf16_gemv_auto_   = false;
                 bf16_gemv_kernel_ = "ggml_gemv_bf16a_r4";
                 bf16_gemv_rows_   = 4u;
             } else if (std::strcmp(v, "bf16a_r6") == 0) {
+                bf16_gemv_auto_   = false;
                 bf16_gemv_kernel_ = "ggml_gemv_bf16a_r6";
                 bf16_gemv_rows_   = 6u;
             } else if (std::strcmp(v, "bf16a_r2g") == 0) {
+                bf16_gemv_auto_   = false;
                 bf16_gemv_kernel_ = "ggml_gemv_bf16a_r2g";
                 bf16_gemv_rows_   = 2u;
             } else if (std::strcmp(v, "bf16a_r4g") == 0) {
+                bf16_gemv_auto_   = false;
                 bf16_gemv_kernel_ = "ggml_gemv_bf16a_r4g";
                 bf16_gemv_rows_   = 4u;
             } else if (std::strcmp(v, "bf16a_k2") == 0) {
+                bf16_gemv_auto_   = false;
                 bf16_gemv_kernel_ = "ggml_gemv_bf16a_k2";
                 bf16_gemv_rows_   = 1u;
             } else {
-                GGML_LOG_WARN("ggml-gaudi: unknown GGML_GAUDI_BF16_GEMV_BODY='%s'; using bf16a\n", v);
-                bf16_gemv_kernel_ = "ggml_gemv_bf16a";
-                bf16_gemv_rows_   = 1u;
+                GGML_LOG_WARN("ggml-gaudi: unknown GGML_GAUDI_BF16_GEMV_BODY='%s'; using auto\n", v);
             }
         }
         // h1392: Q4_KXN: three-state, default AUTO. Unset, empty or exactly
@@ -611,6 +626,7 @@ class ops_knobs {
     bool             mul_mat_id_           = true;
     bool             fp8_moe_hoist_        = false;
     bool             bf16_cast_cache_      = false;
+    bool             bf16_gemv_auto_       = true;
     const char *     bf16_gemv_kernel_     = "ggml_gemv_bf16a";
     uint32_t         bf16_gemv_rows_       = 1u;
     kxn_mode         q4_kxn_mode_         = kxn_mode::auto_;

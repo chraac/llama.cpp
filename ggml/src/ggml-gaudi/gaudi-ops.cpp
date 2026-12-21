@@ -6256,11 +6256,14 @@ static bool gaudi_compute_mul_mat(ggml::gaudi::launcher &             l,
                     quant_cast_cache_store(state, l, x, k, n_tok, x16_va, x_dev_addr, x_dev_bytes);
                 }
                 // h1422: the dense BF16 decode GEMV body is selected by name
-                // (GGML_GAUDI_BF16_GEMV_BODY, read once in ops_knobs); the r2/
-                // r4/r6/r2g/r4g bodies launch ceil(N/R) items. f16 weights keep
-                // the shipped f16a body.
-                const char * body = f16w ? "ggml_gemv_f16a" : ops_knobs::instance().bf16_gemv_kernel();
-                const uint32_t rows = f16w ? 1u : ops_knobs::instance().bf16_gemv_rows();
+                // (GGML_GAUDI_BF16_GEMV_BODY, read once in ops_knobs; auto --
+                // the default -- resolves via the pure shape gate); the r2/r4/
+                // r6/r2g/r4g bodies launch ceil(N/R) items. f16 weights keep the
+                // shipped f16a body.
+                const uint32_t kn   = (uint32_t) k;
+                const uint32_t nn   = (uint32_t) n;
+                const char *   body = f16w ? "ggml_gemv_f16a" : ops_knobs::instance().bf16_gemv_kernel(kn, nn);
+                const uint32_t rows = f16w ? 1u : ops_knobs::instance().bf16_gemv_rows(kn, nn);
                 return desc_gemv_wide_act(l, body, x16_va, w, dst, k, n_tok, n, tpc_off, p_cap, rows);
             }
         }

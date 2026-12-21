@@ -119,6 +119,12 @@ const shape k_shapes[] = {
     { 4096, 2048 }, { 8192, 256 }, { 8192, 4 },
 };
 
+// h1422 Item 3a: the four dense model shapes added after Item 2, plus
+// 2048x8192 again for a second-process repeat of the p8/p16 anomaly.
+const shape k_extra_shapes[] = {
+    { 2048, 32 }, { 2048, 128 }, { 512, 2048 }, { 2048, 2048 }, { 2048, 8192 },
+};
+
 constexpr int kReps = 20;
 
 // Kernel-load capture: the loader logs one INFO line per uploaded ELF
@@ -269,9 +275,8 @@ void run_shape(ggml_backend_t backend, ggml_backend_buffer_type_t buft, const sh
     ggml_free(ctx);
 }
 
-}  // namespace
-
-TEST(GaudiBf16GemvBodies, Cells) {
+void run_suite(const shape * shapes, size_t n_shapes) {
+    g_log_lines.clear();
     ggml_log_set(capture_log, nullptr);
 
     const char * env_body = std::getenv("GGML_GAUDI_BF16_GEMV_BODY");
@@ -298,11 +303,12 @@ TEST(GaudiBf16GemvBodies, Cells) {
     ASSERT_NE(buft, nullptr) << tag << ": no device buffer type";
 
     printf("[H1422 ARM] body=%s expected_kernel=%s parts=%s shapes=%zu reps=%d\n", tag, a->kernel,
-           parts.c_str(), sizeof(k_shapes) / sizeof(k_shapes[0]), kReps);
+           parts.c_str(), n_shapes, kReps);
     fflush(stdout);
 
     std::vector<cell_result> rows;
-    for (const shape & sh : k_shapes) {
+    for (size_t si = 0; si < n_shapes; si++) {
+        const shape & sh = shapes[si];
         cell_result r;
         run_shape(backend, buft, sh, tag, r);
         printf("[H1422 CELL] body=%s parts=%s k=%u n=%u median_us=%.2f gbps=%.1f mismatches=%lld nmse=%.3e max_abs=%.3e max_rel=%.3e\n",
@@ -333,4 +339,14 @@ TEST(GaudiBf16GemvBodies, Cells) {
     EXPECT_LE(max_nmse, 5e-4) << tag << ": max NMSE " << max_nmse;
 
     ggml_backend_free(backend);
+}
+
+}  // namespace
+
+TEST(GaudiBf16GemvBodies, Cells) {
+    run_suite(k_shapes, sizeof(k_shapes) / sizeof(k_shapes[0]));
+}
+
+TEST(GaudiBf16GemvBodies, ExtraCells) {
+    run_suite(k_extra_shapes, sizeof(k_extra_shapes) / sizeof(k_extra_shapes[0]));
 }
