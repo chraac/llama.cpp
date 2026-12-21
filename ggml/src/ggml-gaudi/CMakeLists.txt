@@ -368,6 +368,18 @@ if (GGML_GAUDI_TESTS)
         target_link_libraries(test-gaudi-mulmat-shipped PRIVATE GTest::gtest_main ggml)
         target_link_options(test-gaudi-mulmat-shipped PRIVATE "LINKER:--no-as-needed")
 
+        # h1417: model-free exercise of the hoisted F8 MoE MUL_MAT_ID path
+        # (GGML_GAUDI_FP8_MOE_HOIST): the shipped backend on an F8_E4M3
+        # MUL_MAT_ID fixture, 40-iteration bit-exact check; skips without a card.
+        # Links the shipped backend only (a gaudi-bringup rung cannot drive it:
+        # bringup's own launcher/shim copies crash ggml_backend_gaudi_init).
+        add_executable(test-gaudi-fp8-moe-hoist tests/test-gaudi-fp8-moe-hoist.cpp)
+        target_include_directories(test-gaudi-fp8-moe-hoist PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}
+            ${CMAKE_CURRENT_SOURCE_DIR}/..)
+        target_link_libraries(test-gaudi-fp8-moe-hoist PRIVATE GTest::gtest_main ggml)
+        target_link_options(test-gaudi-fp8-moe-hoist PRIVATE "LINKER:--no-as-needed")
+
         # h890/h879 item 0: the numeric exactness comparator and its plants.
         # Pure host code -- no card, no backend, no ggml -- so it is the cheapest
         # gate in the tree: a plant that PASSES means the rung is blind before it
