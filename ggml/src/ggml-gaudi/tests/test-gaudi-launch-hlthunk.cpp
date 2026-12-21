@@ -3113,6 +3113,32 @@ TEST(GaudiMmeFanout, SharedCastMonitorLayout) {
     EXPECT_FALSE(p2.has_arm_reset);
 }
 
+// h1419 fix: a grouped pass's cached monitor bank matches only when the armed
+// state, the TPC destination list and the monitor topology signature agree.
+// The hoisted shared-cast record (no chain monitor +3) must not serve a later
+// cast-chain record on the same TPC list.
+TEST(GaudiMmeFanout, MonitorBankTopologyMatch) {
+    using namespace ggml::gaudi;
+    const std::vector<uint8_t> tpcs = { 5 };
+    const uint32_t shared = gaudi_mme_mon_sig(GAUDI_MME_REQ_CAST_MONITORS | GAUDI_MME_REQ_MME_MONITOR |
+                                              GAUDI_MME_REQ_RESETS | GAUDI_MME_REQ_REARM |
+                                              GAUDI_MME_REQ_TPC_FANOUT | GAUDI_MME_REQ_CAST_SHARED);
+    const uint32_t chain = gaudi_mme_mon_sig(GAUDI_MME_REQ_CAST_MONITORS | GAUDI_MME_REQ_MME_MONITOR |
+                                             GAUDI_MME_REQ_RESETS | GAUDI_MME_REQ_REARM |
+                                             GAUDI_MME_REQ_TPC_FANOUT | GAUDI_MME_REQ_CAST_CHAIN);
+    // Same topology matches (RESETS/REARM do not change the monitor set).
+    EXPECT_TRUE(gaudi_mme_bank_matches(true, tpcs, shared, tpcs, shared));
+    EXPECT_EQ(shared, gaudi_mme_mon_sig(GAUDI_MME_REQ_CAST_MONITORS | GAUDI_MME_REQ_MME_MONITOR |
+                                        GAUDI_MME_REQ_TPC_FANOUT | GAUDI_MME_REQ_CAST_SHARED));
+    // Topology mismatch: a shared-cast bank cannot serve a cast-chain record.
+    EXPECT_FALSE(gaudi_mme_bank_matches(true, tpcs, shared, tpcs, chain));
+    // TPC mismatch: same topology, a different destination list / count.
+    EXPECT_FALSE(gaudi_mme_bank_matches(true, tpcs, shared, { 4 }, shared));
+    EXPECT_FALSE(gaudi_mme_bank_matches(true, tpcs, shared, {}, shared));
+    // An unarmed bank never matches.
+    EXPECT_FALSE(gaudi_mme_bank_matches(false, tpcs, shared, tpcs, shared));
+}
+
 TEST(GaudiScalPass, GroupedSharedCastProgram) {
     using namespace ggml::gaudi;
     // Same two-record chunk geometry as GroupedMultiProgramMmePass; every

@@ -732,6 +732,24 @@ constexpr uint32_t GAUDI_MME_REQ_KNOWN_MASK    = GAUDI_MME_REQ_CAST_MONITORS | G
                                                  GAUDI_MME_REQ_RESETS | GAUDI_MME_REQ_REARM |
                                                  GAUDI_MME_REQ_CUMULATIVE | GAUDI_MME_REQ_TPC_FANOUT |
                                                  GAUDI_MME_REQ_CAST_CHAIN | GAUDI_MME_REQ_CAST_SHARED;
+// h1419 fix: the record flags that change the set or target of the armed
+// monitor entries (the h1412 chain monitor +3, the h1417 shared-cast target,
+// the cast/MME monitors and the fan-out destination banks). A grouped pass's
+// cached monitor bank is reusable only when this topology and the TPC
+// destination list both match; a mismatch must re-run the one-time arming
+// program (config / payload address / data / initial arm for every entry).
+constexpr uint32_t GAUDI_MME_REQ_MONITOR_TOPOLOGY_MASK =
+    GAUDI_MME_REQ_CAST_MONITORS | GAUDI_MME_REQ_MME_MONITOR | GAUDI_MME_REQ_TPC_FANOUT |
+    GAUDI_MME_REQ_CAST_CHAIN | GAUDI_MME_REQ_CAST_SHARED;
+
+constexpr uint32_t gaudi_mme_mon_sig(uint32_t mme_req) {
+    return mme_req & GAUDI_MME_REQ_MONITOR_TOPOLOGY_MASK;
+}
+
+inline bool gaudi_mme_bank_matches(bool armed, const std::vector<uint8_t> & bank_tpcs, uint32_t bank_sig,
+                                   const std::vector<uint8_t> & tpcs, uint32_t sig) {
+    return armed && bank_tpcs == tpcs && bank_sig == sig;
+}
 constexpr uint32_t gaudi_mme_fanout_mon_base(uint32_t g) { return 1312u + 4u * g; }
 constexpr uint32_t gaudi_mme_fanout_max_tpc    = 24u;  // enabled TPC indices 0..23
 constexpr uint32_t gaudi_mme_fanout_group      = 4u;   // max writes per monitor (wr_num 2 bits)

@@ -3800,7 +3800,13 @@ class hlthunk_launcher final : public launcher {
     // card-proven with `gaudi-bringup s11_order`.
     static constexpr uint32_t kMoeBatchMaxRecords = 12u;
     struct mme_bank_state {
-        bool                 armed = false;
+        bool                 armed   = false;
+        uint32_t             mon_sig = 0;
+        std::vector<uint8_t> tpcs;
+    };
+    struct mme_bank_update {
+        uint32_t             key;
+        uint32_t             mon_sig;
         std::vector<uint8_t> tpcs;
     };
     std::unordered_map<uint32_t, mme_bank_state> mme_banks_;
@@ -8293,7 +8299,7 @@ class hlthunk_launcher final : public launcher {
         // -- batch_flush() took ownership of them before the submit, so the
         // store site can still see this pass's dispatch after the submit.
         bool                                                                  grouped = false;
-        std::vector<std::pair<uint32_t, std::vector<uint8_t>>>                bank_updates;
+        std::vector<mme_bank_update>                                          bank_updates;
         // h1410: publish the deferred batched-MoE CB pairs in ONE h2d copy.
         {
             uint64_t lo = ~0ull, hi = 0;
@@ -8348,11 +8354,14 @@ class hlthunk_launcher final : public launcher {
                 if (grouped) {
                     const std::vector<uint8_t> & tpcs = fanout ? pass_cache_mme_cur_[ri].fence_tpc :
                                                                  std::vector<uint8_t>{};
+                    const uint32_t mon_sig = gaudi_mme_mon_sig(pass_cache_mme_cur_[ri].mme_req);
                     uint32_t slot  = 0;
                     bool     found = false;
                     for (uint32_t s = 0; s < 2u && !found; s++) {
                         const auto it = mme_banks_.find(ri * 2u + s);
-                        if (it != mme_banks_.end() && it->second.armed && it->second.tpcs == tpcs) {
+                        if (it != mme_banks_.end() &&
+                            gaudi_mme_bank_matches(it->second.armed, it->second.tpcs, it->second.mon_sig,
+                                                   tpcs, mon_sig)) {
                             slot  = s;
                             found = true;
                         }
@@ -8390,10 +8399,12 @@ class hlthunk_launcher final : public launcher {
                     m.arm_due = false;
                     const uint32_t key = ri * 2u + slot;
                     const auto     it  = mme_banks_.find(key);
-                    if (it == mme_banks_.end() || !it->second.armed || it->second.tpcs != tpcs) {
+                    if (it == mme_banks_.end() ||
+                        !gaudi_mme_bank_matches(it->second.armed, it->second.tpcs, it->second.mon_sig,
+                                                tpcs, mon_sig)) {
                         m.arm_due      = true;
                         m.mon_arm_mask = 0;  // arm every monitor entry of the bank
-                        bank_updates.push_back({ key, tpcs });
+                        bank_updates.push_back({ key, mon_sig, tpcs });
                     }
                     if (m.arm_due && ri > 0u &&
                         (pass_cache_mme_cur_[ri].mme_req & GAUDI_MME_REQ_CAST_SHARED) != 0u) {
@@ -8506,9 +8517,10 @@ class hlthunk_launcher final : public launcher {
         if (submitted) {
             if (grouped) {
                 for (const auto & bu : bank_updates) {
-                    mme_bank_state & st = mme_banks_[bu.first];
+                    mme_bank_state & st = mme_banks_[bu.key];
                     st.armed            = true;
-                    st.tpcs             = bu.second;
+                    st.mon_sig          = bu.mon_sig;
+                    st.tpcs             = bu.tpcs;
                 }
             } else {
             // h1391: record every monitor id whose one-time arming program went
