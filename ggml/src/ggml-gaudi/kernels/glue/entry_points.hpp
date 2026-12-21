@@ -321,7 +321,19 @@ enum ggml_gaudi2_kernel : uint32_t {
     // by name -- NOT dispatched by default (the default allocate no x_pack).
     GGML_GAUDI2_KERNEL_GEMV_Q8_0_LANES_XP = 98,
     GGML_GAUDI2_KERNEL_GEMV_Q8_0_LANES_XDP = 99,
-    GGML_GAUDI2_KERNEL_COUNT    = 100,
+    // h1422: the dense BF16 decode GEMV body family (own ELFs, selected by
+    // GGML_GAUDI_BF16_GEMV_BODY). Same operands as GEMV_BF16A; r2/r4/r6 own
+    // ceil(N/R) work items (two / four / six output rows per item), r2g/r4g are
+    // the guarded-only snapshot twins of r2/r4, and k2 is the one-row K-unroll-2
+    // control (N items). The sealed gemv_bf16a_r8 spilled to VLM and is not
+    // registered.
+    GGML_GAUDI2_KERNEL_GEMV_BF16A_R2  = 100,
+    GGML_GAUDI2_KERNEL_GEMV_BF16A_R4  = 101,
+    GGML_GAUDI2_KERNEL_GEMV_BF16A_R6  = 102,
+    GGML_GAUDI2_KERNEL_GEMV_BF16A_R2G = 103,
+    GGML_GAUDI2_KERNEL_GEMV_BF16A_R4G = 104,
+    GGML_GAUDI2_KERNEL_GEMV_BF16A_K2  = 105,
+    GGML_GAUDI2_KERNEL_COUNT    = 106,
 };
 
 // gated_delta_net row ranges per head: the launch's index-space dim0 is

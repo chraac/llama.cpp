@@ -2044,6 +2044,18 @@ class mock_launcher : public launcher {
             return compute_gemv_wide_act(d, /*bf16*/ true);
         }
 
+        // h1422: the BF16 decode GEMV body family (rows-per-item / K-unroll).
+        // Same operands and arithmetic as gemv_bf16a; the mock computes the
+        // full N-row dot regardless of the index space the descriptor carries.
+        if (strcmp(d.kernel_name, "ggml_gemv_bf16a_r2") == 0 ||
+            strcmp(d.kernel_name, "ggml_gemv_bf16a_r4") == 0 ||
+            strcmp(d.kernel_name, "ggml_gemv_bf16a_r6") == 0 ||
+            strcmp(d.kernel_name, "ggml_gemv_bf16a_r2g") == 0 ||
+            strcmp(d.kernel_name, "ggml_gemv_bf16a_r4g") == 0 ||
+            strcmp(d.kernel_name, "ggml_gemv_bf16a_k2") == 0) {
+            return compute_gemv_wide_act(d, /*bf16*/ true);
+        }
+
         if (strcmp(d.kernel_name, "ggml_quantize_q8_1") == 0) {
             return compute_quantize_q8_1(d);
         }

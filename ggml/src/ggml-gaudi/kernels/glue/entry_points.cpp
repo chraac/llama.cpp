@@ -166,6 +166,13 @@ const blob blobs[GGML_GAUDI2_KERNEL_COUNT] = {
     // dispatched by default).
     {_binary___gemv_q8_0_lanes_xp_gaudi2_o_start, _binary___gemv_q8_0_lanes_xp_gaudi2_o_end},
     {_binary___gemv_q8_0_lanes_xdp_gaudi2_o_start, _binary___gemv_q8_0_lanes_xdp_gaudi2_o_end},
+    // h1422: the BF16 rows-per-item / K-unroll decode GEMV bodies (own blobs).
+    {_binary___gemv_bf16a_r2_gaudi2_o_start, _binary___gemv_bf16a_r2_gaudi2_o_end},
+    {_binary___gemv_bf16a_r4_gaudi2_o_start, _binary___gemv_bf16a_r4_gaudi2_o_end},
+    {_binary___gemv_bf16a_r6_gaudi2_o_start, _binary___gemv_bf16a_r6_gaudi2_o_end},
+    {_binary___gemv_bf16a_r2g_gaudi2_o_start, _binary___gemv_bf16a_r2g_gaudi2_o_end},
+    {_binary___gemv_bf16a_r4g_gaudi2_o_start, _binary___gemv_bf16a_r4g_gaudi2_o_end},
+    {_binary___gemv_bf16a_k2_gaudi2_o_start, _binary___gemv_bf16a_k2_gaudi2_o_end},
 };
 
 const char kernel_names[GGML_GAUDI2_KERNEL_COUNT][tpc_lib_api::MAX_NODE_NAME] = {
@@ -286,6 +293,13 @@ const char kernel_names[GGML_GAUDI2_KERNEL_COUNT][tpc_lib_api::MAX_NODE_NAME] = 
     // h1413: the Q8_0 decode in-plane probe bodies
     "ggml_gemv_q8_0_lanes_xp",
     "ggml_gemv_q8_0_lanes_xdp",
+    // h1422: the BF16 rows-per-item / K-unroll decode GEMV bodies
+    "ggml_gemv_bf16a_r2",
+    "ggml_gemv_bf16a_r4",
+    "ggml_gemv_bf16a_r6",
+    "ggml_gemv_bf16a_r2g",
+    "ggml_gemv_bf16a_r4g",
+    "ggml_gemv_bf16a_k2",
 };
 
 // ---- shared helpers -------------------------------------------------------
@@ -424,11 +438,25 @@ tpc_lib_api::GlueCodeReturn instantiate_gemv(const tpc_lib_api::HabanaKernelPara
                                              tpc_lib_api::HabanaKernelInstantiation * out_defs,
                                              uint32_t                               kernel) {
     using namespace tpc_lib_api;
-    const bool bf16 = (kernel == GGML_GAUDI2_KERNEL_GEMV_BF16 || kernel == GGML_GAUDI2_KERNEL_GEMV_BF16A);
+    const bool r_variant = kernel == GGML_GAUDI2_KERNEL_GEMV_BF16A_R2 ||
+                           kernel == GGML_GAUDI2_KERNEL_GEMV_BF16A_R4 ||
+                           kernel == GGML_GAUDI2_KERNEL_GEMV_BF16A_R6 ||
+                           kernel == GGML_GAUDI2_KERNEL_GEMV_BF16A_R2G ||
+                           kernel == GGML_GAUDI2_KERNEL_GEMV_BF16A_R4G;
+    const bool k2_variant = kernel == GGML_GAUDI2_KERNEL_GEMV_BF16A_K2;
+    const bool bf16 = (kernel == GGML_GAUDI2_KERNEL_GEMV_BF16 || kernel == GGML_GAUDI2_KERNEL_GEMV_BF16A ||
+                       r_variant || k2_variant);
     const bool f16  = (kernel == GGML_GAUDI2_KERNEL_GEMV_F16 || kernel == GGML_GAUDI2_KERNEL_GEMV_F16A);
     // h1260: the `a` variants take a 16-bit ACTIVATION too (K3/K15 wide MAC);
     // the f32-activation bodies keep their DATA_F32 first operand.
-    const bool           act16 = (kernel == GGML_GAUDI2_KERNEL_GEMV_BF16A || kernel == GGML_GAUDI2_KERNEL_GEMV_F16A);
+    const bool           act16 = (kernel == GGML_GAUDI2_KERNEL_GEMV_BF16A || kernel == GGML_GAUDI2_KERNEL_GEMV_F16A ||
+                                  r_variant || k2_variant);
+    // h1422: rows per work item for the BF16 rows-per-item family (r2/r2g=2,
+    // r4/r4g=4, r6=6); 1 for every one-row body (bf16a/f16a/k2 included).
+    const uint32_t rows = kernel == GGML_GAUDI2_KERNEL_GEMV_BF16A_R4 || kernel == GGML_GAUDI2_KERNEL_GEMV_BF16A_R4G ? 4u
+                        : kernel == GGML_GAUDI2_KERNEL_GEMV_BF16A_R6                                        ? 6u
+                        : kernel == GGML_GAUDI2_KERNEL_GEMV_BF16A_R2 || kernel == GGML_GAUDI2_KERNEL_GEMV_BF16A_R2G ? 2u
+                                                                                                            : 1u;
     const TensorDataType w_dt  = bf16 ? DATA_BF16 : (f16 ? DATA_F16 : DATA_F32);
     const TensorDataType a_dt  = act16 ? w_dt : DATA_F32;
     if (!validate_2in_1out(in_defs, a_dt, w_dt, DATA_F32)) {
@@ -449,7 +477,7 @@ tpc_lib_api::GlueCodeReturn instantiate_gemv(const tpc_lib_api::HabanaKernelPara
     }
 
     out_defs->indexSpaceRank    = 5;
-    out_defs->indexSpaceGeometry[0] = n;   // one work point per output row
+    out_defs->indexSpaceGeometry[0] = (n + rows - 1) / rows;  // h1422: one work point per R output rows
     out_defs->indexSpaceGeometry[1] = nc;  // ... over every column
     for (int d = 2; d < 5; d++) {
         out_defs->indexSpaceGeometry[d] = 1;
@@ -463,18 +491,18 @@ tpc_lib_api::GlueCodeReturn instantiate_gemv(const tpc_lib_api::HabanaKernelPara
     out_defs->inputTensorAccessPattern[0].mapping[1].start_b       = 0;
     out_defs->inputTensorAccessPattern[0].mapping[1].end_b         = 0;
 
-    // weight {K,N}: whole K, row selected by index
+    // weight {K,N}: whole K, rows [i*R, i*R + R - 1] selected by index
     map_dim_const(out_defs->inputTensorAccessPattern[1], 0, k);
     out_defs->inputTensorAccessPattern[1].mapping[1].indexSpaceDim = 0;
-    out_defs->inputTensorAccessPattern[1].mapping[1].a             = 1;
+    out_defs->inputTensorAccessPattern[1].mapping[1].a             = rows;
     out_defs->inputTensorAccessPattern[1].mapping[1].start_b       = 0;
-    out_defs->inputTensorAccessPattern[1].mapping[1].end_b         = 0;
+    out_defs->inputTensorAccessPattern[1].mapping[1].end_b         = rows - 1;
 
-    // output {N,nc}: one element per (row, column)
+    // output {N,nc}: R consecutive elements per work point per column
     out_defs->outputTensorAccessPattern[0].mapping[0].indexSpaceDim = 0;
-    out_defs->outputTensorAccessPattern[0].mapping[0].a             = 1;
+    out_defs->outputTensorAccessPattern[0].mapping[0].a             = rows;
     out_defs->outputTensorAccessPattern[0].mapping[0].start_b       = 0;
-    out_defs->outputTensorAccessPattern[0].mapping[0].end_b         = 0;
+    out_defs->outputTensorAccessPattern[0].mapping[0].end_b         = rows - 1;
     out_defs->outputTensorAccessPattern[0].mapping[1].indexSpaceDim = 1;
     out_defs->outputTensorAccessPattern[0].mapping[1].a             = 1;
     out_defs->outputTensorAccessPattern[0].mapping[1].start_b       = 0;
@@ -3749,6 +3777,15 @@ extern "C" tpc_lib_api::GlueCodeReturn InstantiateTpcKernel(
                 case ggml::gaudi::glue::GGML_GAUDI2_KERNEL_GEMV_F16A:
                     // h1260: the wide-activation GEMV pair; instantiate_gemv
                     // infers the 16-bit activation dtype from the enum.
+                    return ggml::gaudi::glue::instantiate_gemv(in_defs, out_defs, i);
+                case ggml::gaudi::glue::GGML_GAUDI2_KERNEL_GEMV_BF16A_R2:
+                case ggml::gaudi::glue::GGML_GAUDI2_KERNEL_GEMV_BF16A_R4:
+                case ggml::gaudi::glue::GGML_GAUDI2_KERNEL_GEMV_BF16A_R6:
+                case ggml::gaudi::glue::GGML_GAUDI2_KERNEL_GEMV_BF16A_R2G:
+                case ggml::gaudi::glue::GGML_GAUDI2_KERNEL_GEMV_BF16A_R4G:
+                case ggml::gaudi::glue::GGML_GAUDI2_KERNEL_GEMV_BF16A_K2:
+                    // h1422: the BF16 rows-per-item / K-unroll bodies; same
+                    // operands as GEMV_BF16A, index space ceil(N/R) for r bodies.
                     return ggml::gaudi::glue::instantiate_gemv(in_defs, out_defs, i);
                 case ggml::gaudi::glue::GGML_GAUDI2_KERNEL_GEMV_Q4_0_BIAS_SPLP:
                     // h1260: the log1p-softplus x scale epilogue (6 in / 1 out).

@@ -303,4 +303,17 @@ extern unsigned char _binary___gated_delta_net_f32_rb16_gaudi2_o_start[];
 extern unsigned char _binary___gated_delta_net_f32_rb16_gaudi2_o_end[];
 extern unsigned char _binary___gated_delta_net_f32_fused_gaudi2_o_start[];
 extern unsigned char _binary___gated_delta_net_f32_fused_gaudi2_o_end[];
+// h1422: the BF16 rows-per-item / K-unroll decode GEMV bodies
+extern unsigned char _binary___gemv_bf16a_r2_gaudi2_o_start[];
+extern unsigned char _binary___gemv_bf16a_r2_gaudi2_o_end[];
+extern unsigned char _binary___gemv_bf16a_r4_gaudi2_o_start[];
+extern unsigned char _binary___gemv_bf16a_r4_gaudi2_o_end[];
+extern unsigned char _binary___gemv_bf16a_r6_gaudi2_o_start[];
+extern unsigned char _binary___gemv_bf16a_r6_gaudi2_o_end[];
+extern unsigned char _binary___gemv_bf16a_r2g_gaudi2_o_start[];
+extern unsigned char _binary___gemv_bf16a_r2g_gaudi2_o_end[];
+extern unsigned char _binary___gemv_bf16a_r4g_gaudi2_o_start[];
+extern unsigned char _binary___gemv_bf16a_r4g_gaudi2_o_end[];
+extern unsigned char _binary___gemv_bf16a_k2_gaudi2_o_start[];
+extern unsigned char _binary___gemv_bf16a_k2_gaudi2_o_end[];
 }

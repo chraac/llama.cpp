@@ -391,6 +391,18 @@ if (GGML_GAUDI_TESTS)
         target_link_libraries(test-gaudi-set-rows-strided PRIVATE GTest::gtest_main ggml)
         target_link_options(test-gaudi-set-rows-strided PRIVATE "LINKER:--no-as-needed")
 
+        # h1422: model-free card cells for the BF16 decode GEMV body family
+        # (GGML_GAUDI_BF16_GEMV_BODY + GGML_GAUDI_TPC_PARTS read once per
+        # process; one arm per invocation, 7 shapes x 20 timed reps + CPU
+        # reference exactness + the kernel-load line proof). Skips without a
+        # card. Links the shipped backend only.
+        add_executable(test-gaudi-bf16-gemv-bodies tests/test-gaudi-bf16-gemv-bodies.cpp)
+        target_include_directories(test-gaudi-bf16-gemv-bodies PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}
+            ${CMAKE_CURRENT_SOURCE_DIR}/..)
+        target_link_libraries(test-gaudi-bf16-gemv-bodies PRIVATE GTest::gtest_main ggml)
+        target_link_options(test-gaudi-bf16-gemv-bodies PRIVATE "LINKER:--no-as-needed")
+
         # h890/h879 item 0: the numeric exactness comparator and its plants.
         # Pure host code -- no card, no backend, no ggml -- so it is the cheapest
         # gate in the tree: a plant that PASSES means the rung is blind before it

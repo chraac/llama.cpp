@@ -3016,9 +3016,13 @@ bool desc_gemv_wide_act(ggml::gaudi::launcher & l,
                         uint32_t                k,
                         uint32_t                n_tok,
                         uint32_t                n,
-                        uint32_t                tpc_offset = 0,
-                        uint32_t                parts_cap  = 0) {
-    auto d  = ggml::gaudi::gaudi_build(l, kernel, { n },
+                        uint32_t                tpc_offset    = 0,
+                        uint32_t                parts_cap     = 0,
+                        uint32_t                rows_per_item = 1) {
+    // h1422: the rows-per-item bodies (r2/r4/r6/r2g/r4g) own ceil(N/R) items;
+    // the one-row bodies (bf16a/f16a/k2) keep N items (rows_per_item == 1).
+    const uint32_t items = rows_per_item <= 1 ? n : (n + rows_per_item - 1) / rows_per_item;
+    auto d  = ggml::gaudi::gaudi_build(l, kernel, { items },
                                        ggml::gaudi::in(ggml::gaudi::raw_va(x16_va, { k, n_tok, 0, 0, 0 }, 2)),
                                        ggml::gaudi::in(w), ggml::gaudi::out(dst));
     d.n_tok      = n_tok;  // h1312 Round 2
@@ -6251,8 +6255,13 @@ static bool gaudi_compute_mul_mat(ggml::gaudi::launcher &             l,
                 if (cast_cache && !c16_hit) {
                     quant_cast_cache_store(state, l, x, k, n_tok, x16_va, x_dev_addr, x_dev_bytes);
                 }
-                return desc_gemv_wide_act(l, f16w ? "ggml_gemv_f16a" : "ggml_gemv_bf16a", x16_va, w, dst, k, n_tok, n,
-                                          tpc_off, p_cap);
+                // h1422: the dense BF16 decode GEMV body is selected by name
+                // (GGML_GAUDI_BF16_GEMV_BODY, read once in ops_knobs); the r2/
+                // r4/r6/r2g/r4g bodies launch ceil(N/R) items. f16 weights keep
+                // the shipped f16a body.
+                const char * body = f16w ? "ggml_gemv_f16a" : ops_knobs::instance().bf16_gemv_kernel();
+                const uint32_t rows = f16w ? 1u : ops_knobs::instance().bf16_gemv_rows();
+                return desc_gemv_wide_act(l, body, x16_va, w, dst, k, n_tok, n, tpc_off, p_cap, rows);
             }
         }
         return desc_gemv_upconvert(l, w->type == GGML_TYPE_F16 ? "ggml_gemv_f16" : "ggml_gemv_bf16", x, w, dst, n);
