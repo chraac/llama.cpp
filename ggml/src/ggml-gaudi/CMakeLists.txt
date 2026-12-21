@@ -412,6 +412,16 @@ if (GGML_GAUDI_TESTS)
         target_link_libraries(test-gaudi-gemv-rows PRIVATE GTest::gtest_main ggml)
         target_link_options(test-gaudi-gemv-rows PRIVATE "LINKER:--no-as-needed")
 
+        # h1423: model-free card cells for the Flash Attention accumulator pair
+        # (GGML_GAUDI_FA_KERNEL selects chains2 vs chains2_accx2; one binary
+        # times both; skips without a card). Links the shipped backend only.
+        add_executable(test-gaudi-fa-accx2 tests/test-gaudi-fa-accx2.cpp)
+        target_include_directories(test-gaudi-fa-accx2 PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}
+            ${CMAKE_CURRENT_SOURCE_DIR}/..)
+        target_link_libraries(test-gaudi-fa-accx2 PRIVATE GTest::gtest_main ggml)
+        target_link_options(test-gaudi-fa-accx2 PRIVATE "LINKER:--no-as-needed")
+
         # h890/h879 item 0: the numeric exactness comparator and its plants.
         # Pure host code -- no card, no backend, no ggml -- so it is the cheapest
         # gate in the tree: a plant that PASSES means the rung is blind before it
