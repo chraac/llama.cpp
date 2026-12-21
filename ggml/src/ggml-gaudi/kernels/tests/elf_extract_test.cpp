@@ -91,7 +91,7 @@ void check_elf(const char * path, bool expect_special_function) {
 // special-function flag (the gemv kernels use reduce_add, add does not).
 TEST(TpcElfExtract, AddF32)    { check_elf(GAUDI_KERNEL_ELF_DIR "/add_f32_gaudi2.o", false); }
 TEST(TpcElfExtract, GemvF32)   { check_elf(GAUDI_KERNEL_ELF_DIR "/gemv_f32_gaudi2.o", true); }
-TEST(TpcElfExtract, GemvBf16)  { check_elf(GAUDI_KERNEL_ELF_DIR "/gemv_bf16_gaudi2.o", true); }
+TEST(TpcElfExtract, GemvF16)   { check_elf(GAUDI_KERNEL_ELF_DIR "/gemv_f16_gaudi2.o", true); }
 
 TEST(TpcElfExtract, RejectsGarbage) {
     unsigned char junk[64] = {1, 2, 3, 4};

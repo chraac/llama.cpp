@@ -410,15 +410,12 @@ class mock_launcher : public launcher {
         return 0;
     }
 
-    // MUL_MAT GEMV with 2-byte float weights (bf16 / f16): identical math to
-    // the f32 kernel after the upconvert, which is exact for both (a bf16 is
-    // the top half of its f32; f16 -> f32 widens the mantissa losslessly), so
-    // the mock reference matches what the TPC kernel computes up to
-    // accumulation order.
-    int compute_gemv_w2(const gaudi_launch_desc & d, bool bf16) {
+    // MUL_MAT GEMV with 2-byte f16 weights: the narrow f16 upconvert body
+    // (GGML_GAUDI_WIDE_ACT=0). BF16's upconvert body was removed; BF16 always
+    // runs cast + wide-act (ggml_gemv_bf16a_r2/_r6).
+    int compute_gemv_w2(const gaudi_launch_desc & d) {
         if (d.n_inputs != 2 || d.n_outputs != 1) {
-            GGML_LOG_ERROR("gaudi-mock: %s: bad descriptor geometry%c", bf16 ? "ggml_gemv_bf16" : "ggml_gemv_f16",
-                           10);
+            GGML_LOG_ERROR("gaudi-mock: ggml_gemv_f16: bad descriptor geometry%c", 10);
             return -1;
         }
 
@@ -427,9 +424,8 @@ class mock_launcher : public launcher {
         const gaudi_tensor_view & o = d.tensors[2];
 
         if (x.element_size != 4 || w.element_size != 2 || o.element_size != 4) {
-            GGML_LOG_ERROR("gaudi-mock: %s: wrong operand widths (x %u, w %u, o %u)%c",
-                           bf16 ? "ggml_gemv_bf16" : "ggml_gemv_f16", x.element_size, w.element_size,
-                           o.element_size, 10);
+            GGML_LOG_ERROR("gaudi-mock: ggml_gemv_f16: wrong operand widths (x %u, w %u, o %u)%c",
+                           x.element_size, w.element_size, o.element_size, 10);
             return -1;
         }
 
@@ -443,8 +439,7 @@ class mock_launcher : public launcher {
         for (uint32_t row = 0; row < n; row++) {
             float acc = 0.0f;
             for (uint32_t i = 0; i < k; i++) {
-                const uint16_t h = pw[row * k + i];
-                acc += px[i] * (bf16 ? GGML_BF16_TO_FP32(ggml_bf16_t{ h }) : GGML_FP16_TO_FP32(h));
+                acc += px[i] * GGML_FP16_TO_FP32(pw[row * k + i]);
             }
             po[row] = acc;
         }
@@ -508,11 +503,12 @@ class mock_launcher : public launcher {
         return 0;
     }
 
-    // K3/K15: the 16-bit-ACTIVATION GEMV (ggml_gemv_f16a/_bf16a). Descriptor:
-    // activation {K,1} 2-byte, weight {K,N} FCD-first 2-byte, out {N} f32. The
-    // dot is the upconvert body's with the activation already narrowed.
+    // K3/K15: the 16-bit-ACTIVATION GEMV (ggml_gemv_f16a and BF16 r2/r6).
+    // Descriptor: activation {K,1} 2-byte, weight {K,N} FCD-first 2-byte, out
+    // {N} f32. The dot uses the already-narrowed activation; the mock computes
+    // every output row regardless of the ceil(N/R) item count.
     int compute_gemv_wide_act(const gaudi_launch_desc & d, bool bf16) {
-        const char * name = bf16 ? "ggml_gemv_bf16a" : "ggml_gemv_f16a";
+        const char * name = bf16 ? "ggml_gemv_bf16a_r2/_r6" : "ggml_gemv_f16a";
         if (d.n_inputs != 2 || d.n_outputs != 1) {
             GGML_LOG_ERROR("gaudi-mock: %s: bad descriptor geometry%c", name, 10);
             return -1;
@@ -2041,16 +2037,12 @@ class mock_launcher : public launcher {
             return compute_unary_f32(d, 2);
         }
 
-        if (strcmp(d.kernel_name, "ggml_gemv_bf16") == 0) {
-            return compute_gemv_w2(d, /*bf16*/ true);
-        }
-
         if (strcmp(d.kernel_name, "ggml_gemv_f16") == 0) {
-            return compute_gemv_w2(d, /*bf16*/ false);
+            return compute_gemv_w2(d);
         }
 
-        // h354: the wide-activation path (WIDE_ACT, default ON for a real
-        // device): the cast and the 16-bit-activation GEMV.
+        // h354: the wide-activation path: the cast and the 16-bit-activation
+        // GEMV (BF16 always uses it; F16 behind GGML_GAUDI_WIDE_ACT).
         if (strcmp(d.kernel_name, "ggml_cast_f32_to_f16") == 0) {
             return compute_cast_f32_x(d, /*bf16*/ false);
         }
@@ -2070,12 +2062,8 @@ class mock_launcher : public launcher {
             return compute_gemv_wide_act(d, /*bf16*/ false);
         }
 
-        if (strcmp(d.kernel_name, "ggml_gemv_bf16a") == 0) {
-            return compute_gemv_wide_act(d, /*bf16*/ true);
-        }
-
-        // h1422: the BF16 decode GEMV rows-per-item bodies. Same operands and
-        // arithmetic as gemv_bf16a; the mock computes the full N-row dot
+        // h1422: the BF16 decode GEMV rows-per-item bodies (r2/r6; the one-row
+        // gemv_bf16a was removed). The mock computes the full N-row dot
         // regardless of the index space the descriptor carries.
         if (strcmp(d.kernel_name, "ggml_gemv_bf16a_r2") == 0 ||
             strcmp(d.kernel_name, "ggml_gemv_bf16a_r6") == 0) {

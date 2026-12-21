@@ -24,7 +24,6 @@ struct blob {
 const blob blobs[GGML_GAUDI2_KERNEL_COUNT] = {
     {_binary___add_f32_gaudi2_o_start,    _binary___add_f32_gaudi2_o_end},
     {_binary___gemv_f32_gaudi2_o_start,   _binary___gemv_f32_gaudi2_o_end},
-    {_binary___gemv_bf16_gaudi2_o_start,  _binary___gemv_bf16_gaudi2_o_end},
     {_binary___gemv_f32_r2_gaudi2_o_start,  _binary___gemv_f32_r2_gaudi2_o_end},
     {_binary___gemv_f32_r4_gaudi2_o_start,  _binary___gemv_f32_r4_gaudi2_o_end},
     {_binary___gemv_f32_r8_gaudi2_o_start,  _binary___gemv_f32_r8_gaudi2_o_end},
@@ -149,7 +148,6 @@ const blob blobs[GGML_GAUDI2_KERNEL_COUNT] = {
     // per 64 blocks). OWN blob: the shipped q6_K body stays the A/B control.
     {_binary___gemv_q6_k_lanes_c_gaudi2_o_start, _binary___gemv_q6_k_lanes_c_gaudi2_o_end},
     // h1260: the wide-act GEMV pair and the softplus / SSM-conv bodies
-    {_binary___gemv_bf16a_gaudi2_o_start, _binary___gemv_bf16a_gaudi2_o_end},
     {_binary___gemv_f16a_gaudi2_o_start, _binary___gemv_f16a_gaudi2_o_end},
     {_binary___gemv_q4_0_bias_splp_gaudi2_o_start, _binary___gemv_q4_0_bias_splp_gaudi2_o_end},
     {_binary___ssm_conv_f32_gaudi2_o_start, _binary___ssm_conv_f32_gaudi2_o_end},
@@ -177,7 +175,6 @@ const blob blobs[GGML_GAUDI2_KERNEL_COUNT] = {
 const char kernel_names[GGML_GAUDI2_KERNEL_COUNT][tpc_lib_api::MAX_NODE_NAME] = {
     "ggml_add_f32_gaudi2",
     "ggml_gemv_f32_gaudi2",
-    "ggml_gemv_bf16_gaudi2",
     "ggml_gemv_f32_r2_gaudi2",
     "ggml_gemv_f32_r4_gaudi2",
     "ggml_gemv_f32_r8_gaudi2",
@@ -277,7 +274,6 @@ const char kernel_names[GGML_GAUDI2_KERNEL_COUNT][tpc_lib_api::MAX_NODE_NAME] = 
     // h1254: the reader-only Q6_K decode body (x_d read as a tensor row)
     "ggml_gemv_q6_k_lanes_c",
     // h1260: the wide-act GEMV pair and the softplus / SSM-conv bodies
-    "ggml_gemv_bf16a",
     "ggml_gemv_f16a",
     "ggml_gemv_q4_0_bias_splp",
     "ggml_ssm_conv_f32",
@@ -438,15 +434,13 @@ tpc_lib_api::GlueCodeReturn instantiate_gemv(const tpc_lib_api::HabanaKernelPara
     using namespace tpc_lib_api;
     const bool r_variant = kernel == GGML_GAUDI2_KERNEL_GEMV_BF16A_R2 ||
                            kernel == GGML_GAUDI2_KERNEL_GEMV_BF16A_R6;
-    const bool bf16 = (kernel == GGML_GAUDI2_KERNEL_GEMV_BF16 || kernel == GGML_GAUDI2_KERNEL_GEMV_BF16A ||
-                       r_variant);
+    const bool bf16 = r_variant;
     const bool f16  = (kernel == GGML_GAUDI2_KERNEL_GEMV_F16 || kernel == GGML_GAUDI2_KERNEL_GEMV_F16A);
-    // h1260: the `a` variants take a 16-bit ACTIVATION too (K3/K15 wide MAC);
+    // h1260: the `a` variants take a 16-bit ACTIVATION too (K15 wide MAC);
     // the f32-activation bodies keep their DATA_F32 first operand.
-    const bool           act16 = (kernel == GGML_GAUDI2_KERNEL_GEMV_BF16A || kernel == GGML_GAUDI2_KERNEL_GEMV_F16A ||
-                                  r_variant);
+    const bool           act16 = (kernel == GGML_GAUDI2_KERNEL_GEMV_F16A || r_variant);
     // h1422: rows per work item for the BF16 rows-per-item family (r2=2,
-    // r6=6); 1 for every one-row body (bf16a/f16a included).
+    // r6=6); 1 for the one-row f16a body.
     const uint32_t rows = kernel == GGML_GAUDI2_KERNEL_GEMV_BF16A_R6 ? 6u
                         : kernel == GGML_GAUDI2_KERNEL_GEMV_BF16A_R2 ? 2u
                                                                     : 1u;
@@ -3474,8 +3468,6 @@ extern "C" tpc_lib_api::GlueCodeReturn InstantiateTpcKernel(
                     return ggml::gaudi::glue::instantiate_add_f32(in_defs, out_defs, i);
                 case ggml::gaudi::glue::GGML_GAUDI2_KERNEL_GEMV_F32:
                     return ggml::gaudi::glue::instantiate_gemv(in_defs, out_defs, i);
-                case ggml::gaudi::glue::GGML_GAUDI2_KERNEL_GEMV_BF16:
-                    return ggml::gaudi::glue::instantiate_gemv(in_defs, out_defs, i);
                 case ggml::gaudi::glue::GGML_GAUDI2_KERNEL_GEMV_F16:
                     return ggml::gaudi::glue::instantiate_gemv(in_defs, out_defs, i);
                 case ggml::gaudi::glue::GGML_GAUDI2_KERNEL_GEMV_F32_R2:
@@ -3773,15 +3765,14 @@ extern "C" tpc_lib_api::GlueCodeReturn InstantiateTpcKernel(
                     // h1269: the same Q8_0 pair with the K21 activation walker
                     // hoisted; same 6-in/2-out geometry, own blob.
                     return ggml::gaudi::glue::instantiate_gemv_gu(in_defs, out_defs, /*q4*/ false, i);
-                case ggml::gaudi::glue::GGML_GAUDI2_KERNEL_GEMV_BF16A:
                 case ggml::gaudi::glue::GGML_GAUDI2_KERNEL_GEMV_F16A:
-                    // h1260: the wide-activation GEMV pair; instantiate_gemv
+                    // h1260: the wide-activation f16 GEMV; instantiate_gemv
                     // infers the 16-bit activation dtype from the enum.
                     return ggml::gaudi::glue::instantiate_gemv(in_defs, out_defs, i);
                 case ggml::gaudi::glue::GGML_GAUDI2_KERNEL_GEMV_BF16A_R2:
                 case ggml::gaudi::glue::GGML_GAUDI2_KERNEL_GEMV_BF16A_R6:
-                    // h1422: the BF16 rows-per-item bodies; same operands as
-                    // GEMV_BF16A, index space ceil(N/R).
+                    // h1422: the BF16 rows-per-item bodies; wide-activation
+                    // operands, index space ceil(N/R).
                     return ggml::gaudi::glue::instantiate_gemv(in_defs, out_defs, i);
                 case ggml::gaudi::glue::GGML_GAUDI2_KERNEL_CAST_F16_TO_F32_U4:
                 case ggml::gaudi::glue::GGML_GAUDI2_KERNEL_CAST_F32_TO_BF16_U2:

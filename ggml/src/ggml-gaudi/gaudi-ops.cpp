@@ -3034,7 +3034,7 @@ bool desc_gemv_wide_act(ggml::gaudi::launcher & l,
                         uint32_t                parts_cap     = 0,
                         uint32_t                rows_per_item = 1) {
     // h1422: the rows-per-item bodies (r2/r6) own ceil(N/R) items;
-    // the one-row bodies (bf16a/f16a/k2) keep N items (rows_per_item == 1).
+    // the one-row f16a body keeps N items (rows_per_item == 1).
     const uint32_t items = rows_per_item <= 1 ? n : (n + rows_per_item - 1) / rows_per_item;
     auto d  = ggml::gaudi::gaudi_build(l, kernel, { items },
                                        ggml::gaudi::in(ggml::gaudi::raw_va(x16_va, { k, n_tok, 0, 0, 0 }, 2)),
@@ -3047,7 +3047,8 @@ bool desc_gemv_wide_act(ggml::gaudi::launcher & l,
     return l.launch(d) == 0;
 }
 
-// H4 Phase 4 / D1: the 16-bit-weight upconvert GEMV.
+// H4 Phase 4 / D1: the 16-bit-weight upconvert GEMV. F16 only now: the BF16
+// upconvert body was removed (BF16 always takes cast + wide-act r2/r6).
 bool desc_gemv_upconvert(ggml::gaudi::launcher & l,
                          const char *            kernel,
                          const ggml_tensor *     x,
@@ -6214,20 +6215,24 @@ static bool gaudi_compute_mul_mat(ggml::gaudi::launcher &             l,
         // against the GEMV's N rows), so the GEMV never re-pays it.
         // Numerics: bf16 activation NMSE 3.2e-6 / f16 3.0e-8 at
         // k=14336 against the MUL_MAT gate's 5e-4.
-        // GGML_GAUDI_WIDE_ACT=0 restores the upconvert kernels (the
-        // A/B). Default on for a real TPC device only: the mock
-        // launcher CPU-computes a fixed kernel set and has neither
-        // the cast nor the wide bodies, and its device_fd() is the
-        // fake device's, so the discriminator is real_device().
+        // Part 2: the BF16 upconvert body is gone. BF16 weights always take
+        // this cast + wide-act path; GGML_GAUDI_WIDE_ACT now selects the F16
+        // narrow body (GGML_GAUDI_WIDE_ACT=0) versus cast + f16a. The mock/stub
+        // also takes BF16 cast + wide with a single exact-size cast plane
+        // (its scratch pool is not the 48 MiB device SRAM; the 1 MiB-rounded
+        // double buffer is real-device only).
+        const bool bf16w    = w->type == GGML_TYPE_BF16;
         const bool f16w     = w->type == GGML_TYPE_F16;
-        bool       wide_act = l.real_device() && ops_knobs::instance().wide_act();
+        const bool real     = l.real_device();
+        const bool wide_act = bf16w || (real && ops_knobs::instance().wide_act());
         if (wide_act) {
-            // double-buffered like the quantizer: with S18's pass
-            // overlap the next op's cast can be in flight while this
-            // GEMV still reads the previous slot.
+            // double-buffered like the quantizer on a real device: with S18's
+            // pass overlap the next op's cast can be in flight while this GEMV
+            // still reads the previous slot. Mock/stub: one exact-size plane.
             static std::atomic<uint32_t> wide_rot{ 0 };
             const size_t                 x16_bytes = (size_t) k * n_tok * 2;
-            const size_t                 x16_alloc = (x16_bytes + 0xFFFFF) & ~(size_t) 0xFFFFF;
+            const size_t                 x16_alloc = real ? (x16_bytes + 0xFFFFF) & ~(size_t) 0xFFFFF : x16_bytes;
+            const size_t                 x16_buf   = real ? 2 * x16_alloc : x16_alloc;
             // h1421: with BF16_CAST_CACHE on (BF16 weights, decode n_tok == 1,
             // not an MoE slice) a second GEMV on the same activation reuses the
             // cast plane the first one's cast wrote (the D6 state's x16 plane,
@@ -6248,40 +6253,50 @@ static bool gaudi_compute_mul_mat(ggml::gaudi::launcher &             l,
             uint64_t     x16_va     = c16_hit ? c16_ent.x16.va() : 0;
             if (!c16_hit) {
                 const uint64_t x16_base =
-                    cast_cache ? l.scratch_slot(0xD7u, 2 * x16_stride) : l.scratch(2 * x16_alloc);
-                const bool use_hi = (wide_rot.fetch_add(1, std::memory_order_relaxed) & 1u) != 0;
+                    cast_cache ? l.scratch_slot(0xD7u, 2 * x16_stride) : l.scratch(x16_buf);
+                const bool use_hi = real && (wide_rot.fetch_add(1, std::memory_order_relaxed) & 1u) != 0;
                 const size_t stride = cast_cache ? x16_stride : x16_alloc;
                 x16_va = x16_base == 0 ? 0 : x16_base + (use_hi ? stride : 0);
             }
             if (x16_va == 0) {
-                wide_act = false;  // no scratch: fall back to upconvert
-            } else {
-                const uint32_t tpc_off = moe_slice ? state.moe_tpc_offset : 0u;
-                const uint32_t p_cap   = moe_slice ? state.moe_parts_cap : 0u;
-                const uint32_t cast_off = tpc_off;
-                const uint32_t cast_cap = p_cap;
-                if (!c16_hit &&
-                    !desc_cast_wide_act(l, f16w ? "ggml_cast_f32_to_f16" : cast_f32_bf16_kernel(), x, x16_va, k,
-                                        n_tok, 0u, cast_off, cast_cap)) {
-                    GGML_LOG_ERROR("ggml-gaudi: cast: launch failed\n");
-                    return false;
-                }
-                if (cast_cache && !c16_hit) {
-                    quant_cast_cache_store(state, l, x, k, n_tok, x16_va, x_dev_addr, x_dev_bytes);
-                }
-                // h1422: the dense BF16 decode GEMV body is selected by name
-                // (GGML_GAUDI_BF16_GEMV_BODY, read once in ops_knobs; auto --
-                // the default -- resolves via the pure shape gate); the r2/r4/
-                // r6/r2 bodies launch ceil(N/R) items. f16 weights keep the
-                // shipped f16a body.
-                const uint32_t kn   = (uint32_t) k;
-                const uint32_t nn   = (uint32_t) n;
-                const char *   body = f16w ? "ggml_gemv_f16a" : ops_knobs::instance().bf16_gemv_kernel(kn, nn);
-                const uint32_t rows = f16w ? 1u : ops_knobs::instance().bf16_gemv_rows(kn, nn);
-                return desc_gemv_wide_act(l, body, x16_va, w, dst, k, n_tok, n, tpc_off, p_cap, rows);
+                // Part 2: no upconvert fallback remains. On a real device
+                // scratch() returns 0 only when its arena allocation/map fails
+                // (device memory exhausted); the mock/stub reaches this only
+                // with no scratch-capable fd. Fail the op loudly.
+                GGML_LOG_ERROR("ggml-gaudi: %s wide-act GEMV: cast scratch unavailable (x16 VA 0)\n",
+                               bf16w ? "BF16" : "F16");
+                return false;
             }
+            const uint32_t tpc_off = moe_slice ? state.moe_tpc_offset : 0u;
+            const uint32_t p_cap   = moe_slice ? state.moe_parts_cap : 0u;
+            const uint32_t cast_off = tpc_off;
+            const uint32_t cast_cap = p_cap;
+            if (!c16_hit &&
+                !desc_cast_wide_act(l, f16w ? "ggml_cast_f32_to_f16" : cast_f32_bf16_kernel(), x, x16_va, k,
+                                    n_tok, 0u, cast_off, cast_cap)) {
+                GGML_LOG_ERROR("ggml-gaudi: cast: launch failed\n");
+                return false;
+            }
+            if (cast_cache && !c16_hit) {
+                quant_cast_cache_store(state, l, x, k, n_tok, x16_va, x_dev_addr, x_dev_bytes);
+            }
+            // h1422: the dense BF16 decode GEMV body is selected by name
+            // (GGML_GAUDI_BF16_GEMV_BODY, read once in ops_knobs; auto --
+            // the default -- resolves via the pure shape gate); the r2/r6
+            // bodies launch ceil(N/R) items. f16 weights keep the shipped f16a.
+            const uint32_t kn   = (uint32_t) k;
+            const uint32_t nn   = (uint32_t) n;
+            const char *   body = f16w ? "ggml_gemv_f16a" : ops_knobs::instance().bf16_gemv_kernel(kn, nn);
+            const uint32_t rows = f16w ? 1u : ops_knobs::instance().bf16_gemv_rows(kn, nn);
+            return desc_gemv_wide_act(l, body, x16_va, w, dst, k, n_tok, n, tpc_off, p_cap, rows);
         }
-        return desc_gemv_upconvert(l, w->type == GGML_TYPE_F16 ? "ggml_gemv_f16" : "ggml_gemv_bf16", x, w, dst, n);
+        // F16 with GGML_GAUDI_WIDE_ACT=0 keeps the narrow f16 upconvert body.
+        if (!f16w) {
+            GGML_LOG_ERROR("ggml-gaudi: wide-act GEMV: no non-wide route for weight type %s\n",
+                           ggml_type_name(w->type));
+            return false;
+        }
+        return desc_gemv_upconvert(l, "ggml_gemv_f16", x, w, dst, n);
     }
 
     // h73 item 0: f32 token tile. The shipped body runs its k loop
@@ -7442,40 +7457,41 @@ static bool gaudi_compute_mul_mat_id(ggml::gaudi::launcher &             l,
                                               reinterpret_cast<uint64_t>(w_t.data), y_va,
                                               scratch_base + ones_off, cname);
             } else if (as->type == GGML_TYPE_BF16) {
-                // BF16 single-column fallback: TPC wide-act (real device) or the
-                // upconvert body (mock/stub); never the fp16-C MME seam.
+                // BF16 single-column fallback: TPC cast + wide-act GEMV (real
+                // device and mock/stub); never the fp16-C MME seam. Part 2
+                // removed the upconvert body, so there is no fallback body.
                 if (c != 1) {
                     GGML_LOG_ERROR("ggml-gaudi: moe-id: bf16 TPC fallback expects one column (got %u)\n", c);
                     return false;
                 }
-                const bool wide = l.real_device() && ok.wide_act();
-                bool       done = false;
-                if (wide) {
-                    const size_t x16_bytes = static_cast<size_t>(K) * 2u;
-                    const size_t x16_alloc = (x16_bytes + 0xFFFFF) & ~static_cast<size_t>(0xFFFFF);
-                    uint64_t     x16_va    = 0;
-                    if (state.moe_batch_scratch) {
-                        x16_va = gaudi_launcher_claim_scratch(l, 0x204u, x16_alloc);
-                    } else {
-                        static std::atomic<uint32_t> moe_wide_rot{ 0 };
-                        const uint64_t x16_base = l.scratch(2 * x16_alloc);
-                        const bool     use_hi = (moe_wide_rot.fetch_add(1, std::memory_order_relaxed) & 1u) != 0;
-                        x16_va = x16_base == 0 ? 0 : x16_base + (use_hi ? x16_alloc : 0);
-                    }
-                    const uint32_t bf_cast_off = chunk_tpc_offset;
-                    const uint32_t bf_cast_cap = chunk_parts_cap;
-                    if (x16_va != 0 &&
-                        desc_cast_wide_act(l, cast_f32_bf16_kernel(), &x_t, x16_va, (uint32_t) K, 1u, 0u,
-                                           bf_cast_off, bf_cast_cap)) {
-                        done = desc_gemv_wide_act(l, "ggml_gemv_bf16a", x16_va, &w_t, &d_t, (uint32_t) K, 1u,
-                                                  (uint32_t) N, chunk_tpc_offset, chunk_parts_cap);
-                    }
-                }
-                if (!wide || !done) {
-                    route_ok = desc_gemv_upconvert(l, "ggml_gemv_bf16", &x_t, &w_t, &d_t, (uint32_t) N);
+                const bool   real      = l.real_device();
+                const size_t x16_bytes = static_cast<size_t>(K) * 2u;
+                // Real device keeps the 1 MiB-rounded double buffer; mock/stub
+                // takes one exact-size cast plane.
+                const size_t x16_alloc = real ? (x16_bytes + 0xFFFFF) & ~static_cast<size_t>(0xFFFFF) : x16_bytes;
+                uint64_t     x16_va    = 0;
+                if (state.moe_batch_scratch) {
+                    x16_va = gaudi_launcher_claim_scratch(l, 0x204u, x16_alloc);
                 } else {
-                    route_ok = true;
+                    static std::atomic<uint32_t> moe_wide_rot{ 0 };
+                    const uint64_t x16_base = l.scratch(real ? 2 * x16_alloc : x16_alloc);
+                    const bool     use_hi = real && (moe_wide_rot.fetch_add(1, std::memory_order_relaxed) & 1u) != 0;
+                    x16_va = x16_base == 0 ? 0 : x16_base + (use_hi ? x16_alloc : 0);
                 }
+                if (x16_va == 0) {
+                    GGML_LOG_ERROR("ggml-gaudi: moe-id: bf16 wide-act GEMV: cast scratch unavailable "
+                                   "(x16 VA 0)\n");
+                    return false;
+                }
+                if (!desc_cast_wide_act(l, cast_f32_bf16_kernel(), &x_t, x16_va, (uint32_t) K, 1u, 0u,
+                                        chunk_tpc_offset, chunk_parts_cap)) {
+                    GGML_LOG_ERROR("ggml-gaudi: moe-id: bf16 cast launch failed\n");
+                    return false;
+                }
+                // The route check matches what now runs: r2 (2 rows/item,
+                // ceil(N/2) items) over the wide activation plane.
+                route_ok = desc_gemv_wide_act(l, "ggml_gemv_bf16a_r2", x16_va, &w_t, &d_t, (uint32_t) K, 1u,
+                                              (uint32_t) N, chunk_tpc_offset, chunk_parts_cap, 2u);
             } else {
                 route_ok = gaudi_compute_mul_mat(l, &d_t, state, /*moe_slice=*/true);
             }

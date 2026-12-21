@@ -172,9 +172,10 @@ class ops_knobs {
     bool             bf16_cast_cache() const { return bf16_cast_cache_; }
     // h1422: the dense BF16 decode GEMV body selector (GGML_GAUDI_BF16_GEMV_BODY):
     // "auto" (default; the shape gate in gaudi-bf16-gemv-gate.h picks from
-    // (k, n)) | "bf16a" (force the shipped body; the A/B control) | "bf16a_r2" |
-    // "bf16a_r6" (force). Parsed once in the constructor; unknown text warns
-    // once and falls back to auto. No dispatch path reads the environment.
+    // (k, n)) | "bf16a_r2" | "bf16a_r6" (force). The old one-row body
+    // ggml_gemv_bf16a was removed (git history at 387b841da9). Parsed once in
+    // the constructor; unknown text warns once and falls back to auto. No
+    // dispatch path reads the environment.
     const char * bf16_gemv_kernel(uint32_t k, uint32_t n) const {
         return bf16_gemv_auto_ ? bf16_gemv_gate(k, n).kernel : bf16_gemv_kernel_;
     }
@@ -225,6 +226,9 @@ class ops_knobs {
     const char *     iqx_kernel() const { return iqx_kernel_; }
     bool             gemv_lanes() const { return gemv_lanes_; }
     bool             f16_gemm() const { return f16_gemm_; }
+    // GGML_GAUDI_WIDE_ACT: now F16-only (unset/empty = ON; literal "0" = OFF,
+    // selecting the narrow ggml_gemv_f16 body). BF16 has no upconvert body and
+    // always runs the cast + BF16 wide-activation r2/r6 path.
     bool             wide_act() const { return wide_act_; }
     const char *     f32_kernel() const { return f32_kernel_; }
     uint32_t         tpc_rows() const { return tpc_rows_; }
@@ -420,17 +424,16 @@ class ops_knobs {
         bf16_cast_cache_ = set_nonzero("GGML_GAUDI_BF16_CAST_CACHE");
         // h1422: dense BF16 decode GEMV body selector. Unset/empty/"auto" is
         // the shape gate (gaudi-bf16-gemv-gate.h); the named force values
-        // bypass it (bf16a is the A/B control). Unknown text warns once at
-        // parse and falls back to auto.
+        // (bf16a_r2 / bf16a_r6) bypass it. The old one-row force value
+        // "bf16a" was removed with its body (git history 387b841da9).
+        // Unknown text warns once at parse and falls back to auto.
         {
             const char * v = str("GGML_GAUDI_BF16_GEMV_BODY");
             bf16_gemv_auto_   = true;
-            bf16_gemv_kernel_ = "ggml_gemv_bf16a";
-            bf16_gemv_rows_   = 1u;
+            bf16_gemv_kernel_ = "ggml_gemv_bf16a_r2";
+            bf16_gemv_rows_   = 2u;
             if (v == nullptr || v[0] == '\0' || std::strcmp(v, "auto") == 0) {
                 // auto: gate decides per (k, n)
-            } else if (std::strcmp(v, "bf16a") == 0) {
-                bf16_gemv_auto_ = false;
             } else if (std::strcmp(v, "bf16a_r2") == 0) {
                 bf16_gemv_auto_   = false;
                 bf16_gemv_kernel_ = "ggml_gemv_bf16a_r2";
@@ -496,6 +499,7 @@ class ops_knobs {
             gemv_lanes_    = v != nullptr && std::strcmp(v, "1") == 0;
         }
         f16_gemm_ = set_nonzero("GGML_GAUDI_F16_GEMM");
+        // GGML_GAUDI_WIDE_ACT is F16-only now (BF16 always takes the wide path).
         wide_act_ = not_zero("GGML_GAUDI_WIDE_ACT");
         f32_kernel_ = str("GGML_GAUDI_F32_KERNEL");
         {
@@ -628,8 +632,8 @@ class ops_knobs {
     bool             fp8_moe_hoist_        = false;
     bool             bf16_cast_cache_      = false;
     bool             bf16_gemv_auto_       = true;
-    const char *     bf16_gemv_kernel_     = "ggml_gemv_bf16a";
-    uint32_t         bf16_gemv_rows_       = 1u;
+    const char *     bf16_gemv_kernel_     = "ggml_gemv_bf16a_r2";
+    uint32_t         bf16_gemv_rows_       = 2u;
     bool             cast_unroll_          = false;
     kxn_mode         q4_kxn_mode_         = kxn_mode::auto_;
     uint32_t         q4_kxn_strip_rows_   = 0u;

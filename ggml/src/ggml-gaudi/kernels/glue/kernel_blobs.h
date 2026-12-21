@@ -16,8 +16,6 @@ extern unsigned char _binary___add_f32_tail_gaudi2_o_start[];
 extern unsigned char _binary___add_f32_tail_gaudi2_o_end[];
 extern unsigned char _binary___gemv_f32_gaudi2_o_start[];
 extern unsigned char _binary___gemv_f32_gaudi2_o_end[];
-extern unsigned char _binary___gemv_bf16_gaudi2_o_start[];
-extern unsigned char _binary___gemv_bf16_gaudi2_o_end[];
 // h140: the narrow f16 GEMV body (f16 weights, f32 activation; the
 // GGML_GAUDI_WIDE_ACT=0 A/B arm)
 extern unsigned char _binary___gemv_f16_gaudi2_o_start[];
@@ -287,8 +285,6 @@ extern unsigned char _binary___gemv_q4_0_lanes_tok_zw4_gaudi2_o_end[];
 extern unsigned char _binary___gemv_q8_0_lanes_gu_gaudi2_o_start[];
 extern unsigned char _binary___gemv_q8_0_lanes_gu_gaudi2_o_end[];
 // h1260: the wide-act GEMV pair and the softplus / SSM-conv bodies
-extern unsigned char _binary___gemv_bf16a_gaudi2_o_start[];
-extern unsigned char _binary___gemv_bf16a_gaudi2_o_end[];
 extern unsigned char _binary___gemv_f16a_gaudi2_o_start[];
 extern unsigned char _binary___gemv_f16a_gaudi2_o_end[];
 extern unsigned char _binary___gemv_q4_0_bias_splp_gaudi2_o_start[];

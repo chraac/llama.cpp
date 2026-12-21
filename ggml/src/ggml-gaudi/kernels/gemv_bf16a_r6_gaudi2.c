@@ -6,9 +6,9 @@
 //   w : {K, N} bf16 weights, FCD-first
 //   o : {N, 1} f32 output
 //
-// Same operand contract and numerics as gemv_bf16a_gaudi2.c (128-lane
-// v_bf16_ld_tnsr_b / v_bf16_mac_acc32_b on float128 accumulators, SW-linear
-// reduce). One item covers rows [6*item, 6*item + 5]; each 128-k step loads
+// Same operand contract and numerics as the removed one-row gemv_bf16a body
+// (git history 387b841da9): 128-lane v_bf16_ld_tnsr_b / v_bf16_mac_acc32_b on
+// float128 accumulators, SW-linear reduce. One item covers rows [6*item, 6*item + 5]; each 128-k step loads
 // the activation ONCE and shares it across all six rows:
 //
 //   baseline per row per step : 1 act load + 1 weight load + 1 MAC (2 loads)

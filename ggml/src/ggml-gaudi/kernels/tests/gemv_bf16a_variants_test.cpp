@@ -4,10 +4,12 @@
 //   gemv_bf16a_r2 / _r6            rows-per-item bodies (branch-free full item
 //                                  + guarded partial tail), index space ceil(N/R)
 //
-// Every body has the shipped gemv_bf16a operand contract: activation {K,1}
-// bf16, weight {K,N} bf16 FCD-first, output {N,1} f32, dot on
-// v_bf16_mac_acc32_b with float128 accumulators. The reference is a CPU dot
-// over the exact stored bf16 bits (same bf16 activation the body reads).
+// Both bodies share the BF16 wide-activation operand contract: activation
+// {K,1} bf16 (the float128 cast of a bf16 tensor), weight {K,N} bf16
+// FCD-first, output {N,1} f32, dot on v_bf16_mac_acc32_b with float128
+// accumulators. The reference is a CPU dot over the exact stored bf16 bits
+// (same bf16 activation the body reads). The one-row gemv_bf16a baseline is
+// gone (git history 387b841da9).
 //
 // Shapes cover the row tails (N not a multiple of R, including N = 1) and the
 // K tail (K = 384: the 128-k step's last lanes are past K and must load the
@@ -49,7 +51,6 @@ struct variant {
 };
 
 const variant k_variants[] = {
-    { GGML_GAUDI2_KERNEL_GEMV_BF16A, "bf16a", 1 },
     { GGML_GAUDI2_KERNEL_GEMV_BF16A_R2, "bf16a_r2", 2 },
     { GGML_GAUDI2_KERNEL_GEMV_BF16A_R6, "bf16a_r6", 6 },
 };
@@ -131,23 +132,14 @@ TEST(GemvBf16aVariantsGaudi2, SingleRowAllBodies) {
     }
 }
 
-// REGISTRATION: own blob non-empty, > 64 B, byte-distinct from the shipped
-// gemv_bf16a blob (h79: a twin that shares the shipped blob proves nothing).
-TEST(GemvBf16aVariantsGaudi2, BlobsDistinctFromBf16a) {
-    const std::vector<unsigned char> base = blob_of(GGML_GAUDI2_KERNEL_GEMV_BF16A);
-    ASSERT_FALSE(base.empty()) << "empty bf16a blob";
-    ASSERT_GT(base.size(), 64u);
-    for (const variant & v : k_variants) {
-        if (v.rows == 1 && strcmp(v.tag, "bf16a") == 0) {
-            continue;
-        }
-        const std::vector<unsigned char> b = blob_of(v.id);
-        ASSERT_FALSE(b.empty()) << "empty blob " << v.tag;
-        ASSERT_GT(b.size(), 64u) << v.tag;
-        if (plant_ref()) {
-            EXPECT_TRUE(b == base) << "PLANT: " << v.tag << " blob should equal bf16a";
-        } else {
-            EXPECT_FALSE(b == base) << v.tag << " blob is the shipped bf16a body (h79)";
-        }
-    }
+// REGISTRATION: each own blob is non-empty, > 64 B, and byte-distinct from
+// the other rows-per-item body (h79: a twin that shares a blob proves nothing).
+TEST(GemvBf16aVariantsGaudi2, BlobsDistinct) {
+    const std::vector<unsigned char> r2 = blob_of(GGML_GAUDI2_KERNEL_GEMV_BF16A_R2);
+    const std::vector<unsigned char> r6 = blob_of(GGML_GAUDI2_KERNEL_GEMV_BF16A_R6);
+    ASSERT_FALSE(r2.empty()) << "empty bf16a_r2 blob";
+    ASSERT_FALSE(r6.empty()) << "empty bf16a_r6 blob";
+    ASSERT_GT(r2.size(), 64u);
+    ASSERT_GT(r6.size(), 64u);
+    EXPECT_FALSE(r2 == r6) << "the r2 and r6 blobs are the same body (h79)";
 }

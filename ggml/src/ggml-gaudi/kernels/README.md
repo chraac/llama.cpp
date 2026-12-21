@@ -20,7 +20,6 @@ builder container (`chraac/llama-cpp-gaudi-builder`), driven by
 |---|---|---|---|
 | `add_f32_gaudi2` | ADD (f32) | dim0 = ceil(N/64), 64-lane vectors | tail lanes rely on the tensor unit's pad clamp |
 | `gemv_f32_gaudi2` | MUL_MAT GEMV (f32 weights) | dim0 = N rows, K via 64 f32 lanes | row-per-work-point (1Cat control-GEMV pattern), `get_dim_size` for K |
-| `gemv_bf16_gaudi2` | MUL_MAT GEMV (bf16 weights) | dim0 = N rows, K via 128 bf16 lanes | `convert_bfloat128_to_float128(SW_LINEAR)` + f32 MAC; `v_bf16_mul_acc32` upgrade deferred to H4 |
 
 The same `sim-*` binaries run in the simulator by default and on silicon with
 `TPC_RUNNER=1` — only the execution backend changes.

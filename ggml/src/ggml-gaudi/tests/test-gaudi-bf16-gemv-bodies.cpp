@@ -26,10 +26,11 @@
 // synthetic MUL_MAT: weight {K,N} BF16 (FCD-first), activation {K,1} F32, dst
 // {N,1} F32 (n_tok == 1). The wide-activation dispatch casts the activation to
 // bf16 and launches the body named by GGML_GAUDI_BF16_GEMV_BODY:
-//   bf16a | bf16a_r2 | bf16a_r6
+//   bf16a_r2 | bf16a_r6 (auto is the production default; the old one-row
+//   bf16a body was removed)
 // One (body, GGML_GAUDI_TPC_PARTS) arm per process: both are read once at
 // backend init, so the card runner invokes this binary once per arm with the
-// env set (7 bodies x 3 part counts). Within one process it sweeps all seven
+// env set. Within one process it sweeps all seven
 // shapes: 2048x8192, 256x8192, 2048x512, 2048x4096, 4096x2048, 8192x256 and
 // the small-row control 8192x4 (K x N).
 //
@@ -99,7 +100,6 @@ struct arm {
 };
 
 const arm k_arms[] = {
-    { "bf16a", "ggml_gemv_bf16a" },
     { "bf16a_r2", "ggml_gemv_bf16a_r2" },
     { "bf16a_r6", "ggml_gemv_bf16a_r6" },
 };
@@ -276,7 +276,7 @@ void run_suite(const shape * shapes, size_t n_shapes) {
 
     const char * env_body = std::getenv("GGML_GAUDI_BF16_GEMV_BODY");
     const char * env_parts = std::getenv("GGML_GAUDI_TPC_PARTS");
-    const std::string body = (env_body != nullptr && env_body[0] != '\0') ? env_body : "bf16a";
+    const std::string body = (env_body != nullptr && env_body[0] != '\0') ? env_body : "bf16a_r6";
     const std::string parts = (env_parts != nullptr && env_parts[0] != '\0') ? env_parts : "default";
 
     const arm * a = nullptr;
