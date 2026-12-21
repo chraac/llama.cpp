@@ -3054,8 +3054,11 @@ bool desc_gemv_upconvert(ggml::gaudi::launcher & l,
                          const ggml_tensor *     x,
                          const ggml_tensor *     w,
                          const ggml_tensor *     dst,
-                         uint32_t                n) {
-    auto d  = ggml::gaudi::gaudi_build(l, kernel, { n }, ggml::gaudi::in(x), ggml::gaudi::in(w), ggml::gaudi::out(dst));
+                         uint32_t                n,
+                         uint32_t                rows_per_item = 1) {
+    const uint32_t items = rows_per_item <= 1 ? n : (n + rows_per_item - 1) / rows_per_item;
+    auto d  = ggml::gaudi::gaudi_build(l, kernel, { items }, ggml::gaudi::in(x), ggml::gaudi::in(w),
+                                       ggml::gaudi::out(dst));
     // h1312 Round 2: a GEMV's activation is {K, n_tok}; this body is decode-only.
     d.n_tok = x != nullptr ? (uint32_t) x->ne[1] : 0;
     return l.launch(d) == 0;
@@ -6286,8 +6289,10 @@ static bool gaudi_compute_mul_mat(ggml::gaudi::launcher &             l,
             // bodies launch ceil(N/R) items. f16 weights keep the shipped f16a.
             const uint32_t kn   = (uint32_t) k;
             const uint32_t nn   = (uint32_t) n;
-            const char *   body = f16w ? "ggml_gemv_f16a" : ops_knobs::instance().bf16_gemv_kernel(kn, nn);
-            const uint32_t rows = f16w ? 1u : ops_knobs::instance().bf16_gemv_rows(kn, nn);
+            const char *   body = f16w ? ops_knobs::instance().f16a_gemv_kernel(kn, nn)
+                                       : ops_knobs::instance().bf16_gemv_kernel(kn, nn);
+            const uint32_t rows = f16w ? ops_knobs::instance().f16a_gemv_rows(kn, nn)
+                                       : ops_knobs::instance().bf16_gemv_rows(kn, nn);
             return desc_gemv_wide_act(l, body, x16_va, w, dst, k, n_tok, n, tpc_off, p_cap, rows);
         }
         // F16 with GGML_GAUDI_WIDE_ACT=0 keeps the narrow f16 upconvert body.
@@ -6296,7 +6301,13 @@ static bool gaudi_compute_mul_mat(ggml::gaudi::launcher &             l,
                            ggml_type_name(w->type));
             return false;
         }
-        return desc_gemv_upconvert(l, "ggml_gemv_f16", x, w, dst, n);
+        {
+            const uint32_t kn   = (uint32_t) k;
+            const uint32_t nn   = (uint32_t) n;
+            const char *   body = ops_knobs::instance().f16_gemv_kernel(kn, nn);
+            const uint32_t rows = ops_knobs::instance().f16_gemv_rows(kn, nn);
+            return desc_gemv_upconvert(l, body, x, w, dst, n, rows);
+        }
     }
 
     // h73 item 0: f32 token tile. The shipped body runs its k loop
@@ -6323,14 +6334,21 @@ static bool gaudi_compute_mul_mat(ggml::gaudi::launcher &             l,
         }
     }
 
-    // R rows per work item is a decode-only form: the block kernel
-    // has no token axis, so a batched launch stays at R = 1.
+    // Step 1: the f32 body knob (old gemv_f32 default; row bodies forceable)
+    // keeps the token-column loop: the new f32 row bodies read N from output
+    // dim0 and loop columns start[1]..end[1]. The legacy GGML_GAUDI_TPC_ROWS
+    // override still selects the block family when explicitly > 1 at decode.
     uint32_t rows = 1;
-    if (n_tok == 1) {
-        rows = ops_knobs::instance().tpc_rows();
+    const char * f32_body = nullptr;
+    if (n_tok == 1 && ops_knobs::instance().tpc_rows() > 1) {
+        rows     = ops_knobs::instance().tpc_rows();
+        f32_body = gemv_kernel_name(rows);
+    } else {
+        f32_body = ops_knobs::instance().f32_gemv_kernel(k, n);
+        rows     = ops_knobs::instance().f32_gemv_rows(k, n);
     }
 
-    d.kernel_name    = gemv_kernel_name(rows);
+    d.kernel_name    = f32_body;
     d.index_space[0] = (n + rows - 1) / rows;
     d.index_space[1] = n_tok;
     d.tensors[0]     = gaudi_tensor_view(x, l.device_fd());

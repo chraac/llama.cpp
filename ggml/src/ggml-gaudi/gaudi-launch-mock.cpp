@@ -410,9 +410,9 @@ class mock_launcher : public launcher {
         return 0;
     }
 
-    // MUL_MAT GEMV with 2-byte f16 weights: the narrow f16 upconvert body
-    // (GGML_GAUDI_WIDE_ACT=0). BF16's upconvert body was removed; BF16 always
-    // runs cast + wide-act (ggml_gemv_bf16a_r2/_r6).
+    // MUL_MAT GEMV with 2-byte f16 weights: the narrow f16 body and its r2
+    // row variant (GGML_GAUDI_WIDE_ACT=0). BF16's upconvert body was removed;
+    // BF16 always runs cast + wide-act (ggml_gemv_bf16a_r2/_r6).
     int compute_gemv_w2(const gaudi_launch_desc & d) {
         if (d.n_inputs != 2 || d.n_outputs != 1) {
             GGML_LOG_ERROR("gaudi-mock: ggml_gemv_f16: bad descriptor geometry%c", 10);
@@ -2037,7 +2037,8 @@ class mock_launcher : public launcher {
             return compute_unary_f32(d, 2);
         }
 
-        if (strcmp(d.kernel_name, "ggml_gemv_f16") == 0) {
+        if (strcmp(d.kernel_name, "ggml_gemv_f16") == 0 ||
+            strncmp(d.kernel_name, "ggml_gemv_f16_r", 15) == 0) {
             return compute_gemv_w2(d);
         }
 
@@ -2058,7 +2059,8 @@ class mock_launcher : public launcher {
             return compute_cast_f16_to_f32(d);
         }
 
-        if (strcmp(d.kernel_name, "ggml_gemv_f16a") == 0) {
+        if (strcmp(d.kernel_name, "ggml_gemv_f16a") == 0 ||
+            strncmp(d.kernel_name, "ggml_gemv_f16a_r", 16) == 0) {
             return compute_gemv_wide_act(d, /*bf16*/ false);
         }
 

@@ -329,7 +329,13 @@ enum ggml_gaudi2_kernel : uint32_t {
     // f16->f32 four-chain widen and f32->bf16 two-group cast.
     GGML_GAUDI2_KERNEL_CAST_F16_TO_F32_U4 = 100,
     GGML_GAUDI2_KERNEL_CAST_F32_TO_BF16_U2 = 101,
-    GGML_GAUDI2_KERNEL_COUNT = 102,
+    // Step 1: rows-per-item f32 / f16 / f16a decode GEMV bodies (the f32 r2/r4
+    // reuse the old block_r slots 2/3 with the new branch-free own-ELF bodies).
+    GGML_GAUDI2_KERNEL_GEMV_F32_R6 = 102,
+    GGML_GAUDI2_KERNEL_GEMV_F16_R2 = 103,
+    GGML_GAUDI2_KERNEL_GEMV_F16A_R2 = 104,
+    GGML_GAUDI2_KERNEL_GEMV_F16A_R6 = 105,
+    GGML_GAUDI2_KERNEL_COUNT = 106,
 };
 
 // gated_delta_net row ranges per head: the launch's index-space dim0 is

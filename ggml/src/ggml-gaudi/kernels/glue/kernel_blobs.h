@@ -309,4 +309,13 @@ extern unsigned char _binary___cast_f16_to_f32_u4_gaudi2_o_start[];
 extern unsigned char _binary___cast_f16_to_f32_u4_gaudi2_o_end[];
 extern unsigned char _binary___cast_f32_to_bf16_u2_gaudi2_o_start[];
 extern unsigned char _binary___cast_f32_to_bf16_u2_gaudi2_o_end[];
+// Step 1: rows-per-item f32 / f16 / f16a decode GEMV bodies (own ELFs).
+extern unsigned char _binary___gemv_f32_r6_gaudi2_o_start[];
+extern unsigned char _binary___gemv_f32_r6_gaudi2_o_end[];
+extern unsigned char _binary___gemv_f16_r2_gaudi2_o_start[];
+extern unsigned char _binary___gemv_f16_r2_gaudi2_o_end[];
+extern unsigned char _binary___gemv_f16a_r2_gaudi2_o_start[];
+extern unsigned char _binary___gemv_f16a_r2_gaudi2_o_end[];
+extern unsigned char _binary___gemv_f16a_r6_gaudi2_o_start[];
+extern unsigned char _binary___gemv_f16a_r6_gaudi2_o_end[];
 }

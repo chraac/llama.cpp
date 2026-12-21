@@ -30,12 +30,13 @@
 
 using namespace ggml::gaudi;
 using ggml::gaudi::glue::GGML_GAUDI2_KERNEL_GEMV_F16;
+using ggml::gaudi::glue::GGML_GAUDI2_KERNEL_GEMV_F16_R2;
 using ggml::gaudi::simtest::SimHarness;
 using ggml::gaudi::simtest::SimTensor;
 
 namespace {
 
-void run_gemv_f16_case(uint64_t k, uint64_t n) {
+void run_gemv_f16_case(uint64_t k, uint64_t n, uint32_t kernel = GGML_GAUDI2_KERNEL_GEMV_F16) {
     SimHarness h;
 
     SimTensor x({k, 1}, tpc_lib_api::DATA_F32);
@@ -68,7 +69,7 @@ void run_gemv_f16_case(uint64_t k, uint64_t n) {
     h.in_defs.outputTensorNr = 1;
     h.load_tensor(&h.in_defs.outputTensors[0], o);
 
-    ASSERT_EQ(h.instantiate(GGML_GAUDI2_KERNEL_GEMV_F16), tpc_lib_api::GLUE_SUCCESS);
+    ASSERT_EQ(h.instantiate(kernel), tpc_lib_api::GLUE_SUCCESS);
 
     std::vector<tpc_tests::TensorDesc2> descs = {x.descriptor(), w.descriptor(), o.descriptor()};
     h.run(descs);
@@ -137,6 +138,10 @@ TEST(GemvF16Gaudi2, K65Tail)  { run_gemv_f16_case(65, 1); }
 TEST(GemvF16Gaudi2, K128N4)   { run_gemv_f16_case(128, 4); }
 TEST(GemvF16Gaudi2, K129Tail) { run_gemv_f16_case(129, 3); }
 TEST(GemvF16Gaudi2, K1000N8)  { run_gemv_f16_case(1000, 8); }
+// Step 1: the r2 rows-per-item body (same f16 widening; ceil(N/2) items).
+TEST(GemvF16Gaudi2, R2K128N13) { run_gemv_f16_case(128, 13, GGML_GAUDI2_KERNEL_GEMV_F16_R2); }
+TEST(GemvF16Gaudi2, R2K257N3)  { run_gemv_f16_case(257, 3, GGML_GAUDI2_KERNEL_GEMV_F16_R2); }
+TEST(GemvF16Gaudi2, R2K64N1)   { run_gemv_f16_case(64, 1, GGML_GAUDI2_KERNEL_GEMV_F16_R2); }
 
 TEST(GemvF16Gaudi2, PairingK128N1) {
     for (uint64_t k0 : {1ull, 2ull, 3ull, 63ull, 64ull, 65ull, 127ull}) {

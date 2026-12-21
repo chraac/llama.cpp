@@ -1053,6 +1053,70 @@ TEST(knobs, bf16_gemv_body_auto_gate_and_force) {
 }
 
 
+// Step 1/3: f32 / f16a / f16 decode GEMV body selectors. Unset/auto resolve
+// through the pure gates; the named old body (f32/f16a/f16) and new names are
+// force values; unknown warns and falls back to auto.
+TEST(knobs, f32_f16a_f16_gemv_body_selectors) {
+    using ggml::gaudi::ops_knobs;
+    env_writer::unsetenv("GGML_GAUDI_F32_GEMV_BODY");
+    env_writer::unsetenv("GGML_GAUDI_F16A_GEMV_BODY");
+    env_writer::unsetenv("GGML_GAUDI_F16_GEMV_BODY");
+    ops_knobs::instance().reset();
+    EXPECT_STREQ(ops_knobs::instance().f32_gemv_kernel(2048, 256), "ggml_gemv_f32_r6");
+    EXPECT_EQ(ops_knobs::instance().f32_gemv_rows(2048, 256), 6u);
+    EXPECT_STREQ(ops_knobs::instance().f32_gemv_kernel(2048, 1), "ggml_gemv_f32");
+    EXPECT_EQ(ops_knobs::instance().f32_gemv_rows(2048, 1), 1u);
+    EXPECT_STREQ(ops_knobs::instance().f16a_gemv_kernel(2048, 8192), "ggml_gemv_f16a_r6");
+    EXPECT_EQ(ops_knobs::instance().f16a_gemv_rows(2048, 8192), 6u);
+    EXPECT_STREQ(ops_knobs::instance().f16a_gemv_kernel(256, 8192), "ggml_gemv_f16a_r2");
+    EXPECT_STREQ(ops_knobs::instance().f16a_gemv_kernel(8192, 4), "ggml_gemv_f16a_r2");
+    EXPECT_STREQ(ops_knobs::instance().f16_gemv_kernel(2048, 8192), "ggml_gemv_f16_r2");
+    EXPECT_EQ(ops_knobs::instance().f16_gemv_rows(2048, 8192), 2u);
+    EXPECT_STREQ(ops_knobs::instance().f16_gemv_kernel(2048, 1), "ggml_gemv_f16");
+    // auto is the default.
+    env_writer::setenv("GGML_GAUDI_F32_GEMV_BODY", "auto", 1);
+    env_writer::setenv("GGML_GAUDI_F16A_GEMV_BODY", "auto", 1);
+    env_writer::setenv("GGML_GAUDI_F16_GEMV_BODY", "auto", 1);
+    ops_knobs::instance().reset();
+    EXPECT_STREQ(ops_knobs::instance().f32_gemv_kernel(2048, 256), "ggml_gemv_f32_r6");
+    EXPECT_STREQ(ops_knobs::instance().f16a_gemv_kernel(256, 8192), "ggml_gemv_f16a_r2");
+    EXPECT_STREQ(ops_knobs::instance().f16_gemv_kernel(2048, 8192), "ggml_gemv_f16_r2");
+    // Forced names bypass the gates (old controls and row names).
+    env_writer::setenv("GGML_GAUDI_F32_GEMV_BODY", "f32", 1);
+    env_writer::setenv("GGML_GAUDI_F16A_GEMV_BODY", "f16a", 1);
+    env_writer::setenv("GGML_GAUDI_F16_GEMV_BODY", "f16", 1);
+    ops_knobs::instance().reset();
+    EXPECT_STREQ(ops_knobs::instance().f32_gemv_kernel(2048, 256), "ggml_gemv_f32");
+    EXPECT_EQ(ops_knobs::instance().f32_gemv_rows(2048, 256), 1u);
+    EXPECT_STREQ(ops_knobs::instance().f16a_gemv_kernel(2048, 8192), "ggml_gemv_f16a");
+    EXPECT_STREQ(ops_knobs::instance().f16_gemv_kernel(2048, 8192), "ggml_gemv_f16");
+    env_writer::setenv("GGML_GAUDI_F32_GEMV_BODY", "f32_r2", 1);
+    env_writer::setenv("GGML_GAUDI_F32_GEMV_BODY", "f32_r4", 1);
+    env_writer::setenv("GGML_GAUDI_F32_GEMV_BODY", "f32_r6", 1);
+    env_writer::setenv("GGML_GAUDI_F16A_GEMV_BODY", "f16a_r2", 1);
+    env_writer::setenv("GGML_GAUDI_F16_GEMV_BODY", "f16_r2", 1);
+    ops_knobs::instance().reset();
+    EXPECT_STREQ(ops_knobs::instance().f32_gemv_kernel(2048, 1), "ggml_gemv_f32_r6");
+    EXPECT_EQ(ops_knobs::instance().f32_gemv_rows(2048, 1), 6u);
+    EXPECT_STREQ(ops_knobs::instance().f16a_gemv_kernel(2048, 8192), "ggml_gemv_f16a_r2");
+    EXPECT_STREQ(ops_knobs::instance().f16_gemv_kernel(2048, 1), "ggml_gemv_f16_r2");
+    env_writer::setenv("GGML_GAUDI_F16A_GEMV_BODY", "f16a_r6", 1);
+    ops_knobs::instance().reset();
+    EXPECT_STREQ(ops_knobs::instance().f16a_gemv_kernel(256, 8192), "ggml_gemv_f16a_r6");
+    // Unknown text warns and falls back to auto.
+    env_writer::setenv("GGML_GAUDI_F32_GEMV_BODY", "bogus", 1);
+    env_writer::setenv("GGML_GAUDI_F16A_GEMV_BODY", "bogus", 1);
+    env_writer::setenv("GGML_GAUDI_F16_GEMV_BODY", "bogus", 1);
+    ops_knobs::instance().reset();
+    EXPECT_STREQ(ops_knobs::instance().f32_gemv_kernel(2048, 256), "ggml_gemv_f32_r6");
+    EXPECT_STREQ(ops_knobs::instance().f16a_gemv_kernel(2048, 8192), "ggml_gemv_f16a_r6");
+    EXPECT_STREQ(ops_knobs::instance().f16_gemv_kernel(2048, 8192), "ggml_gemv_f16_r2");
+    env_writer::unsetenv("GGML_GAUDI_F32_GEMV_BODY");
+    env_writer::unsetenv("GGML_GAUDI_F16A_GEMV_BODY");
+    env_writer::unsetenv("GGML_GAUDI_F16_GEMV_BODY");
+    ops_knobs::instance().reset();
+}
+
 // h1422 Job 2: GGML_GAUDI_CAST_BODY = shipped (default) | unroll, read once.
 TEST(knobs, cast_body_default_shipped_and_unroll) {
     using ggml::gaudi::ops_knobs;

@@ -31,6 +31,9 @@
 
 #include "gaudi-d4-kernel-name.h"  // d4_pair_kernel_name, copy_packed_kernel_name, the xd predicates
 #include "gaudi-bf16-gemv-gate.h"  // h1422: the pure BF16 decode GEMV shape gate (auto default)
+#include "gaudi-f32-gemv-gate.h"
+#include "gaudi-f16a-gemv-gate.h"
+#include "gaudi-f16-gemv-gate.h"
 #include "gaudi-kxn-strip.h"       // kxn_mode, kKxnAutoMinTok
 #include "gaudi-ops.h"             // knob_getenv
 #include "gaudi-fp8.h"             // h1403: GGML_GAUDI_FP8 parse
@@ -181,6 +184,33 @@ class ops_knobs {
     }
     uint32_t bf16_gemv_rows(uint32_t k, uint32_t n) const {
         return bf16_gemv_auto_ ? bf16_gemv_gate(k, n).rows : bf16_gemv_rows_;
+    }
+    // Step 1/3 knobs: the f32 / f16a / f16 decode GEMV body selectors.
+    // f32: "auto" (default; gaudi-f32-gemv-gate.h) | "f32" | "f32_r2" |
+    //      "f32_r4" | "f32_r6";
+    // f16a: "auto" (default; gaudi-f16a-gemv-gate.h) | "f16a" | "f16a_r2" |
+    //       "f16a_r6";
+    // f16: "auto" (default; gaudi-f16-gemv-gate.h) | "f16" | "f16_r2".
+    // The named old body stays the A/B force value. Read once in the
+    // constructor; unknown text warns once and falls back to auto. No dispatch
+    // path reads the environment.
+    const char * f32_gemv_kernel(uint32_t k, uint32_t n) const {
+        return f32_gemv_auto_ ? f32_gemv_gate(k, n).kernel : f32_gemv_kernel_;
+    }
+    uint32_t f32_gemv_rows(uint32_t k, uint32_t n) const {
+        return f32_gemv_auto_ ? f32_gemv_gate(k, n).rows : f32_gemv_rows_;
+    }
+    const char * f16a_gemv_kernel(uint32_t k, uint32_t n) const {
+        return f16a_gemv_auto_ ? f16a_gemv_gate(k, n).kernel : f16a_gemv_kernel_;
+    }
+    uint32_t f16a_gemv_rows(uint32_t k, uint32_t n) const {
+        return f16a_gemv_auto_ ? f16a_gemv_gate(k, n).rows : f16a_gemv_rows_;
+    }
+    const char * f16_gemv_kernel(uint32_t k, uint32_t n) const {
+        return f16_gemv_auto_ ? f16_gemv_gate(k, n).kernel : f16_gemv_kernel_;
+    }
+    uint32_t f16_gemv_rows(uint32_t k, uint32_t n) const {
+        return f16_gemv_auto_ ? f16_gemv_gate(k, n).rows : f16_gemv_rows_;
     }
     // h1422 Job 2: the cast body selector (GGML_GAUDI_CAST_BODY): "shipped"
     // (default; unset/empty too) | "unroll". unroll selects
@@ -446,6 +476,63 @@ class ops_knobs {
                 GGML_LOG_WARN("ggml-gaudi: unknown GGML_GAUDI_BF16_GEMV_BODY='%s'; using auto\n", v);
             }
         }
+        // Step 3: f32 / f16a / f16 decode GEMV body selectors. Unset/empty/
+        // "auto" selects the pure shape gate in gaudi-{f32,f16a,f16}-gemv-gate.h;
+        // the named old body stays the A/B force value; unknown warns and auto.
+        {
+            const char * v = str("GGML_GAUDI_F32_GEMV_BODY");
+            f32_gemv_auto_   = true;
+            f32_gemv_kernel_ = "ggml_gemv_f32";
+            f32_gemv_rows_   = 1u;
+            if (v == nullptr || v[0] == '\0' || std::strcmp(v, "auto") == 0) {
+            } else if (std::strcmp(v, "f32") == 0) {
+                f32_gemv_auto_ = false;
+            } else if (std::strcmp(v, "f32_r2") == 0) {
+                f32_gemv_auto_   = false;
+                f32_gemv_kernel_ = "ggml_gemv_f32_r2"; f32_gemv_rows_ = 2u;
+            } else if (std::strcmp(v, "f32_r4") == 0) {
+                f32_gemv_auto_   = false;
+                f32_gemv_kernel_ = "ggml_gemv_f32_r4"; f32_gemv_rows_ = 4u;
+            } else if (std::strcmp(v, "f32_r6") == 0) {
+                f32_gemv_auto_   = false;
+                f32_gemv_kernel_ = "ggml_gemv_f32_r6"; f32_gemv_rows_ = 6u;
+            } else {
+                GGML_LOG_WARN("ggml-gaudi: unknown GGML_GAUDI_F32_GEMV_BODY='%s'; using auto\n", v);
+            }
+        }
+        {
+            const char * v = str("GGML_GAUDI_F16A_GEMV_BODY");
+            f16a_gemv_auto_   = true;
+            f16a_gemv_kernel_ = "ggml_gemv_f16a";
+            f16a_gemv_rows_   = 1u;
+            if (v == nullptr || v[0] == '\0' || std::strcmp(v, "auto") == 0) {
+            } else if (std::strcmp(v, "f16a") == 0) {
+                f16a_gemv_auto_ = false;
+            } else if (std::strcmp(v, "f16a_r2") == 0) {
+                f16a_gemv_auto_   = false;
+                f16a_gemv_kernel_ = "ggml_gemv_f16a_r2"; f16a_gemv_rows_ = 2u;
+            } else if (std::strcmp(v, "f16a_r6") == 0) {
+                f16a_gemv_auto_   = false;
+                f16a_gemv_kernel_ = "ggml_gemv_f16a_r6"; f16a_gemv_rows_ = 6u;
+            } else {
+                GGML_LOG_WARN("ggml-gaudi: unknown GGML_GAUDI_F16A_GEMV_BODY='%s'; using auto\n", v);
+            }
+        }
+        {
+            const char * v = str("GGML_GAUDI_F16_GEMV_BODY");
+            f16_gemv_auto_   = true;
+            f16_gemv_kernel_ = "ggml_gemv_f16";
+            f16_gemv_rows_   = 1u;
+            if (v == nullptr || v[0] == '\0' || std::strcmp(v, "auto") == 0) {
+            } else if (std::strcmp(v, "f16") == 0) {
+                f16_gemv_auto_ = false;
+            } else if (std::strcmp(v, "f16_r2") == 0) {
+                f16_gemv_auto_   = false;
+                f16_gemv_kernel_ = "ggml_gemv_f16_r2"; f16_gemv_rows_ = 2u;
+            } else {
+                GGML_LOG_WARN("ggml-gaudi: unknown GGML_GAUDI_F16_GEMV_BODY='%s'; using auto\n", v);
+            }
+        }
         // h1422 Job 2: GGML_GAUDI_CAST_BODY: "shipped" (default) | "unroll".
         // unroll picks ggml_cast_f32_to_bf16_u2 / ggml_cast_f16_to_f32_u4 at
         // the wide-activation and MME-seam dispatch sites. Read once here.
@@ -634,6 +721,15 @@ class ops_knobs {
     bool             bf16_gemv_auto_       = true;
     const char *     bf16_gemv_kernel_     = "ggml_gemv_bf16a_r2";
     uint32_t         bf16_gemv_rows_       = 2u;
+    bool             f32_gemv_auto_        = true;
+    const char *     f32_gemv_kernel_      = "ggml_gemv_f32";
+    uint32_t         f32_gemv_rows_        = 1u;
+    bool             f16a_gemv_auto_       = true;
+    const char *     f16a_gemv_kernel_     = "ggml_gemv_f16a";
+    uint32_t         f16a_gemv_rows_       = 1u;
+    bool             f16_gemv_auto_        = true;
+    const char *     f16_gemv_kernel_      = "ggml_gemv_f16";
+    uint32_t         f16_gemv_rows_        = 1u;
     bool             cast_unroll_          = false;
     kxn_mode         q4_kxn_mode_         = kxn_mode::auto_;
     uint32_t         q4_kxn_strip_rows_   = 0u;

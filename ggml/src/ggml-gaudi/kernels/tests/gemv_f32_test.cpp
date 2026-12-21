@@ -11,6 +11,9 @@ using namespace ggml::gaudi;
 using ggml::gaudi::glue::GGML_GAUDI2_KERNEL_GEMV_F32;
 using ggml::gaudi::glue::GGML_GAUDI2_KERNEL_GEMV_F32_TOK2;
 using ggml::gaudi::glue::GGML_GAUDI2_KERNEL_GEMV_F32_TOK4;
+using ggml::gaudi::glue::GGML_GAUDI2_KERNEL_GEMV_F32_R2;
+using ggml::gaudi::glue::GGML_GAUDI2_KERNEL_GEMV_F32_R4;
+using ggml::gaudi::glue::GGML_GAUDI2_KERNEL_GEMV_F32_R6;
 using ggml::gaudi::simtest::SimHarness;
 using ggml::gaudi::simtest::SimTensor;
 
@@ -74,6 +77,10 @@ TEST(GemvF32Gaudi2, K1000N8)   { run_gemv_case(1000, 8); }
 // K16: the token axis — distinct activations per column, output {N, n}
 TEST(GemvF32Gaudi2, K128N5T4)  { run_gemv_case(128, 5, 4); }
 TEST(GemvF32Gaudi2, K257N3T7)  { run_gemv_case(257, 3, 7); }
+// Step 1: rows-per-item bodies keep the token-column loop.
+TEST(GemvF32Gaudi2, R2K128N13T1) { run_gemv_case(128, 13, 1, GGML_GAUDI2_KERNEL_GEMV_F32_R2); }
+TEST(GemvF32Gaudi2, R4K129N7T3)  { run_gemv_case(129, 7, 3, GGML_GAUDI2_KERNEL_GEMV_F32_R4); }
+TEST(GemvF32Gaudi2, R6K64N13T2)  { run_gemv_case(64, 13, 2, GGML_GAUDI2_KERNEL_GEMV_F32_R6); }
 
 // h73 item 0: the token tile (K2_TOK output columns share one weight load).
 // The index space stays in column units ({N rows, n columns}); the kernel only

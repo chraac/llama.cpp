@@ -25,6 +25,8 @@
 using namespace ggml::gaudi;
 using ggml::gaudi::glue::GGML_GAUDI2_KERNEL_GEMV_F16;
 using ggml::gaudi::glue::GGML_GAUDI2_KERNEL_GEMV_F16A;
+using ggml::gaudi::glue::GGML_GAUDI2_KERNEL_GEMV_F16A_R2;
+using ggml::gaudi::glue::GGML_GAUDI2_KERNEL_GEMV_F16A_R6;
 using ggml::gaudi::simtest::SimHarness;
 using ggml::gaudi::simtest::SimTensor;
 
@@ -38,7 +40,7 @@ bool plant_ref() {
 float act_val(uint64_t i) { return (float) ((int) (i % 7) - 3) * 0.5f; }
 float wgt_val(uint64_t i, uint64_t row) { return (float) ((int) ((i * 3 + row) % 9) - 4) * 0.25f; }
 
-void run_f16a_case(uint64_t k, uint64_t n) {
+void run_f16a_case(uint64_t k, uint64_t n, uint32_t kernel = GGML_GAUDI2_KERNEL_GEMV_F16A) {
     ASSERT_EQ(k % 128, 0u) << "the body's k loop steps by 128";
     SimTensor a_t({k, 1}, tpc_lib_api::DATA_F16);
     SimTensor w_t({k, n}, tpc_lib_api::DATA_F16);
@@ -59,7 +61,7 @@ void run_f16a_case(uint64_t k, uint64_t n) {
     h.load_tensor(&h.in_defs.inputTensors[1], w_t);
     h.in_defs.outputTensorNr = 1;
     h.load_tensor(&h.in_defs.outputTensors[0], o_t);
-    ASSERT_EQ(h.instantiate(GGML_GAUDI2_KERNEL_GEMV_F16A), tpc_lib_api::GLUE_SUCCESS);
+    ASSERT_EQ(h.instantiate(kernel), tpc_lib_api::GLUE_SUCCESS);
     std::vector<tpc_tests::TensorDesc2> d = { a_t.descriptor(), w_t.descriptor(), o_t.descriptor() };
     h.run(d);
 
@@ -96,6 +98,10 @@ std::vector<unsigned char> blob_of(uint32_t id, bool f16_act) {
 
 TEST(GemvF16aGaudi2, K128N64) { run_f16a_case(128, 64); }
 TEST(GemvF16aGaudi2, K256N256) { run_f16a_case(256, 256); }
+// Step 1: the r2 / r6 rows-per-item bodies (ceil(N/R) items, row tails).
+TEST(GemvF16aGaudi2, R2K128N13) { run_f16a_case(128, 13, GGML_GAUDI2_KERNEL_GEMV_F16A_R2); }
+TEST(GemvF16aGaudi2, R6K128N13) { run_f16a_case(128, 13, GGML_GAUDI2_KERNEL_GEMV_F16A_R6); }
+TEST(GemvF16aGaudi2, R6K256N1)  { run_f16a_case(256, 1, GGML_GAUDI2_KERNEL_GEMV_F16A_R6); }
 
 TEST(GemvF16aGaudi2, BlobDistinctFromF16) {
     const std::vector<unsigned char> a   = blob_of(GGML_GAUDI2_KERNEL_GEMV_F16A, true);

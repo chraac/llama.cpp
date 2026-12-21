@@ -403,6 +403,15 @@ if (GGML_GAUDI_TESTS)
         target_link_libraries(test-gaudi-bf16-gemv-bodies PRIVATE GTest::gtest_main ggml)
         target_link_options(test-gaudi-bf16-gemv-bodies PRIVATE "LINKER:--no-as-needed")
 
+        # Step 2: model-free cells for the rows-per-item f32 / f16 / f16a
+        # decode GEMV bodies (GGML_GAUDI_CELL_FAMILY + the family's body knob).
+        add_executable(test-gaudi-gemv-rows tests/test-gaudi-gemv-rows.cpp)
+        target_include_directories(test-gaudi-gemv-rows PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}
+            ${CMAKE_CURRENT_SOURCE_DIR}/..)
+        target_link_libraries(test-gaudi-gemv-rows PRIVATE GTest::gtest_main ggml)
+        target_link_options(test-gaudi-gemv-rows PRIVATE "LINKER:--no-as-needed")
+
         # h890/h879 item 0: the numeric exactness comparator and its plants.
         # Pure host code -- no card, no backend, no ggml -- so it is the cheapest
         # gate in the tree: a plant that PASSES means the rung is blind before it

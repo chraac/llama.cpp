@@ -170,6 +170,11 @@ const blob blobs[GGML_GAUDI2_KERNEL_COUNT] = {
     // h1422 Job 2: the unrolled cast bodies (own blobs).
     {_binary___cast_f16_to_f32_u4_gaudi2_o_start, _binary___cast_f16_to_f32_u4_gaudi2_o_end},
     {_binary___cast_f32_to_bf16_u2_gaudi2_o_start, _binary___cast_f32_to_bf16_u2_gaudi2_o_end},
+    // Step 1: rows-per-item f32 / f16 / f16a decode GEMV bodies (own blobs).
+    {_binary___gemv_f32_r6_gaudi2_o_start, _binary___gemv_f32_r6_gaudi2_o_end},
+    {_binary___gemv_f16_r2_gaudi2_o_start, _binary___gemv_f16_r2_gaudi2_o_end},
+    {_binary___gemv_f16a_r2_gaudi2_o_start, _binary___gemv_f16a_r2_gaudi2_o_end},
+    {_binary___gemv_f16a_r6_gaudi2_o_start, _binary___gemv_f16a_r6_gaudi2_o_end},
 };
 
 const char kernel_names[GGML_GAUDI2_KERNEL_COUNT][tpc_lib_api::MAX_NODE_NAME] = {
@@ -294,6 +299,11 @@ const char kernel_names[GGML_GAUDI2_KERNEL_COUNT][tpc_lib_api::MAX_NODE_NAME] = 
     // h1422 Job 2: the unrolled cast bodies
     "ggml_cast_f16_to_f32_u4",
     "ggml_cast_f32_to_bf16_u2",
+    // Step 1: rows-per-item f32 / f16 / f16a decode GEMV bodies
+    "ggml_gemv_f32_r6_gaudi2",
+    "ggml_gemv_f16_r2",
+    "ggml_gemv_f16a_r2",
+    "ggml_gemv_f16a_r6",
 };
 
 // ---- shared helpers -------------------------------------------------------
@@ -432,17 +442,24 @@ tpc_lib_api::GlueCodeReturn instantiate_gemv(const tpc_lib_api::HabanaKernelPara
                                              tpc_lib_api::HabanaKernelInstantiation * out_defs,
                                              uint32_t                               kernel) {
     using namespace tpc_lib_api;
-    const bool r_variant = kernel == GGML_GAUDI2_KERNEL_GEMV_BF16A_R2 ||
-                           kernel == GGML_GAUDI2_KERNEL_GEMV_BF16A_R6;
-    const bool bf16 = r_variant;
-    const bool f16  = (kernel == GGML_GAUDI2_KERNEL_GEMV_F16 || kernel == GGML_GAUDI2_KERNEL_GEMV_F16A);
+    const bool bf16 = kernel == GGML_GAUDI2_KERNEL_GEMV_BF16A_R2 ||
+                      kernel == GGML_GAUDI2_KERNEL_GEMV_BF16A_R6;
+    const bool f16  = kernel == GGML_GAUDI2_KERNEL_GEMV_F16 || kernel == GGML_GAUDI2_KERNEL_GEMV_F16_R2 ||
+                      kernel == GGML_GAUDI2_KERNEL_GEMV_F16A || kernel == GGML_GAUDI2_KERNEL_GEMV_F16A_R2 ||
+                      kernel == GGML_GAUDI2_KERNEL_GEMV_F16A_R6;
     // h1260: the `a` variants take a 16-bit ACTIVATION too (K15 wide MAC);
     // the f32-activation bodies keep their DATA_F32 first operand.
-    const bool           act16 = (kernel == GGML_GAUDI2_KERNEL_GEMV_F16A || r_variant);
-    // h1422: rows per work item for the BF16 rows-per-item family (r2=2,
-    // r6=6); 1 for the one-row f16a body.
-    const uint32_t rows = kernel == GGML_GAUDI2_KERNEL_GEMV_BF16A_R6 ? 6u
+    const bool act16 = kernel == GGML_GAUDI2_KERNEL_GEMV_F16A || kernel == GGML_GAUDI2_KERNEL_GEMV_F16A_R2 ||
+                       kernel == GGML_GAUDI2_KERNEL_GEMV_F16A_R6 || bf16;
+    // rows per work item: the rows-per-item f32 / f16 / f16a / bf16 families.
+    const uint32_t rows = kernel == GGML_GAUDI2_KERNEL_GEMV_F32_R2 ? 2u
+                        : kernel == GGML_GAUDI2_KERNEL_GEMV_F32_R4 ? 4u
+                        : kernel == GGML_GAUDI2_KERNEL_GEMV_F32_R6 ? 6u
                         : kernel == GGML_GAUDI2_KERNEL_GEMV_BF16A_R2 ? 2u
+                        : kernel == GGML_GAUDI2_KERNEL_GEMV_BF16A_R6 ? 6u
+                        : kernel == GGML_GAUDI2_KERNEL_GEMV_F16_R2 ? 2u
+                        : kernel == GGML_GAUDI2_KERNEL_GEMV_F16A_R2 ? 2u
+                        : kernel == GGML_GAUDI2_KERNEL_GEMV_F16A_R6 ? 6u
                                                                     : 1u;
     const TensorDataType w_dt  = bf16 ? DATA_BF16 : (f16 ? DATA_F16 : DATA_F32);
     const TensorDataType a_dt  = act16 ? w_dt : DATA_F32;
@@ -3471,9 +3488,10 @@ extern "C" tpc_lib_api::GlueCodeReturn InstantiateTpcKernel(
                 case ggml::gaudi::glue::GGML_GAUDI2_KERNEL_GEMV_F16:
                     return ggml::gaudi::glue::instantiate_gemv(in_defs, out_defs, i);
                 case ggml::gaudi::glue::GGML_GAUDI2_KERNEL_GEMV_F32_R2:
-                    return ggml::gaudi::glue::instantiate_gemv_block(in_defs, out_defs, i, 2);
                 case ggml::gaudi::glue::GGML_GAUDI2_KERNEL_GEMV_F32_R4:
-                    return ggml::gaudi::glue::instantiate_gemv_block(in_defs, out_defs, i, 4);
+                case ggml::gaudi::glue::GGML_GAUDI2_KERNEL_GEMV_F32_R6:
+                case ggml::gaudi::glue::GGML_GAUDI2_KERNEL_GEMV_F16_R2:
+                    return ggml::gaudi::glue::instantiate_gemv(in_defs, out_defs, i);
                 case ggml::gaudi::glue::GGML_GAUDI2_KERNEL_GEMV_F32_R8:
                     return ggml::gaudi::glue::instantiate_gemv_block(in_defs, out_defs, i, 8);
                 case ggml::gaudi::glue::GGML_GAUDI2_KERNEL_GEMV_F32_R16:
@@ -3766,7 +3784,9 @@ extern "C" tpc_lib_api::GlueCodeReturn InstantiateTpcKernel(
                     // hoisted; same 6-in/2-out geometry, own blob.
                     return ggml::gaudi::glue::instantiate_gemv_gu(in_defs, out_defs, /*q4*/ false, i);
                 case ggml::gaudi::glue::GGML_GAUDI2_KERNEL_GEMV_F16A:
-                    // h1260: the wide-activation f16 GEMV; instantiate_gemv
+                case ggml::gaudi::glue::GGML_GAUDI2_KERNEL_GEMV_F16A_R2:
+                case ggml::gaudi::glue::GGML_GAUDI2_KERNEL_GEMV_F16A_R6:
+                    // h1260: the wide-activation f16 GEMV(s); instantiate_gemv
                     // infers the 16-bit activation dtype from the enum.
                     return ggml::gaudi::glue::instantiate_gemv(in_defs, out_defs, i);
                 case ggml::gaudi::glue::GGML_GAUDI2_KERNEL_GEMV_BF16A_R2:
