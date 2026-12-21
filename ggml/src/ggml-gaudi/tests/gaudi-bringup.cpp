@@ -43426,6 +43426,204 @@ int rung_gemv_f8() {
     return 0;
 }
 
+
+// h1422 Job 2: model-free card cells for the cast bodies -- shipped
+// (ggml_cast_f32_to_bf16 / ggml_cast_f16_to_f32) against the unrolled bodies
+// (ggml_cast_f32_to_bf16_u2 / ggml_cast_f16_to_f32_u4). Both are launched
+// directly on the real launcher; the output of each arm is compared bitwise
+// against the shipped body's output. 1 warmup + 20 timed reps, median us;
+// GB/s = (src bytes + dst bytes) / median us. Shapes: decode-sized f32->bf16
+// at K=2048/4096/8192 n_tok=1, prefill K=2048 at n_tok=256/512, and the two
+// h726 f16->f32 widen shapes (N axis C 17408x512; K axis C 5120x512).
+int rung_cast_bodies() {
+    using namespace ggml::gaudi;
+    if (on_stub()) {
+        printf("[H1422 CAST] card-only rung: the stub launches no kernels\n");
+        return 1;
+    }
+    std::unique_ptr<launcher> l{ create_launcher(launch_mode::HLTHUNK) };
+    if (l == nullptr || !l->real_device()) {
+        printf("[H1422 CAST] FAIL no real launcher\n");
+        return 1;
+    }
+    const int fd = l->device_fd();
+    hlthunk_session & sess = gaudi_session_for_fd(fd);
+    if (!sess.ok()) {
+        printf("[H1422 CAST] FAIL operand session\n");
+        return 1;
+    }
+
+    struct bf16_shape {
+        const char * tag;
+        uint32_t     k;
+        uint32_t     n_tok;
+    };
+    const bf16_shape bfs[] = {
+        { "decode_k2048_t1", 2048, 1 },
+        { "decode_k4096_t1", 4096, 1 },
+        { "decode_k8192_t1", 8192, 1 },
+        { "prefill_k2048_t256", 2048, 256 },
+        { "prefill_k2048_t512", 2048, 512 },
+    };
+    // h726 widen shapes: C elements = n * n_tok (N axis) / 5120 * 512 (K axis);
+    // src dims {64, nb, n_tok} with nb = ceil(n / 64).
+    struct f16_shape {
+        const char * tag;
+        uint32_t     n;
+        uint32_t     n_tok;
+    };
+    const f16_shape wids[] = {
+        { "widen_N_17408x512", 17408, 512 },
+        { "widen_K_5120x512", 5120, 512 },
+    };
+
+    const uint32_t reps = 20;
+    const size_t   max_bytes = 92u * 1024u * 1024u;  // covers the 89.1 MB N-axis widen
+    const uint64_t pool      = l->scratch(max_bytes);
+    if (pool == 0) {
+        printf("[H1422 CAST] FAIL scratch %zu bytes\n", max_bytes);
+        return 1;
+    }
+
+    auto ts = [] { return std::chrono::steady_clock::now(); };
+    auto dus = [](auto a, auto b) {
+        return (double) std::chrono::duration_cast<std::chrono::microseconds>(b - a).count();
+    };
+    auto med = [](std::vector<double> v) {
+        std::sort(v.begin(), v.end());
+        const double lo = v[v.size() / 2 - 1];
+        const double hi = v[v.size() / 2];
+        return 0.5 * (lo + hi);
+    };
+    auto align256 = [](uint64_t v) { return (v + 255ull) & ~255ull; };
+
+    int fails = 0;
+    for (const bf16_shape & sh : bfs) {
+        const uint32_t k     = sh.k;
+        const uint32_t n_tok = sh.n_tok;
+        const size_t   elems = (size_t) k * n_tok;
+        const size_t   src_b = elems * 4u;
+        const size_t   dst_b = elems * 2u;
+        const uint64_t src_va = pool;
+        const uint64_t dst0_va = align256(src_va + src_b);
+        const uint64_t dst1_va = align256(dst0_va + dst_b);
+        if (dst1_va + dst_b > pool + max_bytes) {
+            printf("[H1422 CAST] FAIL scratch overflow bf16 %s\n", sh.tag);
+            return 1;
+        }
+        std::vector<float> x(elems);
+        uint32_t           seed = 0x12345678u;
+        for (size_t i = 0; i < elems; i++) {
+            seed = seed * 1664525u + 1013904223u;
+            x[i] = (float) (seed >> 8) * (1.0f / 16777216.0f) - 0.5f;
+        }
+        std::vector<uint16_t> o0(elems), o1(elems);
+        if (!sess.copy_h2d(src_va, x.data(), src_b) || l->synchronize() != 0) {
+            printf("[H1422 CAST] FAIL stage %s\n", sh.tag);
+            return 1;
+        }
+        const char * ks = "ggml_cast_f32_to_bf16";
+        const char * ku = "ggml_cast_f32_to_bf16_u2";
+        auto launch = [&](const char * name, uint64_t dst_va, bool unroll) {
+            const uint32_t items = unroll ? (k + 255u) / 256u : (k + 127u) / 128u;
+            const bool ok = gaudi_launch(*l, name, launch_space{ items, n_tok, 0, 0, 0 },
+                                         in(raw_va(src_va, { k, n_tok, 0, 0, 0 }, 4)),
+                                         out(raw_va(dst_va, { k, n_tok, 0, 0, 0 }, 2)));
+            return ok && l->synchronize() == 0;
+        };
+        if (!launch(ks, dst0_va, false) || !launch(ku, dst1_va, true) ||
+            !sess.copy_d2h(o0.data(), dst0_va, dst_b) || !sess.copy_d2h(o1.data(), dst1_va, dst_b)) {
+            printf("[H1422 CAST] FAIL run bf16 %s\n", sh.tag);
+            return 1;
+        }
+        size_t mism = 0;
+        for (size_t i = 0; i < elems; i++) {
+            if (o0[i] != o1[i]) mism++;
+        }
+        std::vector<double> ts0, ts1;
+        for (uint32_t r = 0; r < reps; r++) {
+            const auto t0 = ts();
+            const bool ok0 = launch(ks, dst0_va, false);
+            ts0.push_back(dus(t0, ts()));
+            if (!ok0) { fails++; }
+            const auto t1 = ts();
+            const bool ok1 = launch(ku, dst1_va, true);
+            ts1.push_back(dus(t1, ts()));
+            if (!ok1) { fails++; }
+        }
+        const double us0 = med(ts0), us1 = med(ts1);
+        const double gb = (double) (src_b + dst_b);
+        printf("[H1422 CAST] arm=shipped kernel=%s shape=%s k=%u n_tok=%u median_us=%.2f gbps=%.1f mismatches=%zu\n",
+               ks, sh.tag, k, n_tok, us0, gb / (us0 * 1e3), (size_t) 0);
+        printf("[H1422 CAST] arm=unrolled kernel=%s shape=%s k=%u n_tok=%u median_us=%.2f gbps=%.1f mismatches=%zu\n",
+               ku, sh.tag, k, n_tok, us1, gb / (us1 * 1e3), mism);
+        if (mism != 0) fails++;
+    }
+
+    for (const f16_shape & sh : wids) {
+        const uint32_t n     = sh.n;
+        const uint32_t n_tok = sh.n_tok;
+        const uint32_t nb    = (n + 63u) / 64u;
+        const size_t   elems = (size_t) 64u * nb * n_tok;
+        const size_t   src_b = elems * 2u;
+        const size_t   dst_b = elems * 4u;
+        const uint64_t src_va = pool;
+        const uint64_t dst0_va = align256(src_va + src_b);
+        const uint64_t dst1_va = align256(dst0_va + dst_b);
+        if (dst1_va + dst_b > pool + max_bytes) {
+            printf("[H1422 CAST] FAIL scratch overflow f16 %s\n", sh.tag);
+            return 1;
+        }
+        std::vector<uint16_t> x(elems);
+        for (size_t i = 0; i < elems; i++) {
+            x[i] = (uint16_t) ((i * 2654435761u) >> 16);
+        }
+        std::vector<uint32_t> o0(elems), o1(elems);
+        if (!sess.copy_h2d(src_va, x.data(), src_b) || l->synchronize() != 0) {
+            printf("[H1422 CAST] FAIL stage %s\n", sh.tag);
+            return 1;
+        }
+        const char * ks = "ggml_cast_f16_to_f32";
+        const char * ku = "ggml_cast_f16_to_f32_u4";
+        auto launch = [&](const char * name, uint64_t dst_va, bool unroll) {
+            const uint32_t items = unroll ? (nb + 3u) / 4u : nb;
+            const bool ok = gaudi_launch(*l, name, launch_space{ items, n_tok, 0, 0, 0 },
+                                         in(raw_va(src_va, { 64, nb, n_tok, 0, 0 }, 2)),
+                                         out(raw_va(dst_va, { 64, nb, n_tok, 0, 0 }, 4)));
+            return ok && l->synchronize() == 0;
+        };
+        if (!launch(ks, dst0_va, false) || !launch(ku, dst1_va, true) ||
+            !sess.copy_d2h(o0.data(), dst0_va, dst_b) || !sess.copy_d2h(o1.data(), dst1_va, dst_b)) {
+            printf("[H1422 CAST] FAIL run f16 %s\n", sh.tag);
+            return 1;
+        }
+        size_t mism = 0;
+        for (size_t i = 0; i < elems; i++) {
+            if (o0[i] != o1[i]) mism++;
+        }
+        std::vector<double> ts0, ts1;
+        for (uint32_t r = 0; r < reps; r++) {
+            const auto t0 = ts();
+            const bool ok0 = launch(ks, dst0_va, false);
+            ts0.push_back(dus(t0, ts()));
+            if (!ok0) { fails++; }
+            const auto t1 = ts();
+            const bool ok1 = launch(ku, dst1_va, true);
+            ts1.push_back(dus(t1, ts()));
+            if (!ok1) { fails++; }
+        }
+        const double us0 = med(ts0), us1 = med(ts1);
+        const double gb = (double) (src_b + dst_b);
+        printf("[H1422 CAST] arm=shipped kernel=%s shape=%s n=%u n_tok=%u median_us=%.2f gbps=%.1f mismatches=%zu\n",
+               ks, sh.tag, n, n_tok, us0, gb / (us0 * 1e3), (size_t) 0);
+        printf("[H1422 CAST] arm=unrolled kernel=%s shape=%s n=%u n_tok=%u median_us=%.2f gbps=%.1f mismatches=%zu\n",
+               ku, sh.tag, n, n_tok, us1, gb / (us1 * 1e3), mism);
+        if (mism != 0) fails++;
+    }
+    printf("[H1422 CAST] DONE fails=%d\n", fails);
+    return fails == 0 ? 0 : 1;
+}
+
 int main(int argc, char ** argv) {
     // card triage: the driver SIGKILLs the process on a device fault, which
     // would drop block-buffered rung output — keep the log line-buffered
@@ -43544,6 +43742,8 @@ int main(int argc, char ** argv) {
         rc = rung_stage_probe();
     } else if (rung == "gemv_f8") {
         rc = rung_gemv_f8();
+    } else if (rung == "cast_bodies") {
+        rc = rung_cast_bodies();
     } else if (rung == "bmon_probe") {
         rc = rung_bmon_probe();
     } else if (rung == "spmu_probe") {

@@ -2881,6 +2881,13 @@ bool desc_cast_f32_f16(ggml::gaudi::launcher & l, const ggml_tensor * x, uint64_
     return l.launch(d) == 0;
 }
 
+// h1422 Job 2: the cast body by name (GGML_GAUDI_CAST_BODY, read once).
+// "unroll" selects the two-group f32->bf16 body and the four-chain f16->f32
+// widen; "shipped" keeps the one-group / one-line bodies.
+static const char * cast_f32_bf16_kernel() {
+    return ops_knobs::instance().cast_unroll() ? "ggml_cast_f32_to_bf16_u2" : "ggml_cast_f32_to_bf16";
+}
+
 // h721: the device-side f16->f32 widen of the MME's C plane -- replaces the
 // seam's host d2h + widen + h2d. `c16_va` is the fp16 C in device scratch;
 // `dst` is the f32 MUL_MAT output.
@@ -2894,10 +2901,13 @@ bool desc_cast_f16_to_f32(ggml::gaudi::launcher & l,
                           uint32_t                parts_hint = 0,
                           uint32_t                tpc_offset = 0,
                           uint32_t                parts_cap  = 0) {
-    const uint32_t nb = (n + 63) / 64;
-    auto           d  = ggml::gaudi::gaudi_build(l, "ggml_cast_f16_to_f32", { nb, n_tok },
-                                                 ggml::gaudi::in(ggml::gaudi::raw_va(c16_va, { 64, nb, n_tok, 0, 0 }, 2)),
-                                                 ggml::gaudi::out(ggml::gaudi::raw_va(d32_va, { 64, nb, n_tok, 0, 0 }, 4)));
+    const uint32_t nb    = (n + 63) / 64;
+    const bool     unrol = ops_knobs::instance().cast_unroll();
+    auto           d     = ggml::gaudi::gaudi_build(l,
+                                                    unrol ? "ggml_cast_f16_to_f32_u4" : "ggml_cast_f16_to_f32",
+                                                    { unrol ? (nb + 3u) / 4u : nb, n_tok },
+                                                    ggml::gaudi::in(ggml::gaudi::raw_va(c16_va, { 64, nb, n_tok, 0, 0 }, 2)),
+                                                    ggml::gaudi::out(ggml::gaudi::raw_va(d32_va, { 64, nb, n_tok, 0, 0 }, 4)));
     d.n_tok           = n_tok;       // h1312 Round 2
     d.parts_hint      = parts_hint;  // h1337 Item 3: one engine under MME_IN_PASS
     d.tpc_offset      = tpc_offset;
@@ -2936,11 +2946,12 @@ bool desc_cast_f16_to_f32_strip(ggml::gaudi::launcher & l,
         (row0 % 64u) != 0 || row0 > n || strip_n > n - row0) {
         return false;
     }
-    const uint32_t                  nb = strip_n / 64u;
-    ggml::gaudi::gaudi_launch_desc d  = {};
-    d.kernel_name                     = "ggml_cast_f16_to_f32";
-    d.index_space[0]                  = nb;
-    d.index_space[1]                  = n_tok;
+    const uint32_t                  nb    = strip_n / 64u;
+    const bool                      unrol = ops_knobs::instance().cast_unroll();
+    ggml::gaudi::gaudi_launch_desc d      = {};
+    d.kernel_name                         = unrol ? "ggml_cast_f16_to_f32_u4" : "ggml_cast_f16_to_f32";
+    d.index_space[0]                      = unrol ? (nb + 3u) / 4u : nb;
+    d.index_space[1]                      = n_tok;
     d.n_inputs                        = 1;
     d.n_outputs                       = 1;
     d.n_tok                           = n_tok;
@@ -2996,7 +3007,10 @@ bool desc_cast_wide_act(ggml::gaudi::launcher & l,
                         uint32_t                parts_hint = 0,
                         uint32_t                tpc_offset = 0,
                         uint32_t                parts_cap  = 0) {
-    auto d       = ggml::gaudi::gaudi_build(l, kernel, { (k + 127) / 128, n_tok }, ggml::gaudi::in(x),
+    // h1422 Job 2: the one-kernel cast bodies; the unrolled u2 body owns
+    // ceil(K/256) items (two 128-element groups per work item).
+    const uint32_t cast_items = std::strcmp(kernel, "ggml_cast_f32_to_bf16_u2") == 0 ? (k + 255) / 256 : (k + 127) / 128;
+    auto d       = ggml::gaudi::gaudi_build(l, kernel, { cast_items, n_tok }, ggml::gaudi::in(x),
                                             ggml::gaudi::out(ggml::gaudi::raw_va(x16_va, { k, n_tok, 0, 0, 0 }, 2)));
     d.n_tok      = n_tok;       // h1312 Round 2
     d.parts_hint = parts_hint;  // h1337 Item 3: one engine under MME_IN_PASS
@@ -3717,7 +3731,7 @@ static bool mme_mul_mat_claim(ggml::gaudi::launcher & l,
             return false;
         }
     }
-    if (!desc_cast_wide_act(l, dt_bf16 ? "ggml_cast_f32_to_bf16" : "ggml_cast_f32_to_f16", x, a_va, k, n_tok,
+    if (!desc_cast_wide_act(l, dt_bf16 ? cast_f32_bf16_kernel() : "ggml_cast_f32_to_f16", x, a_va, k, n_tok,
                             merged ? 1u : 0u, slot.tpc_offset, slot.parts_cap)) {
         GGML_LOG_ERROR("ggml-gaudi: mme-mulmat seam: activation cast failed\n");
         return false;
@@ -6247,7 +6261,7 @@ static bool gaudi_compute_mul_mat(ggml::gaudi::launcher &             l,
                 const uint32_t cast_off = tpc_off;
                 const uint32_t cast_cap = p_cap;
                 if (!c16_hit &&
-                    !desc_cast_wide_act(l, f16w ? "ggml_cast_f32_to_f16" : "ggml_cast_f32_to_bf16", x, x16_va, k,
+                    !desc_cast_wide_act(l, f16w ? "ggml_cast_f32_to_f16" : cast_f32_bf16_kernel(), x, x16_va, k,
                                         n_tok, 0u, cast_off, cast_cap)) {
                     GGML_LOG_ERROR("ggml-gaudi: cast: launch failed\n");
                     return false;
@@ -6447,8 +6461,8 @@ static bool moe_bf16_mme_chunk(ggml::gaudi::launcher &              l,
     }
     auto build_cast = [&]() {
         gaudi_launch_desc d = {};
-        d.kernel_name       = "ggml_cast_f32_to_bf16";
-        d.index_space[0]    = (k + 127u) / 128u;
+        d.kernel_name       = cast_f32_bf16_kernel();
+        d.index_space[0]    = ops_knobs::instance().cast_unroll() ? (k + 255u) / 256u : (k + 127u) / 128u;
         d.index_space[1]    = n_tok;
         d.n_tok             = n_tok;
         d.tpc_offset        = slot.tpc_offset;
@@ -7451,7 +7465,7 @@ static bool gaudi_compute_mul_mat_id(ggml::gaudi::launcher &             l,
                     const uint32_t bf_cast_off = chunk_tpc_offset;
                     const uint32_t bf_cast_cap = chunk_parts_cap;
                     if (x16_va != 0 &&
-                        desc_cast_wide_act(l, "ggml_cast_f32_to_bf16", &x_t, x16_va, (uint32_t) K, 1u, 0u,
+                        desc_cast_wide_act(l, cast_f32_bf16_kernel(), &x_t, x16_va, (uint32_t) K, 1u, 0u,
                                            bf_cast_off, bf_cast_cap)) {
                         done = desc_gemv_wide_act(l, "ggml_gemv_bf16a", x16_va, &w_t, &d_t, (uint32_t) K, 1u,
                                                   (uint32_t) N, chunk_tpc_offset, chunk_parts_cap);

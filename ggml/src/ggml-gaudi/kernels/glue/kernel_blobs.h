@@ -316,4 +316,9 @@ extern unsigned char _binary___gemv_bf16a_r4g_gaudi2_o_start[];
 extern unsigned char _binary___gemv_bf16a_r4g_gaudi2_o_end[];
 extern unsigned char _binary___gemv_bf16a_k2_gaudi2_o_start[];
 extern unsigned char _binary___gemv_bf16a_k2_gaudi2_o_end[];
+// h1422 Job 2: the unrolled cast bodies
+extern unsigned char _binary___cast_f16_to_f32_u4_gaudi2_o_start[];
+extern unsigned char _binary___cast_f16_to_f32_u4_gaudi2_o_end[];
+extern unsigned char _binary___cast_f32_to_bf16_u2_gaudi2_o_start[];
+extern unsigned char _binary___cast_f32_to_bf16_u2_gaudi2_o_end[];
 }

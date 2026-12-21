@@ -333,7 +333,11 @@ enum ggml_gaudi2_kernel : uint32_t {
     GGML_GAUDI2_KERNEL_GEMV_BF16A_R2G = 103,
     GGML_GAUDI2_KERNEL_GEMV_BF16A_R4G = 104,
     GGML_GAUDI2_KERNEL_GEMV_BF16A_K2  = 105,
-    GGML_GAUDI2_KERNEL_COUNT    = 106,
+    // h1422 Job 2: the unrolled cast bodies (GGML_GAUDI_CAST_BODY=unroll):
+    // f16->f32 four-chain widen and f32->bf16 two-group cast.
+    GGML_GAUDI2_KERNEL_CAST_F16_TO_F32_U4 = 106,
+    GGML_GAUDI2_KERNEL_CAST_F32_TO_BF16_U2 = 107,
+    GGML_GAUDI2_KERNEL_COUNT    = 108,
 };
 
 // gated_delta_net row ranges per head: the launch's index-space dim0 is

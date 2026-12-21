@@ -485,6 +485,29 @@ class mock_launcher : public launcher {
         return 0;
     }
 
+    // h1422 Job 2: f16 -> f32 widen (ggml_cast_f16_to_f32[_u4]); elementwise.
+    int compute_cast_f16_to_f32(const gaudi_launch_desc & d) {
+        if (d.n_inputs != 1 || d.n_outputs != 1) {
+            GGML_LOG_ERROR("gaudi-mock: ggml_cast_f16_to_f32: bad descriptor geometry%c", 10);
+            return -1;
+        }
+        const gaudi_tensor_view & x = d.tensors[0];
+        const gaudi_tensor_view & o = d.tensors[1];
+        if (x.element_size != 2 || o.element_size != 4) {
+            GGML_LOG_ERROR("gaudi-mock: ggml_cast_f16_to_f32: wrong operand widths%c", 10);
+            return -1;
+        }
+        const uint32_t d0 = x.dims[0];
+        const uint32_t d1 = x.dims[1] == 0 ? 1u : x.dims[1];
+        const uint32_t d2 = x.dims[2] == 0 ? 1u : x.dims[2];
+        const uint16_t *      ps = (const uint16_t *) x.device_addr;
+        float *               po = (float *) o.device_addr;
+        for (uint32_t i = 0; i < d0 * d1 * d2; i++) {
+            po[i] = GGML_FP16_TO_FP32(ps[i]);
+        }
+        return 0;
+    }
+
     // K3/K15: the 16-bit-ACTIVATION GEMV (ggml_gemv_f16a/_bf16a). Descriptor:
     // activation {K,1} 2-byte, weight {K,N} FCD-first 2-byte, out {N} f32. The
     // dot is the upconvert body's with the activation already narrowed.
@@ -2032,8 +2055,15 @@ class mock_launcher : public launcher {
             return compute_cast_f32_x(d, /*bf16*/ false);
         }
 
-        if (strcmp(d.kernel_name, "ggml_cast_f32_to_bf16") == 0) {
+        if (strcmp(d.kernel_name, "ggml_cast_f32_to_bf16") == 0 ||
+            strcmp(d.kernel_name, "ggml_cast_f32_to_bf16_u2") == 0) {
             return compute_cast_f32_x(d, /*bf16*/ true);
+        }
+
+        // h1422 Job 2: the unrolled f16->f32 widen (same elementwise convert).
+        if (strcmp(d.kernel_name, "ggml_cast_f16_to_f32_u4") == 0 ||
+            strcmp(d.kernel_name, "ggml_cast_f16_to_f32") == 0) {
+            return compute_cast_f16_to_f32(d);
         }
 
         if (strcmp(d.kernel_name, "ggml_gemv_f16a") == 0) {

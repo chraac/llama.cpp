@@ -173,6 +173,9 @@ const blob blobs[GGML_GAUDI2_KERNEL_COUNT] = {
     {_binary___gemv_bf16a_r2g_gaudi2_o_start, _binary___gemv_bf16a_r2g_gaudi2_o_end},
     {_binary___gemv_bf16a_r4g_gaudi2_o_start, _binary___gemv_bf16a_r4g_gaudi2_o_end},
     {_binary___gemv_bf16a_k2_gaudi2_o_start, _binary___gemv_bf16a_k2_gaudi2_o_end},
+    // h1422 Job 2: the unrolled cast bodies (own blobs).
+    {_binary___cast_f16_to_f32_u4_gaudi2_o_start, _binary___cast_f16_to_f32_u4_gaudi2_o_end},
+    {_binary___cast_f32_to_bf16_u2_gaudi2_o_start, _binary___cast_f32_to_bf16_u2_gaudi2_o_end},
 };
 
 const char kernel_names[GGML_GAUDI2_KERNEL_COUNT][tpc_lib_api::MAX_NODE_NAME] = {
@@ -300,6 +303,9 @@ const char kernel_names[GGML_GAUDI2_KERNEL_COUNT][tpc_lib_api::MAX_NODE_NAME] = 
     "ggml_gemv_bf16a_r2g",
     "ggml_gemv_bf16a_r4g",
     "ggml_gemv_bf16a_k2",
+    // h1422 Job 2: the unrolled cast bodies
+    "ggml_cast_f16_to_f32_u4",
+    "ggml_cast_f32_to_bf16_u2",
 };
 
 // ---- shared helpers -------------------------------------------------------
@@ -3268,10 +3274,12 @@ tpc_lib_api::GlueCodeReturn instantiate_cast(const tpc_lib_api::HabanaKernelPara
         out_defs->indexSpaceGeometry[d] = 1;
     }
 
-    if (kernel == GGML_GAUDI2_KERNEL_CAST_F32_TO_BF16 ||
+    const bool cast_bf16_u2 = kernel == GGML_GAUDI2_KERNEL_CAST_F32_TO_BF16_U2;
+    if (kernel == GGML_GAUDI2_KERNEL_CAST_F32_TO_BF16 || cast_bf16_u2 ||
         kernel == GGML_GAUDI2_KERNEL_CAST_F32_TO_F16) {
         const TensorDataType want_dst =
-            (kernel == GGML_GAUDI2_KERNEL_CAST_F32_TO_BF16) ? DATA_BF16 : DATA_F16;
+            (kernel == GGML_GAUDI2_KERNEL_CAST_F32_TO_BF16 || cast_bf16_u2) ? DATA_BF16 : DATA_F16;
+        const uint64_t block = cast_bf16_u2 ? 256u : 128u;
         if (in_defs->inputTensors[0].geometry.dataType != DATA_F32 ||
             in_defs->outputTensors[0].geometry.dataType != want_dst) {
             return GLUE_INCOMPATIBLE_DATA_TYPE;
@@ -3281,15 +3289,15 @@ tpc_lib_api::GlueCodeReturn instantiate_cast(const tpc_lib_api::HabanaKernelPara
         if (n == 0 || in_defs->inputTensors[0].geometry.maxSizes[0] != n) {
             return GLUE_INCOMPATIBLE_INPUT_SIZE;
         }
-        out_defs->indexSpaceGeometry[0] = (n + 127) / 128;
+        out_defs->indexSpaceGeometry[0] = (n + block - 1) / block;
         out_defs->indexSpaceGeometry[1] = n_tok == 0 ? 1 : n_tok;
         for (int t = 0; t < 2; t++) {
             TensorAccessPattern & p = (t == 0) ? out_defs->inputTensorAccessPattern[0]
                                                : out_defs->outputTensorAccessPattern[0];
             p.mapping[0].indexSpaceDim = 0;
-            p.mapping[0].a             = 128;
+            p.mapping[0].a             = block;
             p.mapping[0].start_b       = 0;
-            p.mapping[0].end_b         = 127;
+            p.mapping[0].end_b         = (float) block - 1;
             p.mapping[1].indexSpaceDim = 1;
             p.mapping[1].a             = 1;
             p.mapping[1].start_b       = 0;
@@ -3298,7 +3306,10 @@ tpc_lib_api::GlueCodeReturn instantiate_cast(const tpc_lib_api::HabanaKernelPara
         return copy_elf(blobs[kernel], out_defs);
     }
 
-    // cast_f16_to_f32
+    // cast_f16_to_f32 (and the u4 four-chain variant)
+    if (kernel != GGML_GAUDI2_KERNEL_CAST_F16_TO_F32 && kernel != GGML_GAUDI2_KERNEL_CAST_F16_TO_F32_U4) {
+        return GLUE_FAILED;
+    }
     if (in_defs->inputTensors[0].geometry.dataType != DATA_F16 ||
         in_defs->outputTensors[0].geometry.dataType != DATA_F32) {
         return GLUE_INCOMPATIBLE_DATA_TYPE;
@@ -3309,16 +3320,18 @@ tpc_lib_api::GlueCodeReturn instantiate_cast(const tpc_lib_api::HabanaKernelPara
         in_defs->inputTensors[0].geometry.maxSizes[0] != 64) {
         return GLUE_INCOMPATIBLE_INPUT_SIZE;
     }
-    out_defs->indexSpaceGeometry[0] = nb;
+    const bool     u4    = kernel == GGML_GAUDI2_KERNEL_CAST_F16_TO_F32_U4;
+    const uint32_t blk   = u4 ? 4u : 1u;
+    out_defs->indexSpaceGeometry[0] = (nb + blk - 1) / blk;
     out_defs->indexSpaceGeometry[1] = n_tok == 0 ? 1 : n_tok;
     for (int t = 0; t < 2; t++) {
         TensorAccessPattern & p = (t == 0) ? out_defs->inputTensorAccessPattern[0]
                                            : out_defs->outputTensorAccessPattern[0];
         map_dim_const(p, 0, 64);
         p.mapping[1].indexSpaceDim = 0;
-        p.mapping[1].a             = 1;
+        p.mapping[1].a             = blk;
         p.mapping[1].start_b       = 0;
-        p.mapping[1].end_b         = 0;
+        p.mapping[1].end_b         = (float) blk - 1;
         p.mapping[2].indexSpaceDim = 1;
         p.mapping[2].a             = 1;
         p.mapping[2].start_b       = 0;
@@ -3787,6 +3800,10 @@ extern "C" tpc_lib_api::GlueCodeReturn InstantiateTpcKernel(
                     // h1422: the BF16 rows-per-item / K-unroll bodies; same
                     // operands as GEMV_BF16A, index space ceil(N/R) for r bodies.
                     return ggml::gaudi::glue::instantiate_gemv(in_defs, out_defs, i);
+                case ggml::gaudi::glue::GGML_GAUDI2_KERNEL_CAST_F16_TO_F32_U4:
+                case ggml::gaudi::glue::GGML_GAUDI2_KERNEL_CAST_F32_TO_BF16_U2:
+                    // h1422 Job 2: the unrolled cast bodies.
+                    return ggml::gaudi::glue::instantiate_cast(in_defs, out_defs, i);
                 case ggml::gaudi::glue::GGML_GAUDI2_KERNEL_GEMV_Q4_0_BIAS_SPLP:
                     // h1260: the log1p-softplus x scale epilogue (6 in / 1 out).
                     return ggml::gaudi::glue::instantiate_gemv_q4_0_bias_splp(in_defs, out_defs);

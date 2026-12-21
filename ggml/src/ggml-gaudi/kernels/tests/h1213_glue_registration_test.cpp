@@ -344,6 +344,11 @@ TEST(H1213GlueRegistration, CastsAreRegistered) {
                     setup_cast_f32_f16, GGML_GAUDI2_KERNEL_CAST_F32_TO_BF16, setup_cast_f32_bf16);
     expect_distinct("cast_f16_to_f32", GGML_GAUDI2_KERNEL_CAST_F16_TO_F32,
                     setup_cast_f16_f32, GGML_GAUDI2_KERNEL_CAST_F32_TO_F16, setup_cast_f32_f16);
+    // h1422 Job 2: the unrolled cast bodies are their own registered ELFs.
+    expect_distinct("cast_f32_to_bf16_u2", GGML_GAUDI2_KERNEL_CAST_F32_TO_BF16_U2,
+                    setup_cast_f32_bf16, GGML_GAUDI2_KERNEL_CAST_F32_TO_BF16, setup_cast_f32_bf16);
+    expect_distinct("cast_f16_to_f32_u4", GGML_GAUDI2_KERNEL_CAST_F16_TO_F32_U4,
+                    setup_cast_f16_f32, GGML_GAUDI2_KERNEL_CAST_F16_TO_F32, setup_cast_f16_f32);
 }
 
 TEST(H1213GlueRegistration, AddBcastIsRegistered) {

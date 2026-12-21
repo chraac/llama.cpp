@@ -183,6 +183,12 @@ class ops_knobs {
     uint32_t bf16_gemv_rows(uint32_t k, uint32_t n) const {
         return bf16_gemv_auto_ ? bf16_gemv_gate(k, n).rows : bf16_gemv_rows_;
     }
+    // h1422 Job 2: the cast body selector (GGML_GAUDI_CAST_BODY): "shipped"
+    // (default; unset/empty too) | "unroll". unroll selects
+    // ggml_cast_f32_to_bf16_u2 for every f32->bf16 wide-activation cast and
+    // ggml_cast_f16_to_f32_u4 for the MME seam's f16->f32 widen. Parsed once
+    // in the constructor; unknown text warns once and falls back to shipped.
+    bool cast_unroll() const { return cast_unroll_; }
     // h1392: the Q4_0 multi-token KxN on-the-fly strip route, three-state and
     // DEFAULT AUTO: unset, empty or exactly "auto" is auto_ (strips only when
     // n_tok >= kKxnAutoMinTok = 256, the h1397e card crossing where the
@@ -456,6 +462,20 @@ class ops_knobs {
                 GGML_LOG_WARN("ggml-gaudi: unknown GGML_GAUDI_BF16_GEMV_BODY='%s'; using auto\n", v);
             }
         }
+        // h1422 Job 2: GGML_GAUDI_CAST_BODY: "shipped" (default) | "unroll".
+        // unroll picks ggml_cast_f32_to_bf16_u2 / ggml_cast_f16_to_f32_u4 at
+        // the wide-activation and MME-seam dispatch sites. Read once here.
+        {
+            const char * v = str("GGML_GAUDI_CAST_BODY");
+            if (v == nullptr || v[0] == '\0' || std::strcmp(v, "shipped") == 0) {
+                cast_unroll_ = false;
+            } else if (std::strcmp(v, "unroll") == 0) {
+                cast_unroll_ = true;
+            } else {
+                GGML_LOG_WARN("ggml-gaudi: unknown GGML_GAUDI_CAST_BODY='%s'; using shipped\n", v);
+                cast_unroll_ = false;
+            }
+        }
         // h1392: Q4_KXN: three-state, default AUTO. Unset, empty or exactly
         // "auto" is auto_ (strips only from kKxnAutoMinTok = 256 tokens);
         // exactly "0" is off; any other non-empty text is force (strips for
@@ -629,6 +649,7 @@ class ops_knobs {
     bool             bf16_gemv_auto_       = true;
     const char *     bf16_gemv_kernel_     = "ggml_gemv_bf16a";
     uint32_t         bf16_gemv_rows_       = 1u;
+    bool             cast_unroll_          = false;
     kxn_mode         q4_kxn_mode_         = kxn_mode::auto_;
     uint32_t         q4_kxn_strip_rows_   = 0u;
     const char *     gemv_sp_kernel_       = nullptr;

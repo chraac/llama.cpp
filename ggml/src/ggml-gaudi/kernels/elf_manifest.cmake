@@ -60,6 +60,10 @@ set(ELF_MANIFEST_ROWS
     "cast_f32_to_bf16|1|1|generic|h1213_glue_registration|72|ggml_cast_f32_to_bf16|instantiate_cast|i|1"
     "cast_f32_to_f16|1|1|generic|h1213_glue_registration|73|ggml_cast_f32_to_f16|instantiate_cast|i|1"
     "cast_f16_to_f32|1|1|generic|h1213_glue_registration|74|ggml_cast_f16_to_f32|instantiate_cast|i|1"
+    # h1422 Job 2: the unrolled cast bodies (own ELFs, GGML_GAUDI_CAST_BODY=unroll;
+    # registration bite in h1213_glue_registration_test.cpp).
+    "cast_f16_to_f32_u4|1|1|generic|h1213_glue_registration|106|ggml_cast_f16_to_f32_u4|instantiate_cast|i|1"
+    "cast_f32_to_bf16_u2|1|1|generic|h1213_glue_registration|107|ggml_cast_f32_to_bf16_u2|instantiate_cast|i|1"
     # h1372 candidate C1: the fused pass closer — one TPC launch that spins on
     # every queue's last published word, then stores the pass sequence into the
     # host-mapped completion page (its own ELF, selected by

@@ -1062,3 +1062,20 @@ TEST(knobs, bf16_gemv_body_auto_gate_and_force) {
     EXPECT_STREQ(ops_knobs::instance().bf16_gemv_kernel(2048, 8192), "ggml_gemv_bf16a_r6");
     env_writer::unsetenv("GGML_GAUDI_BF16_GEMV_BODY");
 }
+
+
+// h1422 Job 2: GGML_GAUDI_CAST_BODY = shipped (default) | unroll, read once.
+TEST(knobs, cast_body_default_shipped_and_unroll) {
+    using ggml::gaudi::ops_knobs;
+    env_writer::unsetenv("GGML_GAUDI_CAST_BODY");
+    EXPECT_FALSE(ops_knobs::instance().cast_unroll());
+    env_writer::setenv("GGML_GAUDI_CAST_BODY", "", 1);
+    EXPECT_FALSE(ops_knobs::instance().cast_unroll());
+    env_writer::setenv("GGML_GAUDI_CAST_BODY", "shipped", 1);
+    EXPECT_FALSE(ops_knobs::instance().cast_unroll());
+    env_writer::setenv("GGML_GAUDI_CAST_BODY", "unroll", 1);
+    EXPECT_TRUE(ops_knobs::instance().cast_unroll());
+    env_writer::setenv("GGML_GAUDI_CAST_BODY", "bogus", 1);
+    EXPECT_FALSE(ops_knobs::instance().cast_unroll());
+    env_writer::unsetenv("GGML_GAUDI_CAST_BODY");
+}
