@@ -163,6 +163,12 @@ class ops_knobs {
     // drops the h1412 cast chain in favour of one shared cast SOB. Default
     // OFF: set_nonzero (unset / empty / "0" off; any other non-empty on).
     bool             fp8_moe_hoist() const { return fp8_moe_hoist_; }
+    // h1421: the dense BF16 decode GEMV cast-plane cache (the D6 state's x16
+    // plane, plane kind cast16: one f32->bf16 cast per activation). Default OFF
+    // at this stage: set_nonzero (unset / empty / "0" off; any other non-empty
+    // on, e.g. "1"). Read once in the constructor; no dispatch path reads the
+    // environment.
+    bool             bf16_cast_cache() const { return bf16_cast_cache_; }
     // h1392: the Q4_0 multi-token KxN on-the-fly strip route, three-state and
     // DEFAULT AUTO: unset, empty or exactly "auto" is auto_ (strips only when
     // n_tok >= kKxnAutoMinTok = 256, the h1397e card crossing where the
@@ -391,6 +397,9 @@ class ops_knobs {
         // h1417 (FP8 #1): opt-in, default OFF (set_nonzero: unset/empty/"0"
         // are OFF, any other non-empty value is ON).
         fp8_moe_hoist_ = set_nonzero("GGML_GAUDI_FP8_MOE_HOIST");
+        // h1421: dense BF16 decode GEMV cast-plane cache. Default OFF
+        // (set_nonzero: unset/empty/"0" off; any other non-empty on).
+        bf16_cast_cache_ = set_nonzero("GGML_GAUDI_BF16_CAST_CACHE");
         // h1392: Q4_KXN: three-state, default AUTO. Unset, empty or exactly
         // "auto" is auto_ (strips only from kKxnAutoMinTok = 256 tokens);
         // exactly "0" is off; any other non-empty text is force (strips for
@@ -560,6 +569,7 @@ class ops_knobs {
     bool             fp8_                  = true;
     bool             mul_mat_id_           = true;
     bool             fp8_moe_hoist_        = false;
+    bool             bf16_cast_cache_      = false;
     kxn_mode         q4_kxn_mode_         = kxn_mode::auto_;
     uint32_t         q4_kxn_strip_rows_   = 0u;
     const char *     gemv_sp_kernel_       = nullptr;

@@ -751,6 +751,23 @@ void quant_cache_store(ggml::gaudi::gaudi_dispatch_state & state,
                             ops_knobs::instance().d6_across_splits());
 }
 
+// h1421: store a fresh 16-bit cast plane in the D6 state (plane kind cast16).
+void quant_cast_cache_store(ggml::gaudi::gaudi_dispatch_state & state,
+                            ggml::gaudi::launcher &               l,
+                            const ggml_tensor *                   x,
+                            uint32_t                              k,
+                            uint32_t                              n_tok,
+                            uint64_t                              x16,
+                            uint64_t                              x_dev_addr,
+                            uint64_t                              x_dev_bytes) {
+    const size_t        x16_bytes = (size_t) k * n_tok * 2u;
+    quant_cache_entry   fresh;
+    fresh.x16 = ggml::gaudi::quant_make_plane(x16, x16_bytes, &l);
+    state.quant_cache.store(x, k, n_tok, false, fresh, x_dev_addr, x_dev_bytes,
+                            ops_knobs::instance().d6_across_splits(),
+                            ggml::gaudi::quant_plane_kind::cast16);
+}
+
 // The planes ride the quantizer's existing size-keyed scratch() buffer, low
 // half.
 //
@@ -6193,9 +6210,31 @@ static bool gaudi_compute_mul_mat(ggml::gaudi::launcher &             l,
             static std::atomic<uint32_t> wide_rot{ 0 };
             const size_t                 x16_bytes = (size_t) k * n_tok * 2;
             const size_t                 x16_alloc = (x16_bytes + 0xFFFFF) & ~(size_t) 0xFFFFF;
-            const uint64_t               x16_base  = l.scratch(2 * x16_alloc);
-            const bool                   use_hi    = (wide_rot.fetch_add(1, std::memory_order_relaxed) & 1u) != 0;
-            const uint64_t               x16_va    = x16_base == 0 ? 0 : x16_base + (use_hi ? x16_alloc : 0);
+            // h1421: with BF16_CAST_CACHE on (BF16 weights, decode n_tok == 1,
+            // not an MoE slice) a second GEMV on the same activation reuses the
+            // cast plane the first one's cast wrote (the D6 state's x16 plane,
+            // plane kind cast16). A hit takes no scratch handout and issues no
+            // cast; the launcher's address-range dependencies still order the
+            // GEMV behind the cast that wrote the plane. The cached plane gets a
+            // per-k stride slot so a cast of another k cannot invalidate a live
+            // record through the shared-scratch generation track.
+            const bool     cast_cache = ops_knobs::instance().bf16_cast_cache() && !f16w && !moe_slice &&
+                                    n_tok == 1 && x->type == GGML_TYPE_F32;
+            const uint64_t x_dev_addr  = cast_cache ? gaudi_tensor_addr(x, l.device_fd()) : 0;
+            const uint64_t x_dev_bytes = cast_cache ? (uint64_t) ggml_nbytes(x) : 0;
+            quant_cache_entry c16_ent;
+            const bool        c16_hit =
+                cast_cache && state.quant_cache.lookup(x, k, n_tok, false, x_dev_addr, x_dev_bytes, &l, &c16_ent,
+                                                       ggml::gaudi::quant_plane_kind::cast16);
+            const size_t x16_stride = (x16_bytes + 255) & ~(size_t) 255;
+            uint64_t     x16_va     = c16_hit ? c16_ent.x16.va() : 0;
+            if (!c16_hit) {
+                const uint64_t x16_base =
+                    cast_cache ? l.scratch_slot(0xD7u, 2 * x16_stride) : l.scratch(2 * x16_alloc);
+                const bool use_hi = (wide_rot.fetch_add(1, std::memory_order_relaxed) & 1u) != 0;
+                const size_t stride = cast_cache ? x16_stride : x16_alloc;
+                x16_va = x16_base == 0 ? 0 : x16_base + (use_hi ? stride : 0);
+            }
             if (x16_va == 0) {
                 wide_act = false;  // no scratch: fall back to upconvert
             } else {
@@ -6203,10 +6242,14 @@ static bool gaudi_compute_mul_mat(ggml::gaudi::launcher &             l,
                 const uint32_t p_cap   = moe_slice ? state.moe_parts_cap : 0u;
                 const uint32_t cast_off = tpc_off;
                 const uint32_t cast_cap = p_cap;
-                if (!desc_cast_wide_act(l, f16w ? "ggml_cast_f32_to_f16" : "ggml_cast_f32_to_bf16", x, x16_va, k,
+                if (!c16_hit &&
+                    !desc_cast_wide_act(l, f16w ? "ggml_cast_f32_to_f16" : "ggml_cast_f32_to_bf16", x, x16_va, k,
                                         n_tok, 0u, cast_off, cast_cap)) {
                     GGML_LOG_ERROR("ggml-gaudi: cast: launch failed\n");
                     return false;
+                }
+                if (cast_cache && !c16_hit) {
+                    quant_cast_cache_store(state, l, x, k, n_tok, x16_va, x_dev_addr, x_dev_bytes);
                 }
                 return desc_gemv_wide_act(l, f16w ? "ggml_gemv_f16a" : "ggml_gemv_bf16a", x16_va, w, dst, k, n_tok, n,
                                           tpc_off, p_cap);

@@ -60,12 +60,14 @@ constexpr uint64_t kQAddr   = 0x20000000ull;
 constexpr uint64_t kDAddr   = 0x30000000ull;
 constexpr uint64_t kSAddr   = 0x40000000ull;
 constexpr uint64_t kBlkAddr = 0x50000000ull;
+constexpr uint64_t kX16Addr = 0x60000000ull;
 
 constexpr uint32_t kK    = 64;
 constexpr uint32_t kNtok = 1;
 constexpr size_t   kQBytes   = (size_t) kK * kNtok;        // 64
 constexpr size_t   kDBytes   = (size_t) (kK / 32) * kNtok * sizeof(float);  // 8
 constexpr size_t   kBlkBytes = (size_t) (kK / 32) * 1024 * kNtok;          // 2048
+constexpr size_t   kX16Bytes = (size_t) kK * kNtok * 2;    // 128
 
 quant_cache_entry make_entry(fake_launcher * l, uint64_t xq = kQAddr, uint64_t xd = kDAddr, uint64_t xs = 0,
                              uint64_t blk = 0) {
@@ -94,6 +96,31 @@ bool lookup(quant_cache_state & st, const ggml_tensor * x, const launcher * l, q
     const uint64_t dev_addr  = (uint64_t) (uintptr_t) x->data;
     const uint64_t dev_bytes = (uint64_t) ggml_nbytes(x);
     return st.lookup(x, kK, kNtok, false, dev_addr, dev_bytes, l, out);
+}
+
+// h1421: the 16-bit cast plane (plane kind cast16) helpers.
+quant_cache_entry make_cast16_entry(fake_launcher * l, uint64_t x16 = kX16Addr, uint32_t k = kK) {
+    const size_t bytes = (size_t) k * kNtok * 2;
+    if (l != nullptr && x16 != 0) {
+        l->note_scratch_handout(x16, bytes);
+    }
+    quant_cache_entry e;
+    e.x16 = x16 != 0 ? quant_make_plane(x16, bytes, l) : quant_plane{};
+    return e;
+}
+
+void store_kind(quant_cache_state & st, const ggml_tensor * x, uint32_t k, uint32_t n_tok,
+                const quant_cache_entry & e, quant_plane_kind kind, bool across_splits = true) {
+    const uint64_t dev_addr  = (uint64_t) (uintptr_t) x->data;
+    const uint64_t dev_bytes = (uint64_t) ggml_nbytes(x);
+    st.store(x, k, n_tok, false, e, dev_addr, dev_bytes, across_splits, kind);
+}
+
+bool lookup_cast16(quant_cache_state & st, const ggml_tensor * x, uint32_t k, const launcher * l,
+                   quant_cache_entry * out = nullptr) {
+    const uint64_t dev_addr  = (uint64_t) (uintptr_t) x->data;
+    const uint64_t dev_bytes = (uint64_t) ggml_nbytes(x);
+    return st.lookup(x, k, kNtok, false, dev_addr, dev_bytes, l, out, quant_plane_kind::cast16);
 }
 
 quant_write_event write_event(const ggml_tensor * t, uint64_t begin, uint64_t end) {
@@ -274,4 +301,164 @@ TEST(GaudiQuantCache, RangeOverlapsPlanesIncludesPackedPlane) {
     EXPECT_TRUE(st.range_overlaps_planes(x, kK, kNtok, false, kQAddr + 16, kQAddr + 32));
     EXPECT_TRUE(st.range_overlaps_planes(x, kK, kNtok, false, kBlkAddr + 1024, kBlkAddr + 1032));
     EXPECT_FALSE(st.range_overlaps_planes(x, kK, kNtok, false, kQAddr + 0x1000, kQAddr + 0x2000));
+}
+
+TEST(GaudiQuantCache, Cast16SameTensorSameKHits) {
+    tensor_ctx        tc;
+    ggml_tensor *     x = tc.make(kK, kNtok, kActAddr);
+    fake_launcher     l;
+    quant_cache_state st;
+    store_kind(st, x, kK, kNtok, make_cast16_entry(&l), quant_plane_kind::cast16);
+    quant_cache_entry out;
+    ASSERT_TRUE(lookup_cast16(st, x, kK, &l, &out));
+    EXPECT_EQ(out.x16.va(), kX16Addr);
+    EXPECT_EQ(st.entry_count(), 1u);
+    // the quantized kind has no record on this tensor
+    EXPECT_FALSE(lookup(st, x, &l));
+}
+
+TEST(GaudiQuantCache, Cast16DifferentTensorMisses) {
+    tensor_ctx        tc;
+    ggml_tensor *     x = tc.make(kK, kNtok, kActAddr);
+    ggml_tensor *     y = tc.make(kK, kNtok, kActAddr + 0x10000);
+    fake_launcher     l;
+    quant_cache_state st;
+    store_kind(st, x, kK, kNtok, make_cast16_entry(&l), quant_plane_kind::cast16);
+    ASSERT_TRUE(lookup_cast16(st, x, kK, &l));
+    EXPECT_FALSE(lookup_cast16(st, y, kK, &l));
+    EXPECT_EQ(st.entry_count(), 1u);
+}
+
+TEST(GaudiQuantCache, Cast16DifferentKMissesAndStaysSeparate) {
+    tensor_ctx        tc;
+    ggml_tensor *     x = tc.make(kK * 2, kNtok, kActAddr);
+    fake_launcher     l;
+    quant_cache_state st;
+    const uint64_t    addr2 = kX16Addr + 0x10000;
+    store_kind(st, x, kK * 2, kNtok, make_cast16_entry(&l, addr2, kK * 2), quant_plane_kind::cast16);
+    EXPECT_FALSE(lookup_cast16(st, x, kK, &l));
+    quant_cache_entry out;
+    ASSERT_TRUE(lookup_cast16(st, x, kK * 2, &l, &out));
+    EXPECT_EQ(out.x16.va(), addr2);
+    EXPECT_EQ(st.entry_count(), 1u);
+}
+
+TEST(GaudiQuantCache, QuantAndCast16RecordsStaySeparate) {
+    tensor_ctx        tc;
+    ggml_tensor *     x = tc.make(kK, kNtok, kActAddr);
+    fake_launcher     l;
+    quant_cache_state st;
+    store(st, x, make_entry(&l));
+    store_kind(st, x, kK, kNtok, make_cast16_entry(&l), quant_plane_kind::cast16);
+    EXPECT_EQ(st.entry_count(), 2u);
+    quant_cache_entry out;
+    ASSERT_TRUE(lookup(st, x, &l, &out));
+    EXPECT_EQ(out.x_q.va(), kQAddr);
+    EXPECT_EQ(out.x16.va(), 0ull);
+    quant_cache_entry out16;
+    ASSERT_TRUE(lookup_cast16(st, x, kK, &l, &out16));
+    EXPECT_EQ(out16.x16.va(), kX16Addr);
+    EXPECT_FALSE(out16.x_q.range.valid());
+    // storing the cast16 record again must not drop the quantized one
+    store_kind(st, x, kK, kNtok, make_cast16_entry(&l), quant_plane_kind::cast16);
+    EXPECT_EQ(st.entry_count(), 2u);
+    EXPECT_TRUE(lookup(st, x, &l));
+    EXPECT_TRUE(lookup_cast16(st, x, kK, &l));
+}
+
+TEST(GaudiQuantCache, Cast16ChangedSnapshotMisses) {
+    tensor_ctx        tc;
+    ggml_tensor *     x = tc.make(kK, kNtok, kActAddr);
+    fake_launcher     l;
+    quant_cache_state st;
+    store_kind(st, x, kK, kNtok, make_cast16_entry(&l), quant_plane_kind::cast16);
+    ASSERT_TRUE(lookup_cast16(st, x, kK, &l));
+    x->nb[1] += 64;  // view layout changed after the store
+    EXPECT_FALSE(lookup_cast16(st, x, kK, &l));
+    EXPECT_EQ(st.entry_count(), 0u);
+}
+
+TEST(GaudiQuantCache, Cast16ChangedDevRangeMisses) {
+    tensor_ctx        tc;
+    ggml_tensor *     x = tc.make(kK, kNtok, kActAddr);
+    fake_launcher     l;
+    quant_cache_state st;
+    store_kind(st, x, kK, kNtok, make_cast16_entry(&l), quant_plane_kind::cast16);
+    ASSERT_TRUE(lookup_cast16(st, x, kK, &l));
+    quant_cache_entry out;
+    EXPECT_FALSE(st.lookup(x, kK, kNtok, false, kActAddr + 0x20, (uint64_t) ggml_nbytes(x), &l, &out,
+                           quant_plane_kind::cast16));
+    EXPECT_EQ(st.entry_count(), 0u);
+}
+
+TEST(GaudiQuantCache, Cast16GraphEntryResetDrops) {
+    tensor_ctx        tc;
+    ggml_tensor *     x = tc.make(kK, kNtok, kActAddr);
+    fake_launcher     l;
+    quant_cache_state st;
+    store_kind(st, x, kK, kNtok, make_cast16_entry(&l), quant_plane_kind::cast16);
+    const uint64_t e0 = st.epoch();
+    st.graph_entry(/*across_splits*/ true);  // same-epoch record survives the split
+    EXPECT_TRUE(lookup_cast16(st, x, kK, &l));
+    st.graph_entry(/*across_splits*/ false);  // stale epoch + drop
+    EXPECT_GT(st.epoch(), e0);
+    EXPECT_FALSE(lookup_cast16(st, x, kK, &l));
+    EXPECT_EQ(st.entry_count(), 0u);
+}
+
+TEST(GaudiQuantCache, Cast16ScratchHandoutReuseInvalidates) {
+    tensor_ctx        tc;
+    ggml_tensor *     x = tc.make(kK, kNtok, kActAddr);
+    fake_launcher     l;
+    quant_cache_state st;
+    store_kind(st, x, kK, kNtok, make_cast16_entry(&l), quant_plane_kind::cast16);
+    ASSERT_TRUE(lookup_cast16(st, x, kK, &l));
+    l.note_scratch_handout(0x70000000ull, 4096);  // unrelated range
+    EXPECT_TRUE(lookup_cast16(st, x, kK, &l));
+    l.note_scratch_handout(kX16Addr, kX16Bytes);  // reuses the cast plane range
+    EXPECT_FALSE(lookup_cast16(st, x, kK, &l));
+    EXPECT_EQ(st.entry_count(), 0u);
+}
+
+TEST(GaudiQuantCache, Cast16AliasEvictsOtherRecord) {
+    tensor_ctx        tc;
+    ggml_tensor *     xa = tc.make(kK, kNtok, kActAddr);
+    ggml_tensor *     xb = tc.make(kK, kNtok, kActAddr + 0x10000);
+    fake_launcher     l;
+    quant_cache_state st;
+    store_kind(st, xa, kK, kNtok, make_cast16_entry(&l, kX16Addr), quant_plane_kind::cast16);
+    ASSERT_TRUE(lookup_cast16(st, xa, kK, &l));
+    // xb's x16 overlaps xa's range without sharing its start VA
+    store_kind(st, xb, kK, kNtok, make_cast16_entry(&l, kX16Addr + 64), quant_plane_kind::cast16);
+    EXPECT_FALSE(lookup_cast16(st, xa, kK, &l));
+    ASSERT_TRUE(lookup_cast16(st, xb, kK, &l));
+}
+
+TEST(GaudiQuantCache, RangeOverlapsPlanesIncludesCast16) {
+    tensor_ctx        tc;
+    ggml_tensor *     x = tc.make(kK, kNtok, kActAddr);
+    fake_launcher     l;
+    quant_cache_state st;
+    store_kind(st, x, kK, kNtok, make_cast16_entry(&l), quant_plane_kind::cast16);
+    EXPECT_TRUE(st.range_overlaps_planes(x, kK, kNtok, false, kX16Addr + 16, kX16Addr + 32,
+                                         quant_plane_kind::cast16));
+    EXPECT_FALSE(st.range_overlaps_planes(x, kK, kNtok, false, kX16Addr + 0x1000, kX16Addr + 0x2000,
+                                          quant_plane_kind::cast16));
+}
+
+TEST(GaudiQuantCache, ClearAndBumpDropsCast16AndQuant) {
+    tensor_ctx        tc;
+    ggml_tensor *     xa = tc.make(kK, kNtok, kActAddr);
+    ggml_tensor *     xb = tc.make(kK, kNtok, kActAddr + 0x10000);
+    fake_launcher     l;
+    quant_cache_state st;
+    store(st, xa, make_entry(&l));
+    store_kind(st, xb, kK, kNtok, make_cast16_entry(&l), quant_plane_kind::cast16);
+    EXPECT_EQ(st.entry_count(), 2u);
+    const uint64_t e0 = st.epoch();
+    st.clear_and_bump();
+    EXPECT_GT(st.epoch(), e0);
+    EXPECT_FALSE(lookup(st, xa, &l));
+    EXPECT_FALSE(lookup_cast16(st, xb, kK, &l));
+    EXPECT_EQ(st.entry_count(), 0u);
 }

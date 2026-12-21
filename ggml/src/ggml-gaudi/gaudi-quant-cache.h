@@ -39,6 +39,10 @@
 //   * no record is anchored on a buffer/range that was freed (free clears
 //     every record and bumps the epoch).
 //
+// h1421: the same state also carries a 16-bit cast plane (x16) for the dense
+// BF16 decode GEMV. The inner key carries a plane kind so a 16-bit record never
+// aliases a quantized one; the outer key is still the activation tensor.
+//
 // Everything here is state owned by one gaudi_dispatch_state (or the owning
 // launcher for the scratch handout tracker). No environment is read and no
 // file-scope mutable state exists. The header is host-only so
@@ -102,11 +106,16 @@ struct quant_cache_snapshot {
     uint64_t                           epoch      = 0;
 };
 
+// h1421: which plane family an inner record belongs to. A 16-bit cast record
+// never shares an ikey with a quantized one, even on the same activation.
+enum class quant_plane_kind : uint8_t { quant = 0, cast16 = 1 };
+
 struct quant_cache_entry {
     quant_plane          x_q;
     quant_plane          x_d;
     quant_plane          x_s;      // block sums (affine types only)
     quant_plane          x_q_blk;  // packed blk128 activation plane (0 = none)
+    quant_plane          x16;      // h1421: 16-bit cast activation plane
     quant_cache_snapshot snap;
 };
 
@@ -225,13 +234,15 @@ inline quant_plane quant_make_arena_plane(uint64_t va, size_t bytes) {
     return p;
 }
 
-// True when any of the four cached planes overlaps (as a byte range, not just
+// True when any of the five cached planes overlaps (as a byte range, not just
 // an equal start VA) any plane of the other entry.
 inline bool quant_planes_alias(const quant_cache_entry & a, const quant_cache_entry & b) {
-    const quant_byte_range * av[4] = { &a.x_q.range, &a.x_d.range, &a.x_s.range, &a.x_q_blk.range };
-    const quant_byte_range * bv[4] = { &b.x_q.range, &b.x_d.range, &b.x_s.range, &b.x_q_blk.range };
-    for (int i = 0; i < 4; ++i) {
-        for (int j = 0; j < 4; ++j) {
+    const quant_byte_range * av[5] = { &a.x_q.range, &a.x_d.range, &a.x_s.range, &a.x_q_blk.range,
+                                       &a.x16.range };
+    const quant_byte_range * bv[5] = { &b.x_q.range, &b.x_d.range, &b.x_s.range, &b.x_q_blk.range,
+                                       &b.x16.range };
+    for (int i = 0; i < 5; ++i) {
+        for (int j = 0; j < 5; ++j) {
             if (av[i]->overlaps(*bv[j])) {
                 return true;
             }
@@ -240,18 +251,19 @@ inline bool quant_planes_alias(const quant_cache_entry & a, const quant_cache_en
     return false;
 }
 
-// std::hash has no std::tuple specialization: mix (k, n_tok, affine).
+// std::hash has no std::tuple specialization: mix (k, n_tok, affine, kind).
 struct quant_cache_ikey_hash {
-    size_t operator()(const std::tuple<uint32_t, uint32_t, bool> & k) const noexcept {
+    size_t operator()(const std::tuple<uint32_t, uint32_t, bool, quant_plane_kind> & k) const noexcept {
         uint64_t h = ((uint64_t) std::get<0>(k) << 32) | (uint64_t) std::get<1>(k);
         h ^= (uint64_t) std::get<2>(k) + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2);
+        h ^= (uint64_t) std::get<3>(k) + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2);
         return (size_t) h;
     }
 };
 
 class quant_cache_state {
   public:
-    using ikey      = std::tuple<uint32_t, uint32_t, bool>;  // (k, n_tok, affine)
+    using ikey      = std::tuple<uint32_t, uint32_t, bool, quant_plane_kind>;  // (k, n_tok, affine, kind)
     using inner_map = std::unordered_map<ikey, quant_cache_entry, quant_cache_ikey_hash>;
     using outer_map = std::unordered_map<const struct ggml_tensor *, inner_map>;
 
@@ -293,33 +305,32 @@ class quant_cache_state {
     }
 
     bool lookup(const ggml_tensor * x, uint32_t k, uint32_t n_tok, bool affine, uint64_t dev_addr,
-                uint64_t dev_bytes, const launcher * l, quant_cache_entry * out) {
+                uint64_t dev_bytes, const launcher * l, quant_cache_entry * out,
+                quant_plane_kind kind = quant_plane_kind::quant) {
         std::lock_guard<std::mutex> lock(mu_);
         auto ox = cache_.find(x);
         if (ox == cache_.end()) {
             return false;
         }
-        const ikey key{ k, n_tok, affine };
+        const ikey key{ k, n_tok, affine, kind };
         auto       oe = ox->second.find(key);
         if (oe == ox->second.end()) {
             return false;
         }
         quant_cache_entry & e  = oe->second;
-        bool                ok = e.x_q.range.valid() && e.x_d.range.valid() && e.snap.epoch == epoch_;
+        const bool          planes_ok =
+            kind == quant_plane_kind::cast16
+                ? e.x16.range.valid()
+                : e.x_q.range.valid() && e.x_d.range.valid() && (!e.snap.affine || e.x_s.range.valid());
+        bool ok = planes_ok && e.snap.epoch == epoch_;
         if (ok) {
             const quant_cache_snapshot cur =
                 quant_make_snapshot(x, dev_addr, dev_bytes, k, n_tok, affine, epoch_);
             ok = quant_snapshot_matches(e.snap, cur);
         }
         if (ok) {
-            const bool x_s_ok = e.snap.affine ? e.x_s.range.valid() : true;
-            if (!x_s_ok) {
-                ok = false;
-            }
-        }
-        if (ok) {
-            const quant_plane * planes[4] = { &e.x_q, &e.x_d, &e.x_s, &e.x_q_blk };
-            for (int i = 0; i < 4 && ok; ++i) {
+            const quant_plane * planes[5] = { &e.x_q, &e.x_d, &e.x_s, &e.x_q_blk, &e.x16 };
+            for (int i = 0; i < 5 && ok; ++i) {
                 const quant_plane & p = *planes[i];
                 if (p.empty() || !p.scratch_tracked || l == nullptr) {
                     continue;
@@ -347,11 +358,12 @@ class quant_cache_state {
     }
 
     void store(const ggml_tensor * x, uint32_t k, uint32_t n_tok, bool affine, const quant_cache_entry & fresh,
-               uint64_t dev_addr, uint64_t dev_bytes, bool across_splits) {
+               uint64_t dev_addr, uint64_t dev_bytes, bool across_splits,
+               quant_plane_kind kind = quant_plane_kind::quant) {
         std::lock_guard<std::mutex> lock(mu_);
         quant_cache_entry e = fresh;
         e.snap              = quant_make_snapshot(x, dev_addr, dev_bytes, k, n_tok, affine, epoch_);
-        const ikey key{ k, n_tok, affine };
+        const ikey key{ k, n_tok, affine, kind };
 
         if (!across_splits) {
             // Shipped single-entry form: a new activation replaces the record.
@@ -374,7 +386,8 @@ class quant_cache_state {
         }
 
         // Evict any other record whose plane byte range overlaps this one's
-        // (all four planes, including the packed blk128 plane).
+        // (all five planes, including the packed blk128 plane and the x16 cast
+        // plane).
         for (auto ox2 = cache_.begin(); ox2 != cache_.end();) {
             auto & inner = ox2->second;
             for (auto oe = inner.begin(); oe != inner.end();) {
@@ -401,7 +414,18 @@ class quant_cache_state {
         if (ox == cache_.end() || ox->second.empty()) {
             return p;
         }
-        const auto & oe = *ox->second.begin();
+        // h1421: only quantized records carry a quantizer key for the miss
+        // classifier; a cast16 record on the same activation is not one.
+        auto it = ox->second.begin();
+        for (; it != ox->second.end(); ++it) {
+            if (std::get<3>(it->first) == quant_plane_kind::quant) {
+                break;
+            }
+        }
+        if (it == ox->second.end()) {
+            return p;
+        }
+        const auto & oe = *it;
         p.same_tensor   = true;
         p.have_record   = oe.second.x_q.range.valid();
         p.k             = std::get<0>(oe.first);
@@ -430,9 +454,9 @@ class quant_cache_state {
                     hit = true;
                 }
                 if (!hit) {
-                    const quant_byte_range * planes[4] = { &e.x_q.range, &e.x_d.range, &e.x_s.range,
-                                                           &e.x_q_blk.range };
-                    for (int i = 0; i < 4; ++i) {
+                    const quant_byte_range * planes[5] = { &e.x_q.range, &e.x_d.range, &e.x_s.range,
+                                                           &e.x_q_blk.range, &e.x16.range };
+                    for (int i = 0; i < 5; ++i) {
                         if (ev.raw.overlaps(*planes[i]) || ev.dev.overlaps(*planes[i])) {
                             hit = true;
                             break;
@@ -481,9 +505,9 @@ class quant_cache_state {
                     hit = true;
                 }
                 if (!hit) {
-                    const quant_byte_range * planes[4] = { &e.x_q.range, &e.x_d.range, &e.x_s.range,
-                                                           &e.x_q_blk.range };
-                    for (int i = 0; i < 4; ++i) {
+                    const quant_byte_range * planes[5] = { &e.x_q.range, &e.x_d.range, &e.x_s.range,
+                                                           &e.x_q_blk.range, &e.x16.range };
+                    for (int i = 0; i < 5; ++i) {
                         if (raw.overlaps(*planes[i]) || dev.overlaps(*planes[i])) {
                             hit = true;
                             break;
@@ -512,19 +536,20 @@ class quant_cache_state {
     // (activation, quantizer variant)? Used to keep a split-K partials scratch
     // request from aliasing the activation planes it is about to read.
     bool range_overlaps_planes(const ggml_tensor * x, uint32_t k, uint32_t n_tok, bool affine, uint64_t begin,
-                               uint64_t end) const {
+                               uint64_t end, quant_plane_kind kind = quant_plane_kind::quant) const {
         std::lock_guard<std::mutex> lock(mu_);
         auto                        ox = cache_.find(x);
         if (ox == cache_.end()) {
             return false;
         }
-        const auto oe = ox->second.find(ikey{ k, n_tok, affine });
+        const auto oe = ox->second.find(ikey{ k, n_tok, affine, kind });
         if (oe == ox->second.end()) {
             return false;
         }
         const quant_cache_entry & e        = oe->second;
-        const quant_byte_range *  planes[4] = { &e.x_q.range, &e.x_d.range, &e.x_s.range, &e.x_q_blk.range };
-        for (int i = 0; i < 4; ++i) {
+        const quant_byte_range *  planes[5] = { &e.x_q.range, &e.x_d.range, &e.x_s.range, &e.x_q_blk.range,
+                                                &e.x16.range };
+        for (int i = 0; i < 5; ++i) {
             if (planes[i]->overlaps(begin, end)) {
                 return true;
             }
