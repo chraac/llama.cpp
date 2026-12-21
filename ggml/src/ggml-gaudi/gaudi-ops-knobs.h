@@ -173,10 +173,8 @@ class ops_knobs {
     // h1422: the dense BF16 decode GEMV body selector (GGML_GAUDI_BF16_GEMV_BODY):
     // "auto" (default; the shape gate in gaudi-bf16-gemv-gate.h picks from
     // (k, n)) | "bf16a" (force the shipped body; the A/B control) | "bf16a_r2" |
-    // "bf16a_r4" | "bf16a_r6" (force), plus the registered guarded/K-unroll
-    // probe bodies "bf16a_r2g" | "bf16a_r4g" | "bf16a_k2". Parsed once in the
-    // constructor; unknown text warns once and falls back to auto. No dispatch
-    // path reads the environment.
+    // "bf16a_r6" (force). Parsed once in the constructor; unknown text warns
+    // once and falls back to auto. No dispatch path reads the environment.
     const char * bf16_gemv_kernel(uint32_t k, uint32_t n) const {
         return bf16_gemv_auto_ ? bf16_gemv_gate(k, n).kernel : bf16_gemv_kernel_;
     }
@@ -422,9 +420,8 @@ class ops_knobs {
         bf16_cast_cache_ = set_nonzero("GGML_GAUDI_BF16_CAST_CACHE");
         // h1422: dense BF16 decode GEMV body selector. Unset/empty/"auto" is
         // the shape gate (gaudi-bf16-gemv-gate.h); the named force values
-        // bypass it (bf16a is the A/B control); the r2g/r4g/k2 probe bodies
-        // stay forceable. Unknown text warns once at parse and falls back to
-        // auto.
+        // bypass it (bf16a is the A/B control). Unknown text warns once at
+        // parse and falls back to auto.
         {
             const char * v = str("GGML_GAUDI_BF16_GEMV_BODY");
             bf16_gemv_auto_   = true;
@@ -438,26 +435,10 @@ class ops_knobs {
                 bf16_gemv_auto_   = false;
                 bf16_gemv_kernel_ = "ggml_gemv_bf16a_r2";
                 bf16_gemv_rows_   = 2u;
-            } else if (std::strcmp(v, "bf16a_r4") == 0) {
-                bf16_gemv_auto_   = false;
-                bf16_gemv_kernel_ = "ggml_gemv_bf16a_r4";
-                bf16_gemv_rows_   = 4u;
             } else if (std::strcmp(v, "bf16a_r6") == 0) {
                 bf16_gemv_auto_   = false;
                 bf16_gemv_kernel_ = "ggml_gemv_bf16a_r6";
                 bf16_gemv_rows_   = 6u;
-            } else if (std::strcmp(v, "bf16a_r2g") == 0) {
-                bf16_gemv_auto_   = false;
-                bf16_gemv_kernel_ = "ggml_gemv_bf16a_r2g";
-                bf16_gemv_rows_   = 2u;
-            } else if (std::strcmp(v, "bf16a_r4g") == 0) {
-                bf16_gemv_auto_   = false;
-                bf16_gemv_kernel_ = "ggml_gemv_bf16a_r4g";
-                bf16_gemv_rows_   = 4u;
-            } else if (std::strcmp(v, "bf16a_k2") == 0) {
-                bf16_gemv_auto_   = false;
-                bf16_gemv_kernel_ = "ggml_gemv_bf16a_k2";
-                bf16_gemv_rows_   = 1u;
             } else {
                 GGML_LOG_WARN("ggml-gaudi: unknown GGML_GAUDI_BF16_GEMV_BODY='%s'; using auto\n", v);
             }

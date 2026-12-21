@@ -1,5 +1,5 @@
 // gemv_bf16a_r2_gaudi2.c — h1422: the shipped gemv_bf16a body at TWO output
-// rows per work item.
+// rows per work item, branch-free on a full item.
 //
 // dst[row] = sum_k x[k] * w[k, row]
 //   x : {K, 1} bf16 activation
@@ -22,14 +22,20 @@
 // from get_index_space_size() (its extent IS N rows); this body cannot, so N
 // is read from the output descriptor's dim 0 -- get_dim_size(output, 0), the
 // store's own bound (same get_dim_size form the baseline uses for K; weight
-// dim 1 agrees while the index space is halved). An item's second row past N
-// is skipped on both the weight load and the store; the first row of every
-// in-range item is always < N.
+// dim 1 agrees while the index space is halved).
+//
+// HOT LOOP: a full item (row0 + 2 <= N -- every item except possibly the last)
+// runs the K loop with NO per-row guards: one activation load, two weight
+// loads, two MACs per 128-k step, then two unguarded stores. Only a partial
+// tail item (row0 < N < row0 + 2) takes the guarded loop, which skips the
+// out-of-range row on both the weight load and the store (no out-of-range
+// store).
 //
 // Tail when K % 128 != 0: OOB lanes clamp to the descriptor pad value (0) on
 // load, so the last iteration contributes 0 * 0 (as the shipped body).
 //
-// Probe body: lives under kernels/tests/, own ELF, loaded by name.
+// Shipped rows-per-item body: own ELF, selected by GGML_GAUDI_BF16_GEMV_BODY
+// / the shape gate.
 
 #include "sync_gaudi2.h"
 
@@ -47,40 +53,72 @@ void main(tensor activation, tensor weight, tensor output, tensor mailbox, tenso
     for (int item = start[0]; item < end[0]; ++item)
     {
         const int row0 = item * R;
-        float128 acc0 = {0};
-        float128 acc1 = {0};
 
-        for (int k = 0; k < K; k += 128)
+        if (row0 + R <= N)
         {
-            const int5 ac = {k, 0, 0, 0, 0};
-            const bfloat128 a = v_bf16_ld_tnsr_b(ac, activation);
+            // full item: branch-free k loop, both rows unguarded
+            float128 acc0 = {0};
+            float128 acc1 = {0};
 
-            if (row0 < N)
+            for (int k = 0; k < K; k += 128)
             {
+                const int5 ac = {k, 0, 0, 0, 0};
+                const bfloat128 a = v_bf16_ld_tnsr_b(ac, activation);
+
                 const int5 wc0 = {k, row0, 0, 0, 0};
                 const bfloat128 w0 = v_bf16_ld_tnsr_b(wc0, weight);
                 acc0 = v_bf16_mac_acc32_b(a, w0, acc0);
-            }
-            if (row0 + 1 < N)
-            {
+
                 const int5 wc1 = {k, row0 + 1, 0, 0, 0};
                 const bfloat128 w1 = v_bf16_ld_tnsr_b(wc1, weight);
                 acc1 = v_bf16_mac_acc32_b(a, w1, acc1);
             }
-        }
 
-        // 128 f32 lanes -> 64, then the one cross-lane reduce per row
-        if (row0 < N)
-        {
+            // 128 f32 lanes -> 64, then the one cross-lane reduce per row
             const int5 oc0 = {row0, 0, 0, 0, 0};
             v_f32_st_tnsr_partial(oc0, output,
                                   v_f32_reduce_add(v_f32_add_b(acc0.v1, acc0.v2)), 0, 0);
-        }
-        if (row0 + 1 < N)
-        {
             const int5 oc1 = {row0 + 1, 0, 0, 0, 0};
             v_f32_st_tnsr_partial(oc1, output,
                                   v_f32_reduce_add(v_f32_add_b(acc1.v1, acc1.v2)), 0, 0);
+        }
+        else
+        {
+            // partial tail item: per-row guards on load and store
+            float128 acc0 = {0};
+            float128 acc1 = {0};
+
+            for (int k = 0; k < K; k += 128)
+            {
+                const int5 ac = {k, 0, 0, 0, 0};
+                const bfloat128 a = v_bf16_ld_tnsr_b(ac, activation);
+
+                if (row0 < N)
+                {
+                    const int5 wc0 = {k, row0, 0, 0, 0};
+                    const bfloat128 w0 = v_bf16_ld_tnsr_b(wc0, weight);
+                    acc0 = v_bf16_mac_acc32_b(a, w0, acc0);
+                }
+                if (row0 + 1 < N)
+                {
+                    const int5 wc1 = {k, row0 + 1, 0, 0, 0};
+                    const bfloat128 w1 = v_bf16_ld_tnsr_b(wc1, weight);
+                    acc1 = v_bf16_mac_acc32_b(a, w1, acc1);
+                }
+            }
+
+            if (row0 < N)
+            {
+                const int5 oc0 = {row0, 0, 0, 0, 0};
+                v_f32_st_tnsr_partial(oc0, output,
+                                      v_f32_reduce_add(v_f32_add_b(acc0.v1, acc0.v2)), 0, 0);
+            }
+            if (row0 + 1 < N)
+            {
+                const int5 oc1 = {row0 + 1, 0, 0, 0, 0};
+                v_f32_st_tnsr_partial(oc1, output,
+                                      v_f32_reduce_add(v_f32_add_b(acc1.v1, acc1.v2)), 0, 0);
+            }
         }
     }
 

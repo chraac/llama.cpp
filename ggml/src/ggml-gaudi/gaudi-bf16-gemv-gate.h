@@ -7,9 +7,9 @@
 // baseline -> chosen), not off the load model:
 //
 //   shape       rule            cell evidence (p16)
-//   8192x4      n < 32  bf16a   26.4; r4 25.8 tie, r2 26.6, r6 29.0 (+9.8 %)
-//   256x8192    k <=256 r2      53.4 -> 46.5 (-12.9 %); r4 76.9, r6 60.7 lose
-//   512x2048    k <=512 bf16a   38.0; r2 52.9, r4 41.2, r6 39.1 all lose
+//   8192x4      n < 32  bf16a   26.4; r2 26.6, r6 29.0 (+9.8 %)
+//   256x8192    k <=256 r2      53.4 -> 46.5 (-12.9 %); r6 60.7 loses
+//   512x2048    k <=512 bf16a   38.0; r2 52.9, r6 39.1 both lose
 //   default              r6     2048x32   31.4 -> 25.7
 //                               2048x128  32.9 -> 28.9
 //                               2048x512  41.3 -> 33.2
@@ -21,8 +21,8 @@
 //
 // Unmeasured shapes take the conservative arm of the nearest measured axis:
 // n < 32 and k <= 512 keep the shipped bf16a body; everything else is r6.
-// The knob's explicit force values (bf16a / bf16a_r2 / bf16a_r4 / bf16a_r6,
-// plus the registered r2g/r4g/k2 probe bodies) bypass this gate.
+// The knob's explicit force values (bf16a / bf16a_r2 / bf16a_r6) bypass this
+// gate.
 
 #include <cstdint>
 

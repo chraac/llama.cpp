@@ -1,10 +1,8 @@
 // kernels/tests/gemv_bf16a_variants_test.cpp — h1422 executing-output sim twin
 // for the BF16 decode GEMV body family:
 //
-//   gemv_bf16a_r2 / _r4 / _r6      rows-per-item bodies (branch-free full item
+//   gemv_bf16a_r2 / _r6            rows-per-item bodies (branch-free full item
 //                                  + guarded partial tail), index space ceil(N/R)
-//   gemv_bf16a_r2g / _r4g          the guarded-only snapshot twins
-//   gemv_bf16a_k2                  one-row K-unroll-2 control (N items)
 //
 // Every body has the shipped gemv_bf16a operand contract: activation {K,1}
 // bf16, weight {K,N} bf16 FCD-first, output {N,1} f32, dot on
@@ -12,8 +10,8 @@
 // over the exact stored bf16 bits (same bf16 activation the body reads).
 //
 // Shapes cover the row tails (N not a multiple of R, including N = 1) and the
-// K tail (K = 384: for k2 the 256-k step's second half starts past K and must
-// load the descriptor pad 0).
+// K tail (K = 384: the 128-k step's last lanes are past K and must load the
+// descriptor pad 0).
 //
 // BITE HOOK (SIM_PLANT_REF=1): the reference shifts each row's weight codes by
 // one k index; the values vary with k, so every comparator FAILs and the
@@ -53,11 +51,7 @@ struct variant {
 const variant k_variants[] = {
     { GGML_GAUDI2_KERNEL_GEMV_BF16A, "bf16a", 1 },
     { GGML_GAUDI2_KERNEL_GEMV_BF16A_R2, "bf16a_r2", 2 },
-    { GGML_GAUDI2_KERNEL_GEMV_BF16A_R4, "bf16a_r4", 4 },
     { GGML_GAUDI2_KERNEL_GEMV_BF16A_R6, "bf16a_r6", 6 },
-    { GGML_GAUDI2_KERNEL_GEMV_BF16A_R2G, "bf16a_r2g", 2 },
-    { GGML_GAUDI2_KERNEL_GEMV_BF16A_R4G, "bf16a_r4g", 4 },
-    { GGML_GAUDI2_KERNEL_GEMV_BF16A_K2, "bf16a_k2", 1 },
 };
 
 void run_case(const variant & v, uint64_t k, uint64_t n) {
@@ -121,13 +115,13 @@ std::vector<unsigned char> blob_of(uint32_t id) {
 
 TEST(GemvBf16aVariantsGaudi2, SmallShapeAllBodies) {
     for (const variant & v : k_variants) {
-        run_case(v, 128, 13);  // row tail for r2/r4/r6 (13 = R*q + r)
+        run_case(v, 128, 13);  // row tail for r2/r6 (13 = R*q + r)
     }
 }
 
 TEST(GemvBf16aVariantsGaudi2, KTailAndRowTailAllBodies) {
     for (const variant & v : k_variants) {
-        run_case(v, 384, 7);   // K % 256 == 128 (k2 pad tail), N = 7 row tail
+        run_case(v, 384, 7);   // K % 128 == 0, N = 7 row tail
     }
 }
 

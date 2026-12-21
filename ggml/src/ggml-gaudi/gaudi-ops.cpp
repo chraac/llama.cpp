@@ -3033,7 +3033,7 @@ bool desc_gemv_wide_act(ggml::gaudi::launcher & l,
                         uint32_t                tpc_offset    = 0,
                         uint32_t                parts_cap     = 0,
                         uint32_t                rows_per_item = 1) {
-    // h1422: the rows-per-item bodies (r2/r4/r6/r2g/r4g) own ceil(N/R) items;
+    // h1422: the rows-per-item bodies (r2/r6) own ceil(N/R) items;
     // the one-row bodies (bf16a/f16a/k2) keep N items (rows_per_item == 1).
     const uint32_t items = rows_per_item <= 1 ? n : (n + rows_per_item - 1) / rows_per_item;
     auto d  = ggml::gaudi::gaudi_build(l, kernel, { items },
@@ -6272,7 +6272,7 @@ static bool gaudi_compute_mul_mat(ggml::gaudi::launcher &             l,
                 // h1422: the dense BF16 decode GEMV body is selected by name
                 // (GGML_GAUDI_BF16_GEMV_BODY, read once in ops_knobs; auto --
                 // the default -- resolves via the pure shape gate); the r2/r4/
-                // r6/r2g/r4g bodies launch ceil(N/R) items. f16 weights keep the
+                // r6/r2 bodies launch ceil(N/R) items. f16 weights keep the
                 // shipped f16a body.
                 const uint32_t kn   = (uint32_t) k;
                 const uint32_t nn   = (uint32_t) n;

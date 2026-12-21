@@ -26,8 +26,7 @@
 // synthetic MUL_MAT: weight {K,N} BF16 (FCD-first), activation {K,1} F32, dst
 // {N,1} F32 (n_tok == 1). The wide-activation dispatch casts the activation to
 // bf16 and launches the body named by GGML_GAUDI_BF16_GEMV_BODY:
-//   bf16a (default) | bf16a_r2 | bf16a_r4 | bf16a_r6 | bf16a_r2g | bf16a_r4g |
-//   bf16a_k2
+//   bf16a | bf16a_r2 | bf16a_r6
 // One (body, GGML_GAUDI_TPC_PARTS) arm per process: both are read once at
 // backend init, so the card runner invokes this binary once per arm with the
 // env set (7 bodies x 3 part counts). Within one process it sweeps all seven
@@ -102,11 +101,7 @@ struct arm {
 const arm k_arms[] = {
     { "bf16a", "ggml_gemv_bf16a" },
     { "bf16a_r2", "ggml_gemv_bf16a_r2" },
-    { "bf16a_r4", "ggml_gemv_bf16a_r4" },
     { "bf16a_r6", "ggml_gemv_bf16a_r6" },
-    { "bf16a_r2g", "ggml_gemv_bf16a_r2g" },
-    { "bf16a_r4g", "ggml_gemv_bf16a_r4g" },
-    { "bf16a_k2", "ggml_gemv_bf16a_k2" },
 };
 
 struct shape {

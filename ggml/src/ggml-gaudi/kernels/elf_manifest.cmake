@@ -62,8 +62,8 @@ set(ELF_MANIFEST_ROWS
     "cast_f16_to_f32|1|1|generic|h1213_glue_registration|74|ggml_cast_f16_to_f32|instantiate_cast|i|1"
     # h1422 Job 2: the unrolled cast bodies (own ELFs, GGML_GAUDI_CAST_BODY=unroll;
     # registration bite in h1213_glue_registration_test.cpp).
-    "cast_f16_to_f32_u4|1|1|generic|h1213_glue_registration|106|ggml_cast_f16_to_f32_u4|instantiate_cast|i|1"
-    "cast_f32_to_bf16_u2|1|1|generic|h1213_glue_registration|107|ggml_cast_f32_to_bf16_u2|instantiate_cast|i|1"
+    "cast_f16_to_f32_u4|1|1|generic|h1213_glue_registration|102|ggml_cast_f16_to_f32_u4|instantiate_cast|i|1"
+    "cast_f32_to_bf16_u2|1|1|generic|h1213_glue_registration|103|ggml_cast_f32_to_bf16_u2|instantiate_cast|i|1"
     # h1372 candidate C1: the fused pass closer — one TPC launch that spins on
     # every queue's last published word, then stores the pass sequence into the
     # host-mapped completion page (its own ELF, selected by
@@ -129,17 +129,11 @@ set(ELF_MANIFEST_ROWS
     # h1260: the 16-bit-ACTIVATION wide GEMV bodies are shipped GEMV bodies
     # (f16/bf16 weights); glue + an executing output test.
     "gemv_bf16a|1|1|generic|gemv_bf16a|89|ggml_gemv_bf16a|instantiate_gemv|i|1"
-    # h1422: the BF16 decode GEMV body family (own ELFs, selected by
+    # h1422: the BF16 decode GEMV rows-per-item bodies (own ELFs, selected by
     # GGML_GAUDI_BF16_GEMV_BODY; sim twin tests/gemv_bf16a_variants_test.cpp).
-    # r2/r4/r6 own ceil(N/R) items; r2g/r4g are the guarded-only snapshots;
-    # k2 is the one-row K-unroll-2 control. gemv_bf16a_r8 is NOT registered:
-    # it spills 2560 B to VLM (20 instructions) and fails the VLM gate.
-    "gemv_bf16a_k2|1|1|generic|gemv_bf16a_variants|105|ggml_gemv_bf16a_k2|instantiate_gemv|i|1"
+    # r2/r6 own ceil(N/R) items and live under kernels/.
     "gemv_bf16a_r2|1|1|generic|gemv_bf16a_variants|100|ggml_gemv_bf16a_r2|instantiate_gemv|i|1"
-    "gemv_bf16a_r2g|1|1|generic|gemv_bf16a_variants|103|ggml_gemv_bf16a_r2g|instantiate_gemv|i|1"
-    "gemv_bf16a_r4|1|1|generic|gemv_bf16a_variants|101|ggml_gemv_bf16a_r4|instantiate_gemv|i|1"
-    "gemv_bf16a_r4g|1|1|generic|gemv_bf16a_variants|104|ggml_gemv_bf16a_r4g|instantiate_gemv|i|1"
-    "gemv_bf16a_r6|1|1|generic|gemv_bf16a_variants|102|ggml_gemv_bf16a_r6|instantiate_gemv|i|1"
+    "gemv_bf16a_r6|1|1|generic|gemv_bf16a_variants|101|ggml_gemv_bf16a_r6|instantiate_gemv|i|1"
     "gemv_f16|1|1|generic|gemv_f16|63|ggml_gemv_f16|instantiate_gemv|i|1"
     "gemv_f16a|1|1|generic|gemv_f16a|90|ggml_gemv_f16a|instantiate_gemv|i|1"
     "gemv_f32|1|1|generic|gemv_f32|1|ggml_gemv_f32_gaudi2|instantiate_gemv|i|0"

@@ -996,7 +996,7 @@ TEST(knobs, bf16_gemv_body_auto_gate_and_force) {
     // Every measured dense decode shape (Item 2 + Item 3a cells, p16).
     const row measured[] = {
         { 2048, 8192, "ggml_gemv_bf16a_r6", 6 },  // r6 77.7 vs 225.3
-        { 256, 8192, "ggml_gemv_bf16a_r2", 2 },   // r2 46.5 vs 53.4 (r4/r6 lose)
+        { 256, 8192, "ggml_gemv_bf16a_r2", 2 },   // r2 46.5 vs 53.4 (r6 loses)
         { 2048, 512, "ggml_gemv_bf16a_r6", 6 },   // r6 33.2 vs 41.3
         { 2048, 4096, "ggml_gemv_bf16a_r6", 6 },  // r6 54.4 vs 128.0
         { 4096, 2048, "ggml_gemv_bf16a_r6", 6 },  // r6 48.9 vs 86.8
@@ -1004,7 +1004,7 @@ TEST(knobs, bf16_gemv_body_auto_gate_and_force) {
         { 8192, 4, "ggml_gemv_bf16a", 1 },        // 4-row control stays shipped
         { 2048, 32, "ggml_gemv_bf16a_r6", 6 },    // r6 25.7 vs 31.4
         { 2048, 128, "ggml_gemv_bf16a_r6", 6 },   // r6 28.9 vs 32.9
-        { 512, 2048, "ggml_gemv_bf16a", 1 },      // r2/r4/r6 all lose
+        { 512, 2048, "ggml_gemv_bf16a", 1 },      // r2/r6 both lose
         { 2048, 2048, "ggml_gemv_bf16a_r6", 6 },  // r6 43.2 vs 78.9
     };
     for (const row & r : measured) {
@@ -1039,23 +1039,9 @@ TEST(knobs, bf16_gemv_body_auto_gate_and_force) {
     env_writer::setenv("GGML_GAUDI_BF16_GEMV_BODY", "bf16a_r2", 1);
     EXPECT_STREQ(ops_knobs::instance().bf16_gemv_kernel(2048, 8192), "ggml_gemv_bf16a_r2");
     EXPECT_EQ(ops_knobs::instance().bf16_gemv_rows(2048, 8192), 2u);
-    env_writer::setenv("GGML_GAUDI_BF16_GEMV_BODY", "bf16a_r4", 1);
-    EXPECT_STREQ(ops_knobs::instance().bf16_gemv_kernel(512, 2048), "ggml_gemv_bf16a_r4");
-    EXPECT_EQ(ops_knobs::instance().bf16_gemv_rows(512, 2048), 4u);
     env_writer::setenv("GGML_GAUDI_BF16_GEMV_BODY", "bf16a_r6", 1);
     EXPECT_STREQ(ops_knobs::instance().bf16_gemv_kernel(8192, 4), "ggml_gemv_bf16a_r6");
     EXPECT_EQ(ops_knobs::instance().bf16_gemv_rows(8192, 4), 6u);
-
-    // The registered probe bodies stay forceable.
-    env_writer::setenv("GGML_GAUDI_BF16_GEMV_BODY", "bf16a_r2g", 1);
-    EXPECT_STREQ(ops_knobs::instance().bf16_gemv_kernel(2048, 8192), "ggml_gemv_bf16a_r2g");
-    EXPECT_EQ(ops_knobs::instance().bf16_gemv_rows(2048, 8192), 2u);
-    env_writer::setenv("GGML_GAUDI_BF16_GEMV_BODY", "bf16a_r4g", 1);
-    EXPECT_STREQ(ops_knobs::instance().bf16_gemv_kernel(2048, 8192), "ggml_gemv_bf16a_r4g");
-    EXPECT_EQ(ops_knobs::instance().bf16_gemv_rows(2048, 8192), 4u);
-    env_writer::setenv("GGML_GAUDI_BF16_GEMV_BODY", "bf16a_k2", 1);
-    EXPECT_STREQ(ops_knobs::instance().bf16_gemv_kernel(2048, 8192), "ggml_gemv_bf16a_k2");
-    EXPECT_EQ(ops_knobs::instance().bf16_gemv_rows(2048, 8192), 1u);
 
     // Unknown text falls back to auto (the default).
     env_writer::setenv("GGML_GAUDI_BF16_GEMV_BODY", "bogus_body", 1);
