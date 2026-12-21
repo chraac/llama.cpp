@@ -2610,7 +2610,13 @@ struct ggml_backend_gaudi_device_impl {
             const struct ggml_tensor * k = op->src[1];
             const struct ggml_tensor * v = op->src[2];
             const struct ggml_tensor * m = op->src[3];
-            if (q == nullptr || k == nullptr || v == nullptr || m == nullptr || op->src[4] != nullptr) {
+            // src[5] is the K/V row list of ggml_flash_attn_ext_rows. The dense
+            // body walks every cache row and never reads the list, and the
+            // shape checks below compare the mask against the cache row count,
+            // so a list whose length happens to equal n_kv would be claimed
+            // here and answered with the wrong rows. Refuse it by name.
+            if (q == nullptr || k == nullptr || v == nullptr || m == nullptr ||
+                op->src[4] != nullptr || op->src[5] != nullptr) {
                 return rej(__LINE__);
             }
             if (op->type != GGML_TYPE_F32 || q->type != GGML_TYPE_F32 ||
