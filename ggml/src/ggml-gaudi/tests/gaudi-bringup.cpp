@@ -48,6 +48,9 @@
 #include "../gaudi-sched-arc.h"
 
 #include "ggml.h"  // fp16 helpers for the q8_perf fixture
+#include "ggml-alloc.h"  // h1417: the model-free MUL_MAT_ID rung allocates on the device buft
+#include "ggml-backend.h"
+#include "ggml-gaudi.h"  // h1417: ggml_backend_gaudi_init (drives the shipped claim)
 #include "ggml-quants.h"  // h1363: dequantize_row_q4_0 CPU reference
 
 #include "../gaudi-cb.h"
@@ -43426,6 +43429,199 @@ int rung_gemv_f8() {
     return 0;
 }
 
+// h1417 (FP8 #1) -- model-free exercise of the hoisted F8 MoE MUL_MAT_ID path.
+//
+// Drives the SHIPPED backend (ggml_backend_gaudi_init -> graph_compute) on a
+// synthetic GGML_OP_MUL_MAT_ID with an F8_E4M3 expert weight, n_tok == 1 and
+// b_rows == 1: one activation row, n_used = 8 distinct experts (8 chunks),
+// dynamic amax (scale_b absent) and a per-expert scalar weight scale. The
+// battery cannot reach the hoist (no test-backend-ops F8 cell has n_tok == 1),
+// so this rung is the model-free carrier for GGML_GAUDI_FP8_MOE_HOIST=1.
+//
+// Why the result proves the MME saw the finished cast: the activation is 0 or
+// 240.0 (the fp8_143 max code) so the dynamic amax is 240 and x_scale is
+// exactly 1; the weights are 0 or 1.0 (both exact fp8 codes with e < 15, so
+// rule-A row_mult is 1) and sparse enough that every C element is a multiple
+// of 240 exactly representable in bf16; the epilogue weight scales are powers
+// of two. The device output must therefore equal the integer CPU reference
+// exactly. The activation pattern changes every iteration, so a record whose
+// MME read the one shared fp8 plane before the cast landed would consume the
+// previous iteration's plane (or zeros/NaN on the first) and mismatch. 40
+// iterations; any mismatch or NaN fails the rung.
+//
+// Card run:
+//   LD_LIBRARY_PATH=/mnt/build_gaudi GGML_GAUDI_LAUNCH=hlthunk \
+//   GGML_GAUDI_KERNEL_PATH=/mnt/build_gaudi/kernels \
+//   GGML_GAUDI_REQUIRE_DEVICE=1 GGML_GAUDI_PASS_CACHE=1 \
+//   GGML_GAUDI_FP8_MOE_HOIST=1 ./gaudi-bringup fp8_moe_hoist
+// Add GGML_GAUDI_CLAIM_TRACE=1 to see one "fp8 MOE HOIST" line per record;
+// all records must print the same shared A address.
+static int rung_fp8_moe_hoist() {
+    constexpr uint32_t N = 512, K = 2048, n_experts = 16, n_used = 8;
+    constexpr int      kIters = 40;
+    const char * hoist = getenv("GGML_GAUDI_FP8_MOE_HOIST");
+    printf("[MOE HOIST] F8_E4M3 MUL_MAT_ID n_tok=1 b_rows=1 n_used=%u n_experts=%u N=%u K=%u iters=%d "
+           "GGML_GAUDI_FP8_MOE_HOIST=%s\n",
+           n_used, n_experts, N, K, kIters, hoist != nullptr ? hoist : "(unset)");
+    const char * fp8_env = getenv("GGML_GAUDI_FP8");
+    if (fp8_env != nullptr && strcmp(fp8_env, "0") == 0) {
+        printf("[MOE HOIST FAIL] GGML_GAUDI_FP8=0 disables the FP8 claim\n");
+        return 1;
+    }
+    ggml_backend_t backend = ggml_backend_gaudi_init(0);
+    if (backend == nullptr) {
+        printf("[MOE HOIST FAIL] no gaudi device 0 (card-only; the stub has no real launcher)\n");
+        return 1;
+    }
+    ggml_backend_dev_t         dev  = ggml_backend_get_device(backend);
+    ggml_backend_buffer_type_t buft = dev != nullptr ? ggml_backend_dev_buffer_type(dev) : nullptr;
+    if (buft == nullptr) {
+        printf("[MOE HOIST FAIL] no device buffer type\n");
+        ggml_backend_free(backend);
+        return 1;
+    }
+    struct ggml_init_params ip = {
+        /*.mem_size   =*/ ggml_tensor_overhead() * 16 + ggml_graph_overhead(),
+        /*.mem_buffer =*/ nullptr,
+        /*.no_alloc   =*/ true,
+    };
+    ggml_context * ctx = ggml_init(ip);
+    if (ctx == nullptr) {
+        printf("[MOE HOIST FAIL] ggml_init failed\n");
+        ggml_backend_free(backend);
+        return 1;
+    }
+    ggml_tensor * as  = ggml_new_tensor_3d(ctx, GGML_TYPE_F8_E4M3, (int64_t) K, (int64_t) N, (int64_t) n_experts);
+    ggml_tensor * b   = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, (int64_t) K, 1, 1);
+    ggml_tensor * ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, (int64_t) n_used, 1);
+    ggml_tensor * sa  = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, (int64_t) n_experts);
+    ggml_set_name(as, "as");
+    ggml_set_name(b, "b");
+    ggml_set_name(ids, "ids");
+    ggml_set_name(sa, "sa");
+    ggml_tensor * out = ggml_mul_mat_id_ext(ctx, as, b, ids, sa, nullptr);
+    int           rc  = 1;
+    if (out == nullptr || out->type != GGML_TYPE_F32 || out->ne[0] != (int64_t) N ||
+        out->ne[1] != (int64_t) n_used || out->ne[2] != 1) {
+        printf("[MOE HOIST FAIL] op shape/meta wrong\n");
+        ggml_free(ctx);
+        ggml_backend_free(backend);
+        return 1;
+    }
+    ggml_set_name(out, "out");
+    ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors_from_buft(ctx, buft);
+    if (buf == nullptr) {
+        printf("[MOE HOIST FAIL] device tensor allocation failed\n");
+        ggml_free(ctx);
+        ggml_backend_free(backend);
+        return 1;
+    }
+    // Weight: 1.0 (fp8 code 0x38, e = 7 < 15: no rule-A remap, row_mult 1)
+    // at sparse positions, 0 elsewhere. Expert e / row n / k: code 1 where
+    // (k + 37n + 11e) % 509 == 0 (~4 nonzero per row).
+    const uint8_t        w_one = mme_fp8::encode_fp8_143(1.0f);
+    std::vector<uint8_t> w((size_t) K * N * n_experts, 0);
+    for (uint32_t e = 0; e < n_experts; e++) {
+        for (uint32_t row = 0; row < N; row++) {
+            for (uint32_t k = 0; k < K; k++) {
+                if (((k + 37u * row + 11u * e) % 509u) == 0u) {
+                    w[((size_t) e * N + row) * K + k] = w_one;
+                }
+            }
+        }
+    }
+    // Per-expert scalar weight scales: powers of two (exact products).
+    std::vector<float> ws(n_experts);
+    for (uint32_t e = 0; e < n_experts; e++) {
+        ws[e] = (e % 3u == 0u) ? 2.0f : (e % 3u == 1u) ? 1.0f : 0.5f;
+    }
+    // Distinct active experts (the ids grouping buckets are single-column).
+    const std::vector<int32_t> idv = { 2, 3, 11, 0, 7, 15, 5, 9 };
+    if (idv.size() != n_used) {
+        printf("[MOE HOIST FAIL] fixture ids size mismatch\n");
+        ggml_backend_buffer_free(buf);
+        ggml_free(ctx);
+        ggml_backend_free(backend);
+        return 1;
+    }
+    ggml_backend_tensor_set(as, w.data(), 0, w.size());
+    ggml_backend_tensor_set(sa, ws.data(), 0, ws.size() * sizeof(float));
+    ggml_backend_tensor_set(ids, idv.data(), 0, idv.size() * sizeof(int32_t));
+    struct ggml_cgraph * gf = ggml_new_graph(ctx);
+    ggml_build_forward_expand(gf, out);
+    std::vector<float> x((size_t) K);
+    std::vector<float> got((size_t) N * n_used);
+    const float        act_hi = 240.0f;
+    long long          mismatches = 0;
+    long long          nonfinite  = 0;
+    int                bad_iters  = 0;
+    for (int it = 0; it < kIters; it++) {
+        // Activation: 0 or 240 at ~3/127 of the positions; the pattern moves
+        // every iteration so a stale shared plane from iteration it-1 differs.
+        bool any = false;
+        for (uint32_t k = 0; k < K; k++) {
+            const bool hi = ((k * 5u + (uint32_t) it * 13u + 1u) % 127u) < 3u;
+            x[k]          = hi ? act_hi : 0.0f;
+            any           = any || hi;
+        }
+        if (!any) {
+            x[0] = act_hi;
+        }
+        ggml_backend_tensor_set(b, x.data(), 0, x.size() * sizeof(float));
+        const enum ggml_status st = ggml_backend_graph_compute(backend, gf);
+        if (st != GGML_STATUS_SUCCESS) {
+            printf("[MOE HOIST FAIL] graph_compute iteration %d status %d\n", it, (int) st);
+            bad_iters++;
+            break;
+        }
+        ggml_backend_tensor_get(out, got.data(), 0, got.size() * sizeof(float));
+        // Exact CPU reference: out[row, slot] = ws[ids[slot]] * sum_k w_e[row,k] * x[k].
+        long long it_bad = 0;
+        for (uint32_t slot = 0; slot < n_used; slot++) {
+            const uint32_t e = (uint32_t) idv[slot];
+            for (uint32_t row = 0; row < N; row++) {
+                const uint8_t * wrow = w.data() + ((size_t) e * N + row) * K;
+                double          acc  = 0.0;
+                for (uint32_t k = 0; k < K; k++) {
+                    if (x[k] != 0.0f && wrow[k] != 0u) {
+                        acc += (double) x[k];  // weight decode is exactly 1.0
+                    }
+                }
+                const float want = (float) (acc * (double) ws[e]);
+                const float g    = got[(size_t) slot * N + row];
+                if (!std::isfinite(g)) {
+                    nonfinite++;
+                    continue;
+                }
+                if (g != want) {
+                    if (it_bad < 2 && mismatches < 8) {
+                        printf("[MOE HOIST BAD] it=%d slot=%u expert=%u row=%u: got %.9g want %.9g\n", it,
+                               slot, e, row, (double) g, (double) want);
+                    }
+                    it_bad++;
+                }
+            }
+        }
+        mismatches += it_bad;
+        if (it_bad != 0 || nonfinite != 0) {
+            bad_iters++;
+        }
+    }
+    printf("[MOE HOIST CHECK] iters=%d compared=%llu mismatches=%lld nonfinite=%lld bad_iters=%d\n", kIters,
+           (unsigned long long) (kIters * N * n_used), mismatches, nonfinite, bad_iters);
+    if (bad_iters == 0 && mismatches == 0 && nonfinite == 0) {
+        printf("[MOE HOIST PASS] exact match on all %d iterations (hoist=%s)\n", kIters,
+               hoist != nullptr && hoist[0] != '\0' && strcmp(hoist, "0") != 0 ? "on" : "off");
+        rc = 0;
+    } else {
+        printf("[MOE HOIST FAIL] mismatches=%lld nonfinite=%lld bad_iters=%d\n", mismatches, nonfinite, bad_iters);
+    }
+    ggml_backend_buffer_free(buf);
+    ggml_free(ctx);
+    ggml_backend_free(backend);
+    return rc;
+}
+
 int main(int argc, char ** argv) {
     // card triage: the driver SIGKILLs the process on a device fault, which
     // would drop block-buffered rung output — keep the log line-buffered
@@ -43544,6 +43740,8 @@ int main(int argc, char ** argv) {
         rc = rung_stage_probe();
     } else if (rung == "gemv_f8") {
         rc = rung_gemv_f8();
+    } else if (rung == "fp8_moe_hoist") {
+        rc = rung_fp8_moe_hoist();
     } else if (rung == "bmon_probe") {
         rc = rung_bmon_probe();
     } else if (rung == "spmu_probe") {

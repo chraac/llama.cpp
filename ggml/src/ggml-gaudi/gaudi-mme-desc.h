@@ -703,6 +703,11 @@ bool gaudi_launcher_mme_cast_signal(launcher & l, uint32_t sob32);
 // the previous record's cast completes) and mark the next queued MME record
 // GAUDI_MME_REQ_CAST_CHAIN. Only valid inside a batched MoE op.
 bool gaudi_launcher_mme_cast_chain_fence(launcher & l);
+// h1417 (FP8 #1): mark the next queued MME record GAUDI_MME_REQ_CAST_SHARED --
+// its cast monitors watch the one shared cast SOB 0x401 at the partition
+// count of the batched MoE op's single cast launch (the shared-cast pass is
+// the hoisted F8 MoE path). Only valid inside a batched MoE op.
+bool gaudi_launcher_mme_cast_shared(launcher & l);
 bool gaudi_launcher_mme_fence_widen(launcher & l);
 // h1403 (W8): the fan-out widen. The next launch's per-partition CBs head
 // with the same engine fence packet, and the pass's MME record credits one

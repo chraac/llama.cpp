@@ -338,11 +338,18 @@ inline scal_pass_mme prepared_mme_to_scal(const Rec & rec, uint32_t ri, bool mul
     m.multi_bank        = multi_bank;
     m.mon_bank_base     = mon_bank_base;
     const uint32_t mme_sob  = gaudi_mme_sob_mme(ri);
-    const uint32_t cast_sob = gaudi_mme_sob_cast(ri);
+    // h1417 (FP8 #1): a shared-cast record watches the one shared cast SOB
+    // 0x401 (record 0's), never its own 0x401+2ri; only record 0 resets 0x401
+    // in the per-op program (its slice carries the single quant launch). The
+    // later records' one-time arming program still resets 0x401 before arming
+    // them (monitors are level-triggered at arm, h1394).
+    const bool     shared_cast = (rec.mme_req & GAUDI_MME_REQ_CAST_SHARED) != 0u;
+    const uint32_t cast_sob    = shared_cast ? gaudi_mme_sob_cast(0) : gaudi_mme_sob_cast(ri);
     if ((rec.mme_req & GAUDI_MME_REQ_RESETS) != 0u) {
-        m.n_reset  = 2;
-        m.reset[0] = { (uint32_t) (smsync::sob_addr(0, mme_sob) & 0xFFFFFFFFull), 0 };
-        m.reset[1] = { (uint32_t) (smsync::sob_addr(0, cast_sob) & 0xFFFFFFFFull), 0 };
+        m.reset[m.n_reset++] = { (uint32_t) (smsync::sob_addr(0, mme_sob) & 0xFFFFFFFFull), 0 };
+        if (!shared_cast || ri == 0u) {
+            m.reset[m.n_reset++] = { (uint32_t) (smsync::sob_addr(0, cast_sob) & 0xFFFFFFFFull), 0 };
+        }
     }
     uint32_t       nm       = 0;
     const uint32_t mon_base = gaudi_mme_mon_base(ri);
@@ -379,6 +386,14 @@ inline scal_pass_mme prepared_mme_to_scal(const Rec & rec, uint32_t ri, bool mul
             m.mon[nm++] = { mme_id, 0x1000007ffc00a2dcull,
                             sm_objs::mon_arm_for_sob(mme_sob, 2u, false) };
         }
+    }
+    if (shared_cast && ri > 0u && (rec.mme_req & GAUDI_MME_REQ_CAST_MONITORS) != 0u) {
+        // h1417: record ri > 0 watches record 0's shared cast SOB but no
+        // longer resets it in the per-op program; its one-time arming program
+        // must still clear 0x401 before arming (level-triggered at arm).
+        m.has_arm_reset = true;
+        m.arm_reset_sob = cast_sob;
+        m.arm_reset     = { (uint32_t) (smsync::sob_addr(0, cast_sob) & 0xFFFFFFFFull), 0 };
     }
     if (chain_mon_id != 0u && nm < scal_pass_mme::mme_max_mon) {
         // h1412: the cast-chain monitor (GAUDI_MME_REQ_CAST_CHAIN) watches the

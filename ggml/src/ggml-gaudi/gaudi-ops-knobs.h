@@ -157,6 +157,12 @@ class ops_knobs {
     // h1407: GGML_GAUDI_MUL_MAT_ID, the MoE MUL_MAT_ID / ADD_ID dispatch gate.
     // Same default-ON tri-state rule as backend_knobs (default ON since h1411).
     bool             mul_mat_id() const { return mul_mat_id_; }
+    // h1417 (FP8 #1): opt-in hoist of the F8 MoE MUL_MAT_ID activation gather,
+    // amax and quantise once per op when n_tok == 1 && b_rows == 1: every
+    // record's MME reads the one shared fp8 plane and scale, and the pass
+    // drops the h1412 cast chain in favour of one shared cast SOB. Default
+    // OFF: set_nonzero (unset / empty / "0" off; any other non-empty on).
+    bool             fp8_moe_hoist() const { return fp8_moe_hoist_; }
     // h1392: the Q4_0 multi-token KxN on-the-fly strip route, three-state and
     // DEFAULT AUTO: unset, empty or exactly "auto" is auto_ (strips only when
     // n_tok >= kKxnAutoMinTok = 256, the h1397e card crossing where the
@@ -382,6 +388,9 @@ class ops_knobs {
                 moe::knob_warn_invalid_once(v);
             }
         }
+        // h1417 (FP8 #1): opt-in, default OFF (set_nonzero: unset/empty/"0"
+        // are OFF, any other non-empty value is ON).
+        fp8_moe_hoist_ = set_nonzero("GGML_GAUDI_FP8_MOE_HOIST");
         // h1392: Q4_KXN: three-state, default AUTO. Unset, empty or exactly
         // "auto" is auto_ (strips only from kKxnAutoMinTok = 256 tokens);
         // exactly "0" is off; any other non-empty text is force (strips for
@@ -550,6 +559,7 @@ class ops_knobs {
     bool             mme_in_pass_          = true;
     bool             fp8_                  = true;
     bool             mul_mat_id_           = true;
+    bool             fp8_moe_hoist_        = false;
     kxn_mode         q4_kxn_mode_         = kxn_mode::auto_;
     uint32_t         q4_kxn_strip_rows_   = 0u;
     const char *     gemv_sp_kernel_       = nullptr;

@@ -502,6 +502,26 @@ TEST(knobs, fp8_and_mul_mat_id_default_on_tri_state_and_warn_once) {
     EXPECT_FALSE(backend_knobs::instance().fp8_tpc_plane());
 }
 
+// h1417 (FP8 #1): GGML_GAUDI_FP8_MOE_HOIST is opt-in (default OFF): unset,
+// empty and exactly "0" are OFF; any other non-empty value is ON. Read once in
+// ops_knobs::load through knob_getenv (so the census line lists it).
+TEST(knobs, fp8_moe_hoist_is_opt_in_set_nonzero) {
+    using ggml::gaudi::ops_knobs;
+    auto clear = [] { env_writer::unsetenv("GGML_GAUDI_FP8_MOE_HOIST"); };
+    clear();
+    EXPECT_FALSE(ops_knobs::instance().fp8_moe_hoist());
+    for (const char * v : { "", "0" }) {
+        env_writer::setenv("GGML_GAUDI_FP8_MOE_HOIST", v, 1);
+        EXPECT_FALSE(ops_knobs::instance().fp8_moe_hoist()) << "'" << v << "'";
+    }
+    for (const char * v : { "1", "on", "yes" }) {
+        env_writer::setenv("GGML_GAUDI_FP8_MOE_HOIST", v, 1);
+        EXPECT_TRUE(ops_knobs::instance().fp8_moe_hoist()) << v;
+    }
+    clear();
+    EXPECT_FALSE(ops_knobs::instance().fp8_moe_hoist());
+}
+
 // h1357: the seam choice. Under AUTO a BF16 weight selects the bf16 seam and an
 // F16 weight the fp16 seam; an explicit selector pins the seam regardless of the
 // weight (the claim's separate type-match then refuses the mismatched weight).

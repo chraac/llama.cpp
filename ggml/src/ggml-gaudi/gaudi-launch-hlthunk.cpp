@@ -1807,6 +1807,11 @@ class hlthunk_launcher final : public launcher {
                 // launch runs (part_list holds exactly the per-partition CBs)
                 // so the next queued MME arms its cast monitor at that target.
                 mme_cast_sod_   = gaudi_mme_cast_sod_for_parts((uint32_t) part_list.size());
+                if (moe_batch_) {
+                    // h1417: the hoisted F8 MoE op's single cast sets the
+                    // shared target every record's cast monitor arms at.
+                    moe_shared_cast_sod_ = mme_cast_sod_;
+                }
                 mme_cast_armed_ = false;  // consumed by this launch's partitions
             }
             // h1403 (W8): the MME -> TPC fence fan-out capture. The armed
@@ -2686,6 +2691,8 @@ class hlthunk_launcher final : public launcher {
         moe_chunks_started_ = 0;
         moe_chunk_idx_      = 0;
         moe_drop_prevdep_   = false;
+        mme_cast_shared_next_ = false;
+        moe_shared_cast_sod_  = 1;
         return true;
     }
     void moe_batch_end() {
@@ -2695,6 +2702,8 @@ class hlthunk_launcher final : public launcher {
         moe_drop_prevdep_   = false;
         mme_cast_chain_next_   = false;
         mme_cast_chain_record_ = false;
+        mme_cast_shared_next_  = false;
+        moe_shared_cast_sod_   = 1;
     }
     void moe_batch_set_drop_prevdep(bool drop) { moe_drop_prevdep_ = drop; }
     void moe_chunk_place(uint32_t tpc_offset, uint32_t parts_cap) {
@@ -2883,12 +2892,17 @@ class hlthunk_launcher final : public launcher {
         const uint32_t anchor = (uint32_t) batch_chunks_.size();
         const uint32_t req    = mme_requirement_bits() |
                              (mme_cumulative_ ? GAUDI_MME_REQ_CUMULATIVE : 0u) |
-                             (mme_cast_chain_record_ ? GAUDI_MME_REQ_CAST_CHAIN : 0u);
+                             (mme_cast_chain_record_ ? GAUDI_MME_REQ_CAST_CHAIN : 0u) |
+                             (mme_cast_shared_next_ ? GAUDI_MME_REQ_CAST_SHARED : 0u);
         mme_cast_chain_record_ = false;
         // h1391 gap B: attach the producer launch's actual partition count as
         // this record's cast SOB target (1 when no armed cast was captured,
         // keeping every K=1 cast byte-identical). Consumed by this record.
-        const uint32_t sod    = mme_cast_sod_;
+        // h1417: a shared-cast record targets the ONE cast launch's partition
+        // count, captured in `moe_shared_cast_sod_` (every record, owner
+        // included, reads the same shared SOB 0x401).
+        const uint32_t sod    = mme_cast_shared_next_ ? moe_shared_cast_sod_ : mme_cast_sod_;
+        mme_cast_shared_next_ = false;
         pending_mme_.reserve(pending_mme_.size() + 1);
         if (!prepared_mme_queue(pending_mme_, raw, anchor, prepared_mme_cb0_, prepared_mme_cb1_, req, sod)) {
             return false;
@@ -2915,6 +2929,8 @@ class hlthunk_launcher final : public launcher {
         mme_cast_sod_      = 1;
         mme_cast_chain_next_   = false;
         mme_cast_chain_record_ = false;
+        mme_cast_shared_next_  = false;
+        moe_shared_cast_sod_   = 1;
         mme_cumulative_    = false;
         mme_cumulative_plant_ = false;
         mme_fence_next_fanout_ = false;
@@ -2979,6 +2995,19 @@ class hlthunk_launcher final : public launcher {
         mme_cast_chain_dec_    = 1;  // production values (h1414 configurable for test)
         mme_cast_chain_target_ = 1;
         mme_cast_chain_record_ = true;
+        return true;
+    }
+
+    // h1417 (FP8 #1): mark the next queued MME record as a shared-cast record
+    // of the current batched MoE op. The op's single cast launch (the hoisted
+    // quant, in record 0's slice) captured its partition count into
+    // `moe_shared_cast_sod_`; every record's cast monitors watch SOB 0x401 at
+    // that target.
+    bool mme_cast_shared() {
+        if (!mme_in_pass_mode() || !moe_batch_) {
+            return false;
+        }
+        mme_cast_shared_next_ = true;
         return true;
     }
 
@@ -3975,6 +4004,11 @@ class hlthunk_launcher final : public launcher {
     // stamps the MME record queued right after it with GAUDI_MME_REQ_CAST_CHAIN.
     bool                  mme_cast_chain_next_     = false;
     bool                  mme_cast_chain_record_   = false;
+    // h1417 (FP8 #1): one-shot stamp for the next queued MME record as
+    // GAUDI_MME_REQ_CAST_SHARED, and the partition count of the batched MoE
+    // op's single shared cast launch (reset at moe_batch_begin/end).
+    bool                  mme_cast_shared_next_    = false;
+    uint32_t              moe_shared_cast_sod_     = 1;
     // h1414: the fence head's dec/target values; production arms 1/1 (the
     // emitted bytes are unchanged), the host test plants other values to prove
     // the cache keys on them.
@@ -8361,6 +8395,28 @@ class hlthunk_launcher final : public launcher {
                         m.mon_arm_mask = 0;  // arm every monitor entry of the bank
                         bank_updates.push_back({ key, tpcs });
                     }
+                    if (m.arm_due && ri > 0u &&
+                        (pass_cache_mme_cur_[ri].mme_req & GAUDI_MME_REQ_CAST_SHARED) != 0u) {
+                        // h1417: the one-time arming program just armed this
+                        // record's shared cast monitors (watching 0x401, which
+                        // this record's program must NOT reset). A same-pass
+                        // re-arm after 0x401 reached its target would fire the
+                        // level-triggered monitor a second time and leak a
+                        // fence credit; skip only the shared cast monitors'
+                        // arm words (the fan-out monitor's own MME SOB is
+                        // reset earlier in this program, so its re-arm is safe).
+                        const uint32_t a0 =
+                            (uint32_t) (smsync::mon_addr(0, mon_base + 0u, smsync::mon_reg::arm) & 0xFFFFFFFFull);
+                        const uint32_t a1 =
+                            (uint32_t) (smsync::mon_addr(0, mon_base + 1u, smsync::mon_reg::arm) & 0xFFFFFFFFull);
+                        uint32_t n = 0;
+                        for (uint32_t k = 0; k < m.n_arm; k++) {
+                            if (m.arm[k].addr != a0 && m.arm[k].addr != a1) {
+                                m.arm[n++] = m.arm[k];
+                            }
+                        }
+                        m.n_arm = n;
+                    }
                     opts.mmes.push_back(m);
                     continue;
                 }
@@ -9819,6 +9875,11 @@ bool gaudi_launcher_mme_cast_signal(launcher & l, uint32_t sob32) {
 bool gaudi_launcher_mme_cast_chain_fence(launcher & l) {
     hlthunk_launcher * h = dynamic_cast<hlthunk_launcher *>(&l);
     return h != nullptr && h->mme_cast_chain_fence();
+}
+
+bool gaudi_launcher_mme_cast_shared(launcher & l) {
+    hlthunk_launcher * h = dynamic_cast<hlthunk_launcher *>(&l);
+    return h != nullptr && h->mme_cast_shared();
 }
 
 bool gaudi_launcher_mme_fence_widen(launcher & l) {

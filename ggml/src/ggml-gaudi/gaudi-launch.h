@@ -719,10 +719,19 @@ constexpr uint32_t GAUDI_MME_REQ_TPC_FANOUT    = 1u << 5;
 // records' casts in completion order so the shared MME fence credit can
 // never release a record's MME before its own cast finished.
 constexpr uint32_t GAUDI_MME_REQ_CAST_CHAIN    = 1u << 6;
+// h1417 (FP8 #1): every record of the pass watches the ONE shared cast SOB
+// (gaudi_mme_sob_cast(0) = 0x401) at its own cast_sod; only record 0 resets
+// that SOB in the per-op program (the shared quant launch runs in record 0's
+// slice), and every record's cast monitors credit the MME QMAN fence only
+// after the shared cast reached its target. Used by the hoisted F8 MoE
+// MUL_MAT_ID pass (all records share the activation plane), which needs no
+// cast chain: every credit is post-cast regardless of which record's MME
+// consumes it. Only valid in a grouped multi-program pass; all-or-none.
+constexpr uint32_t GAUDI_MME_REQ_CAST_SHARED   = 1u << 7;
 constexpr uint32_t GAUDI_MME_REQ_KNOWN_MASK    = GAUDI_MME_REQ_CAST_MONITORS | GAUDI_MME_REQ_MME_MONITOR |
                                                  GAUDI_MME_REQ_RESETS | GAUDI_MME_REQ_REARM |
                                                  GAUDI_MME_REQ_CUMULATIVE | GAUDI_MME_REQ_TPC_FANOUT |
-                                                 GAUDI_MME_REQ_CAST_CHAIN;
+                                                 GAUDI_MME_REQ_CAST_CHAIN | GAUDI_MME_REQ_CAST_SHARED;
 constexpr uint32_t gaudi_mme_fanout_mon_base(uint32_t g) { return 1312u + 4u * g; }
 constexpr uint32_t gaudi_mme_fanout_max_tpc    = 24u;  // enabled TPC indices 0..23
 constexpr uint32_t gaudi_mme_fanout_group      = 4u;   // max writes per monitor (wr_num 2 bits)

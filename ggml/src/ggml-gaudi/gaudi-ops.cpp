@@ -4357,6 +4357,18 @@ struct fp8_claim_operands {
     bool         ws_scalar    = false;
     bool         dyn          = false;
     bool         moe          = false;  // trace tag only
+    // h1417 (FP8 #1): hoisted shared activation for the batched F8 MoE op at
+    // n_tok == 1 && b_rows == 1. When moe_hoist is set, x_va is the op's one
+    // gathered f32 input row, shared_a_va its one fp8 activation plane,
+    // shared_p_va the amax partials (dyn only) and shared_xs_va the shared
+    // dynamic scale (dyn only); every record's MME reads them. Only
+    // hoist_owner launches the shared amax/cast signal/quant; every record
+    // tags its MME record GAUDI_MME_REQ_CAST_SHARED.
+    uint64_t     shared_a_va  = 0;
+    uint64_t     shared_p_va  = 0;
+    uint64_t     shared_xs_va = 0;
+    bool         hoist_owner  = false;
+    bool         moe_hoist    = false;
 };
 }  // namespace
 
@@ -4419,17 +4431,29 @@ static bool fp8_mul_mat_core(ggml::gaudi::launcher & l, const fp8_claim_operands
     const bool     merged = ops_knobs::instance().mme_in_pass() && gaudi_launcher_mme_in_pass_ready(l);
     mme_claim_slot slot{};
     const bool     moe_batched = gaudi_launcher_moe_batch_active(l) && merged && gaudi_launcher_mme_claim_slot(l, &slot);
+    // h1417 (FP8 #1): the hoisted MoE path. The shared gather/amax/quant
+    // regions live in the op's scratch block (shared_a_va != 0), so the
+    // per-record A/partials/xs scratch claims are skipped; only the record's
+    // C plane stays per-record scratch.
+    const bool     hoisted     = moe_batched && o.moe_hoist;
+    if (o.moe_hoist && (!moe_batched || tpc_gemv)) {
+        return false;
+    }
+    if (hoisted && (o.shared_a_va == 0 || (dyn && (o.shared_p_va == 0 || o.shared_xs_va == 0)))) {
+        GGML_LOG_ERROR("ggml-gaudi: mme-mulmat seam: fp8 hoist: shared activation scratch unavailable\n");
+        return false;
+    }
     const bool     rec_scratch = moe_batched && !tpc_gemv;
     auto           claim_scratch = [&](uint32_t tag, size_t bytes) -> uint64_t {
         return rec_scratch ? gaudi_launcher_claim_scratch(l, tag, bytes) : l.scratch_slot(tag, bytes);
     };
-    const uint64_t a_va   = claim_scratch(fp8::kScratchASlot, a_bytes);
+    const uint64_t a_va   = hoisted ? o.shared_a_va : claim_scratch(fp8::kScratchASlot, a_bytes);
     const uint64_t c_va   = tpc_gemv ? 0u : claim_scratch(fp8::kScratchCSlot, c_bytes);
     uint64_t       p_va   = 0;
     uint64_t       xs_va  = 0;
     if (dyn) {
-        p_va  = claim_scratch(fp8::kScratchPartialSlot, p_bytes);
-        xs_va = claim_scratch(fp8::kScratchXScaleSlot, xs_bytes);
+        p_va  = hoisted ? o.shared_p_va : claim_scratch(fp8::kScratchPartialSlot, p_bytes);
+        xs_va = hoisted ? o.shared_xs_va : claim_scratch(fp8::kScratchXScaleSlot, xs_bytes);
     }
     if (a_va == 0 || (!tpc_gemv && c_va == 0) || (dyn && (p_va == 0 || xs_va == 0))) {
         GGML_LOG_ERROR("ggml-gaudi: mme-mulmat seam: fp8 claim: scratch slots unavailable\n");
@@ -4609,31 +4633,36 @@ static bool fp8_mul_mat_core(ggml::gaudi::launcher & l, const fp8_claim_operands
                 return false;
             }
         }
-        if (dyn) {
+        if (dyn && (!hoisted || o.hoist_owner)) {
             gaudi_launch_desc d = build_amax();
             if (l.launch(d) != 0) {
                 GGML_LOG_ERROR("ggml-gaudi: mme-mulmat seam: fp8 claim: amax launch failed\n");
                 return false;
             }
         }
-        if (!gaudi_launcher_mme_cast_signal(l, cast_sob32)) {
-            GGML_LOG_ERROR("ggml-gaudi: mme-mulmat seam: fp8 claim: cast signal not armed\n");
-            return false;
-        }
-        // h1412: in a batched MoE op record ri > 0's cast launch waits behind
-        // the previous record's cast (per-record TPC fence credit), keeping
-        // the records' casts in completion order on the shared MME fence.
-        if (moe_batched && rec_scratch && slot.cast_sob_id != gaudi_mme_sob_cast(0u)) {
-            if (!gaudi_launcher_mme_cast_chain_fence(l)) {
-                GGML_LOG_ERROR("ggml-gaudi: mme-mulmat seam: fp8 claim: cast chain fence not armed\n");
+        // h1417 (FP8 #1): in the hoisted MoE pass only the owner record runs
+        // the shared cast launch and arms the cast signal; every record's
+        // cast monitors watch the one shared cast SOB 0x401 (no cast chain).
+        if (!hoisted || o.hoist_owner) {
+            if (!gaudi_launcher_mme_cast_signal(l, cast_sob32)) {
+                GGML_LOG_ERROR("ggml-gaudi: mme-mulmat seam: fp8 claim: cast signal not armed\n");
                 return false;
             }
-        }
-        {
-            gaudi_launch_desc d = build_quant();
-            if (l.launch(d) != 0) {
-                GGML_LOG_ERROR("ggml-gaudi: mme-mulmat seam: fp8 claim: activation quant launch failed\n");
-                return false;
+            // h1412: in a batched MoE op record ri > 0's cast launch waits behind
+            // the previous record's cast (per-record TPC fence credit), keeping
+            // the records' casts in completion order on the shared MME fence.
+            if (!hoisted && moe_batched && rec_scratch && slot.cast_sob_id != gaudi_mme_sob_cast(0u)) {
+                if (!gaudi_launcher_mme_cast_chain_fence(l)) {
+                    GGML_LOG_ERROR("ggml-gaudi: mme-mulmat seam: fp8 claim: cast chain fence not armed\n");
+                    return false;
+                }
+            }
+            {
+                gaudi_launch_desc d = build_quant();
+                if (l.launch(d) != 0) {
+                    GGML_LOG_ERROR("ggml-gaudi: mme-mulmat seam: fp8 claim: activation quant launch failed\n");
+                    return false;
+                }
             }
         }
         {
@@ -4647,6 +4676,11 @@ static bool fp8_mul_mat_core(ggml::gaudi::launcher & l, const fp8_claim_operands
                 gaudi_launcher_clear_pending_mme(l);
                 GGML_LOG_ERROR("ggml-gaudi: mme-mulmat seam: fp8 claim: prepare: %s\n",
                                err.empty() ? "(no reason)" : err.c_str());
+                return false;
+            }
+            if (hoisted && !gaudi_launcher_mme_cast_shared(l)) {
+                gaudi_launcher_clear_pending_mme(l);
+                GGML_LOG_ERROR("ggml-gaudi: mme-mulmat seam: fp8 claim: shared cast not armed\n");
                 return false;
             }
             if (!gaudi_launcher_queue_mme(l, raw)) {
@@ -4731,6 +4765,12 @@ static bool fp8_mul_mat_core(ggml::gaudi::launcher & l, const fp8_claim_operands
                           name, n, k, n_tok, (unsigned long long) a_va, (unsigned long long) plane_va,
                           (unsigned long long) c_va, sa_scalar ? "scalar" : "per-channel",
                           dyn ? "dynamic amax/240" : "input_scale", o.remapped_rows, n);
+            if (hoisted) {
+                GGML_LOG_INFO("ggml-gaudi: mme-mulmat seam: fp8 MOE HOIST %s (%s, shared A 0x%llx xs 0x%llx, "
+                              "cast SOB 0x401)\n",
+                              name, o.hoist_owner ? "owner" : "shared", (unsigned long long) a_va,
+                              (unsigned long long) (dyn ? xs_va : xs_tensor_va));
+            }
         } else {
             GGML_LOG_INFO("ggml-gaudi: mme-mulmat seam: fp8 ENGAGED %s (N=%u K=%u n_tok=%u, A 0x%llx B "
                           "0x%llx C 0x%llx, scale %s/%s, %u/%u rows remapped)\n",
@@ -6755,6 +6795,24 @@ static bool gaudi_compute_mul_mat_id(ggml::gaudi::launcher &             l,
     }
 
     moe_tm.moe_chunks += chunks.size();
+    const uint32_t kMoeGroupMax = 12u;  // mirrors hlthunk_launcher::kMoeBatchMaxRecords
+    // h1417 (FP8 #1): hoist gather + amax + quant once per batched F8 MoE op
+    // at n_tok == 1 && b_rows == 1. Guards beyond the shape: the input scale
+    // is absent (dynamic amax/240) or scalar (a per-expert scale_b would
+    // quantise the same x differently per expert); no TPC GEMV plane (MME
+    // path only); every chunk is one column (a bucket with duplicate expert
+    // ids would need a multi-column shared plane); and the chunks fit ONE
+    // grouped pass (2..kMoeGroupMax records), because the shared cast runs in
+    // record 0's slice and a mid-op pass boundary restarts record numbering.
+    // Every other shape keeps the shipped per-record path byte for byte.
+    bool hoist_want = ok.fp8_moe_hoist() && is_f8 && n_tok == 1 && b_rows == 1 &&
+                      (sb == nullptr || d_sb.form == moe::scale_form::scalar) && pv.tpc_plane_va == 0 &&
+                      chunks.size() > 1 && chunks.size() <= kMoeGroupMax;
+    for (const moe_chunk & ch : chunks) {
+        if (ch.c != 1) {
+            hoist_want = false;
+        }
+    }
     // h1410: all host-written control arrays (per-chunk gather/scatter indices,
     // staged per-channel scales, bf16 ones) live in one contiguous control
     // block at the head of the op's scratch, so the whole op is ONE h2d copy
@@ -6770,6 +6828,14 @@ static bool gaudi_compute_mul_mat_id(ggml::gaudi::launcher &             l,
             ch.ws_off = ctrl;
             ctrl      = moe_align4k(ctrl + static_cast<size_t>(N) * sizeof(float));
         }
+    }
+    size_t hoist_idxg_off = 0;
+    if (hoist_want) {
+        // One zero gather index: at n_tok == 1 && b_rows == 1 every bucket row
+        // gathers b column 0 anyway (gather_column == 0), so the shared gather
+        // reads the single activation row once.
+        hoist_idxg_off = ctrl;
+        ctrl           = moe_align4k(ctrl + sizeof(int32_t));
     }
     size_t ones_off  = 0;
     bool   need_ones = false;
@@ -6790,6 +6856,28 @@ static bool gaudi_compute_mul_mat_id(ggml::gaudi::launcher &             l,
         ch.y_off = total;
         total    = moe_align4k(total + static_cast<size_t>(N) * ch.c * sizeof(float));
     }
+    // h1417: the hoisted op's ONE shared activation regions live in the same
+    // op scratch block, 4 KiB aligned: gathered f32 x {K}, fp8_143 A {K}, and
+    // (dynamic amax only) the 64 amax partials + the shared x_scale. They are
+    // launcher-owned scratch (cached by tag + total bytes for the launcher
+    // lifetime); the op's exit synchronize retires every reader before the
+    // next op reuses the slot.
+    size_t hoist_x_off  = 0;
+    size_t hoist_a_off  = 0;
+    size_t hoist_p_off  = 0;
+    size_t hoist_xs_off = 0;
+    if (hoist_want) {
+        hoist_x_off  = total;
+        total        = moe_align4k(total + static_cast<size_t>(K) * sizeof(float));
+        hoist_a_off  = total;
+        total        = moe_align4k(total + static_cast<size_t>(K));
+        if (sb == nullptr) {
+            hoist_p_off  = total;
+            total        = moe_align4k(total + static_cast<size_t>(fp8::kAmaxPartials) * sizeof(float));
+            hoist_xs_off = total;
+            total        = moe_align4k(total + 256u);
+        }
+    }
     uint64_t scratch_base = 0;
     if (total != 0) {
         scratch_base = l.scratch_slot(kMoeScratchTag, total);
@@ -6798,6 +6886,10 @@ static bool gaudi_compute_mul_mat_id(ggml::gaudi::launcher &             l,
             return false;
         }
     }
+    const uint64_t hoist_x_va  = hoist_want ? scratch_base + hoist_x_off : 0;
+    const uint64_t hoist_a_va  = hoist_want ? scratch_base + hoist_a_off : 0;
+    const uint64_t hoist_p_va  = (hoist_want && sb == nullptr) ? scratch_base + hoist_p_off : 0;
+    const uint64_t hoist_xs_va = (hoist_want && sb == nullptr) ? scratch_base + hoist_xs_off : 0;
 
     // -- host staging (ids indices, non-contiguous scales) + ONE upload -------
     {
@@ -6815,6 +6907,10 @@ static bool gaudi_compute_mul_mat_id(ggml::gaudi::launcher &             l,
         ctrl_host.assign(control_bytes, 0);
     } catch (const std::exception &) {
         return false;
+    }
+    if (hoist_want) {
+        const int32_t zero = 0;
+        std::memcpy(ctrl_host.data() + hoist_idxg_off, &zero, sizeof(zero));
     }
     for (const moe_chunk & ch : chunks) {
         const auto & bucket = grp.by_expert[ch.expert];
@@ -6933,9 +7029,15 @@ static bool gaudi_compute_mul_mat_id(ggml::gaudi::launcher &             l,
             // into one extra rounded scratch region, never a zero VA.
             size_t need = 0;
             if (is_f8) {
-                need += a4k(static_cast<size_t>(K) * c);
-                need += a4k(static_cast<size_t>(((N + 127) / 128) * 128) * c * 2u);
-                need += a4k(256) + a4k(256);
+                if (hoist_want) {
+                    // h1417: only the record's C plane is claimed per record;
+                    // the shared x/A/partials/xs live in the op scratch block.
+                    need += a4k(static_cast<size_t>(((N + 127) / 128) * 128) * c * 2u);
+                } else {
+                    need += a4k(static_cast<size_t>(K) * c);
+                    need += a4k(static_cast<size_t>(((N + 127) / 128) * 128) * c * 2u);
+                    need += a4k(256) + a4k(256);
+                }
             } else if (as->type == GGML_TYPE_BF16 || as->type == GGML_TYPE_F16) {
                 need += a4k(static_cast<size_t>(K) * c * 2u);
                 need += a4k(static_cast<size_t>(((N + 127) / 128) * 128) * c * 2u);
@@ -6965,7 +7067,6 @@ static bool gaudi_compute_mul_mat_id(ggml::gaudi::launcher &             l,
         }
     }
     const uint64_t arena_per_chunk = (uint64_t) l.batch_arena_op_bytes(24) * 6u;
-    const uint32_t kMoeGroupMax     = 12u;  // mirrors hlthunk_launcher::kMoeBatchMaxRecords
     if (moe_batched && arena_per_chunk != 0) {
         const uint64_t need = (uint64_t) std::min<size_t>(chunks.size(), kMoeGroupMax) * arena_per_chunk;
         if (l.ensure_batch_arena(need) != 0) {
@@ -6973,6 +7074,10 @@ static bool gaudi_compute_mul_mat_id(ggml::gaudi::launcher &             l,
             moe_batched = false;
         }
     }
+    // h1417: the hoist is taken only once the batched merged pass is confirmed
+    // (the shared cast / monitor topology is that pass's); a refused batch
+    // falls back to the shipped per-record path with the shared region unused.
+    const bool fp8_hoist = hoist_want && moe_batched;
     // Conservative per-chunk TPC partition-chunk estimates for the batch's
     // 256-chunk soft cap (over-estimating only flushes a boundary earlier).
     auto est_parts = [](uint32_t items, uint32_t cols, bool streams, bool is_gemv, uint32_t hint) -> uint32_t {
@@ -7091,24 +7196,30 @@ static bool gaudi_compute_mul_mat_id(ggml::gaudi::launcher &             l,
         if (moe_batched) {
             gaudi_launcher_moe_chunk_place(l, chunk_tpc_offset, chunk_parts_cap);
         }
-        const uint64_t x_va    = scratch_base + ch.x_off;
+        const uint64_t x_va    = fp8_hoist ? hoist_x_va : scratch_base + ch.x_off;
         const uint64_t y_va    = scratch_base + ch.y_off;
-        const uint64_t idxg_va = scratch_base + ch.idxg_off;
+        const uint64_t idxg_va = fp8_hoist ? scratch_base + hoist_idxg_off : scratch_base + ch.idxg_off;
         const uint64_t idxs_va = scratch_base + ch.idxs_off;
-        {
+        // h1417: the hoisted op gathers the one activation row once, in record
+        // 0's slice, into the shared x plane; the later records launch no
+        // gather (their MME reads the shared fp8 plane built from it).
+        if (!fp8_hoist || ci == 0u) {
+            const uint32_t g_cols = fp8_hoist ? 1u : c;
             gaudi_launch_desc d  = {};
             d.kernel_name        = "ggml_get_rows_f32";
             d.index_space[0]     = static_cast<uint32_t>((K + 63) / 64);
-            d.index_space[1]     = c;
-            if (c > 1) {
+            d.index_space[1]     = g_cols;
+            if (fp8_hoist) {
+                d.n_tok = 1u;
+            } else if (c > 1) {
                 g_graph_n_tok = c;
                 d.n_tok       = c;
             } else {
                 d.n_tok = g_graph_n_tok;
             }
             d.tensors[0] = { b_va, { (uint32_t) K, (uint32_t) (b_rows * n_tok), 0, 0, 0 }, 4, {} };
-            d.tensors[1] = { idxg_va, { c, 0, 0, 0, 0 }, 4, {} };
-            d.tensors[2] = { x_va, { (uint32_t) K, c, 0, 0, 0 }, 4, {} };
+            d.tensors[1] = { idxg_va, { g_cols, 0, 0, 0, 0 }, 4, {} };
+            d.tensors[2] = { x_va, { (uint32_t) K, g_cols, 0, 0, 0 }, 4, {} };
             d.n_inputs   = 2;
             d.n_outputs  = 1;
             d.tpc_offset = chunk_tpc_offset;
@@ -7158,6 +7269,17 @@ static bool gaudi_compute_mul_mat_id(ggml::gaudi::launcher &             l,
             }
             fo.dyn          = (sb == nullptr);
             fo.xs_tensor_va = fo.dyn ? 0 : sb_va + moe::scale_b_offset(d_sb, ch.expert);
+            if (fp8_hoist) {
+                // h1417: every record's MME reads the op's one shared fp8
+                // activation plane; only record 0 (the owner) launches the
+                // shared gather/amax/cast signal/quant.
+                fo.x_va         = hoist_x_va;
+                fo.moe_hoist    = true;
+                fo.hoist_owner  = (ci == 0u);
+                fo.shared_a_va  = hoist_a_va;
+                fo.shared_p_va  = hoist_p_va;
+                fo.shared_xs_va = hoist_xs_va;
+            }
             bool fp8_ok = false;
             {
                 scoped_timing meas(moe_tm.moe_route);

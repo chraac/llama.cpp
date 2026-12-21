@@ -3049,6 +3049,179 @@ TEST(GaudiPassTable, GroupedMmeRecordValidation) {
     }
 }
 
+// h1417 (FP8 #1): the hoisted F8 MoE pass shares one cast SOB 0x401 across
+// all records: record 0 resets 0x401 and every record's cast monitors watch it
+// at the shared cast's cut target; records ri > 0 reset only their own MME
+// SOB (their per-op program must not clear the shared cast) and their one-time
+// arming program resets 0x401 before arming (level-triggered arm, h1394).
+TEST(GaudiMmeFanout, SharedCastMonitorLayout) {
+    using namespace ggml::gaudi;
+    prepared_pass_table::mme_record rec{};
+    rec.present                               = true;
+    rec.raw.present                           = 1;
+    rec.raw.cb_bytes                          = 776;
+    rec.raw.cb_dev_va                         = 0x100000820ull;
+    rec.raw.recipe_base_offset                = 0x820;
+    rec.raw.recipe_base_index                 = 0;
+    rec.raw.target_value                      = 5;
+    rec.raw.cmpt_group_index                  = 0;
+    rec.raw.static_chunks                     = 2;
+    rec.raw.static_ecb_list_eng_offset_chunks = 1;
+    rec.after_chunks                          = 3;
+    rec.prog_first                            = 2;
+    rec.prog_last                             = 5;
+    rec.fenced                                = true;
+    rec.mme_req = GAUDI_MME_REQ_CAST_MONITORS | GAUDI_MME_REQ_MME_MONITOR | GAUDI_MME_REQ_RESETS |
+                  GAUDI_MME_REQ_REARM | GAUDI_MME_REQ_TPC_FANOUT | GAUDI_MME_REQ_CAST_SHARED;
+    rec.cast_sod  = 1;
+    rec.fence_tpc = { 5 };
+    const uint32_t mon_base = 1344u + (2u * 2u + 0u) * 28u;
+    const scal_pass_mme m2  = prepared_mme_to_scal(rec, 2u, /*multi_bank=*/true, mon_base);
+    ASSERT_EQ(m2.n_reset, 1u) << "record 2 must not reset the shared cast SOB 0x401";
+    EXPECT_EQ(m2.reset[0].addr, (uint32_t) (smsync::sob_addr(0, gaudi_mme_sob_mme(2)) & 0xFFFFFFFFull));
+    EXPECT_EQ(m2.mon[0].arm_word, sm_objs::mon_arm_for_sob(gaudi_mme_sob_cast(0), 1u, false));
+    EXPECT_EQ(m2.mon[1].arm_word, sm_objs::mon_arm_for_sob(gaudi_mme_sob_cast(0), 1u, false));
+    EXPECT_EQ(m2.mon[2].arm_word, sm_objs::mon_arm_for_sob(gaudi_mme_sob_mme(2), 2u, false));
+    EXPECT_EQ(m2.n_mon, 3u);
+    EXPECT_EQ(m2.n_arm, 3u);
+    EXPECT_EQ(m2.arm[0].addr,
+              (uint32_t) (smsync::mon_addr(0, mon_base + 0u, smsync::mon_reg::arm) & 0xFFFFFFFFull));
+    EXPECT_EQ(m2.arm[1].addr,
+              (uint32_t) (smsync::mon_addr(0, mon_base + 1u, smsync::mon_reg::arm) & 0xFFFFFFFFull));
+    EXPECT_EQ(m2.arm[2].addr,
+              (uint32_t) (smsync::mon_addr(0, mon_base + 2u, smsync::mon_reg::arm) & 0xFFFFFFFFull));
+    EXPECT_TRUE(m2.has_arm_reset);
+    EXPECT_EQ(m2.arm_reset_sob, gaudi_mme_sob_cast(0));
+    EXPECT_EQ(m2.arm_reset.addr, (uint32_t) (smsync::sob_addr(0, gaudi_mme_sob_cast(0)) & 0xFFFFFFFFull));
+    EXPECT_EQ(m2.arm_reset.val, 0u);
+
+    // Record 0 (the owner) resets both its own SOBs and needs no arm reset.
+    const scal_pass_mme m0 = prepared_mme_to_scal(rec, 0u, /*multi_bank=*/true, 1344u);
+    ASSERT_EQ(m0.n_reset, 2u);
+    EXPECT_EQ(m0.reset[0].addr, (uint32_t) (smsync::sob_addr(0, gaudi_mme_sob_mme(0)) & 0xFFFFFFFFull));
+    EXPECT_EQ(m0.reset[1].addr, (uint32_t) (smsync::sob_addr(0, gaudi_mme_sob_cast(0)) & 0xFFFFFFFFull));
+    EXPECT_EQ(m0.mon[0].arm_word, sm_objs::mon_arm_for_sob(gaudi_mme_sob_cast(0), 1u, false));
+    EXPECT_FALSE(m0.has_arm_reset);
+
+    // Without the shared bit record 2 keeps its own cast SOB and reset (the
+    // h1412 per-record layout, byte for byte).
+    rec.mme_req &= ~GAUDI_MME_REQ_CAST_SHARED;
+    const scal_pass_mme p2 = prepared_mme_to_scal(rec, 2u, /*multi_bank=*/true, mon_base);
+    ASSERT_EQ(p2.n_reset, 2u);
+    EXPECT_EQ(p2.reset[1].addr, (uint32_t) (smsync::sob_addr(0, gaudi_mme_sob_cast(2)) & 0xFFFFFFFFull));
+    EXPECT_EQ(p2.mon[0].arm_word, sm_objs::mon_arm_for_sob(gaudi_mme_sob_cast(2), 1u, false));
+    EXPECT_FALSE(p2.has_arm_reset);
+}
+
+TEST(GaudiScalPass, GroupedSharedCastProgram) {
+    using namespace ggml::gaudi;
+    // Same two-record chunk geometry as GroupedMultiProgramMmePass; every
+    // record is a shared-cast record. Record 0 keeps its 2 resets (144 B);
+    // record 1 drops the cast-0x401 reset (1 reset + 3 arms = 48 B LBW) ->
+    // 132 B, 12 B smaller than the per-record control (288 -> 276 B).
+    std::vector<scal_pass_chunk> chunks;
+    for (uint32_t g = 0; g < 2u; g++) {
+        for (uint32_t i = 0; i < 2u; i++) {
+            chunks.push_back({ 0x10000000ull + (uint64_t) chunks.size() * 0x800ull, 256u, gaudi2_tpc_qid(g, 0), 0u });
+        }
+    }
+    scal_pass_opts o{};
+    o.recipe_base_va = 0x10000000ull;
+    o.mmes.resize(2);
+    for (uint32_t r = 0; r < 2u; r++) {
+        prepared_pass_table::mme_record rec{};
+        rec.present                               = true;
+        rec.raw.present                           = 1;
+        rec.raw.cb_bytes                          = 776;
+        rec.raw.cb_dev_va                         = 0x90007000ull + r * 0x1000ull + 0x820ull;
+        rec.raw.recipe_base_offset                = 0x820;
+        rec.raw.recipe_base_index                 = 0;
+        rec.raw.target_value                      = 5;
+        rec.raw.cmpt_group_index                  = 0;
+        rec.raw.static_chunks                     = 2;
+        rec.raw.static_ecb_list_eng_offset_chunks = 1;
+        rec.after_chunks                          = 1u + 2u * r;
+        rec.prog_first                            = 2u * r;
+        rec.prog_last                             = 2u * r + 2u;
+        rec.fenced                                = true;
+        rec.mme_req = GAUDI_MME_REQ_CAST_MONITORS | GAUDI_MME_REQ_MME_MONITOR | GAUDI_MME_REQ_RESETS |
+                      GAUDI_MME_REQ_REARM | GAUDI_MME_REQ_TPC_FANOUT | GAUDI_MME_REQ_CAST_SHARED;
+        rec.cast_sod  = 1;
+        rec.fence_tpc = { (uint8_t) r };
+        o.mmes[r]     = prepared_mme_to_scal(rec, r, /*multi_bank=*/true, 1344u + (r * 2u) * 28u);
+        o.mmes[r].arm_due = false;
+    }
+    std::vector<uint8_t> area(8192u, 0), prog(7168u, 0);
+    scal_tpc_pass_plan plan{};
+    std::string        err;
+    ASSERT_TRUE(scal_tpc_pass_build(chunks.data(), chunks.size(), o, area.data(), (uint32_t) area.size(),
+                                    0x10000000ull, prog.data(), (uint32_t) prog.size(), &plan, &err))
+        << err;
+    EXPECT_EQ(plan.n_programs, 2u);
+    EXPECT_EQ(plan.program_size[0], 144u);
+    EXPECT_EQ(plan.program_size[1], 132u) << "record 1 omits the shared-cast SOB reset";
+    EXPECT_EQ(plan.program_bytes, 276u);
+    EXPECT_EQ(plan.n_lists, 6u);
+}
+
+// h1417: the shared-cast bit is a pass-level property: all-or-none, at least
+// two grouped records with one cast_sod, and mutually exclusive with the
+// cast chain and the cumulative chain.
+TEST(GaudiPassTable, SharedCastValidation) {
+    using namespace ggml::gaudi;
+    prepared_pass_table::pass p;
+    p.chunks.resize(4);
+    p.mmes.resize(2);
+    for (size_t i = 0; i < 2; i++) {
+        auto & m                      = p.mmes[i];
+        m.present                     = true;
+        m.raw.present                 = 1;
+        m.raw.cb_bytes                = 776;
+        m.raw.cb_dev_va               = 0x90007000ull + i * 0x1000ull + 0x820ull;
+        m.raw.recipe_base_offset      = 0x820;
+        m.raw.recipe_base_index       = 0;
+        m.raw.target_value            = 5;
+        m.raw.cmpt_group_index        = 0;
+        m.raw.static_chunks           = 2;
+        m.raw.static_ecb_list_eng_offset_chunks = 1;
+        m.after_chunks                = 1u + 2u * (uint32_t) i;
+        m.prog_first                  = 2u * (uint32_t) i;
+        m.prog_last                   = 2u * (uint32_t) i + 2u;
+        m.cb0.assign(776, 0x11);
+        m.cb1.assign(776, 0x22);
+        m.fenced = true;
+        m.mme_req = GAUDI_MME_REQ_CAST_MONITORS | GAUDI_MME_REQ_MME_MONITOR | GAUDI_MME_REQ_RESETS |
+                    GAUDI_MME_REQ_REARM | GAUDI_MME_REQ_TPC_FANOUT | GAUDI_MME_REQ_CAST_SHARED;
+        m.cast_sod  = 1;
+        m.fence_tpc = { 0, 1 };
+    }
+    EXPECT_EQ(prepared_mme_refusal(p), nullptr);
+    // Still a grouped multi-program pass: never stored for L10 replay.
+    EXPECT_NE(std::string(prepared_mme_store_refusal(p, true, true)).find("grouped multi-program"),
+              std::string::npos);
+    {
+        prepared_pass_table::pass bad = p;
+        bad.mmes[1].mme_req &= ~GAUDI_MME_REQ_CAST_SHARED;
+        EXPECT_NE(std::string(prepared_mme_refusal(bad)).find("mix shared-cast"), std::string::npos);
+    }
+    {
+        prepared_pass_table::pass bad = p;
+        bad.mmes[1].cast_sod          = 2;
+        EXPECT_NE(std::string(prepared_mme_refusal(bad)).find("disagree on cast_sod"), std::string::npos);
+    }
+    {
+        prepared_pass_table::pass bad = p;
+        bad.mmes[1].mme_req |= GAUDI_MME_REQ_CAST_CHAIN;
+        EXPECT_NE(std::string(prepared_mme_refusal(bad)).find("mixes shared-cast and cast-chain"),
+                  std::string::npos);
+    }
+    {
+        prepared_pass_table::pass bad = p;
+        bad.mmes.resize(1);
+        EXPECT_NE(std::string(prepared_mme_refusal(bad)).find("at least 2 records"), std::string::npos);
+    }
+}
+
 TEST(GaudiScalPass, GroupedMultiProgramMmePass) {
     using namespace ggml::gaudi;
     // Two records, each owning 2 chunks on ONE TPC (so each chunk is its own

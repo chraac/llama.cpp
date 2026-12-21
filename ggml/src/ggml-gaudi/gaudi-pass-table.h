@@ -428,6 +428,47 @@ inline const char * prepared_mme_refusal(const prepared_pass_table::pass & p) {
             return "mme cumulative cast_sod sum exceeds the 15-bit monitor target";
         }
     }
+    // h1417 (FP8 #1): the shared-cast chain replaces the h1412 cast chain in
+    // the hoisted F8 MoE pass: every record of a grouped multi-program pass
+    // watches cast SOB 0x401 at the one shared cast's cast_sod, so the flag is
+    // all-or-none, needs at least two records, and every record's cast_sod
+    // must agree (one producer launch). It is mutually exclusive with both the
+    // cast chain and the cumulative chain.
+    bool     any_shared  = false;
+    bool     all_shared  = !p.mmes.empty();
+    uint32_t shared_sod  = 0;
+    for (const prepared_pass_table::mme_record & m : p.mmes) {
+        const bool shared = (m.mme_req & GAUDI_MME_REQ_CAST_SHARED) != 0u;
+        if (shared) {
+            any_shared = true;
+            if ((m.mme_req & GAUDI_MME_REQ_CAST_CHAIN) != 0u) {
+                return "mme record mixes shared-cast and cast-chain";
+            }
+            if ((m.mme_req & GAUDI_MME_REQ_CUMULATIVE) != 0u) {
+                return "mme shared-cast and cumulative chains are mutually exclusive";
+            }
+            if (shared_sod == 0u) {
+                shared_sod = m.cast_sod;
+            } else if (m.cast_sod != shared_sod) {
+                return "mme shared-cast records disagree on cast_sod";
+            }
+        } else {
+            all_shared = false;
+        }
+    }
+    if (any_shared) {
+        if (!all_shared) {
+            return "mme records mix shared-cast and per-record casts";
+        }
+        if (p.mmes.size() < 2) {
+            return "mme shared-cast needs at least 2 records";
+        }
+        for (const prepared_pass_table::mme_record & m : p.mmes) {
+            if (m.prog_last <= m.prog_first) {
+                return "mme shared-cast record has no program chunk range";
+            }
+        }
+    }
     // h1410: a grouped multi-program pass must tile the chunk list.
     if (!p.mmes.empty() && p.mmes[0].prog_last != 0) {
         if (p.mmes[0].prog_first != 0) {
