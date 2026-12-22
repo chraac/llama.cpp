@@ -446,9 +446,11 @@ class ops_knobs {
                 moe::knob_warn_invalid_once(v);
             }
         }
-        // h1417 (FP8 #1): opt-in, default OFF (set_nonzero: unset/empty/"0"
-        // are OFF, any other non-empty value is ON).
-        fp8_moe_hoist_ = set_nonzero("GGML_GAUDI_FP8_MOE_HOIST");
+        // h1417 (FP8 #1) introduced the F8 MoE hoist as opt-in; h1438 makes it
+        // the default (not_zero: unset/empty/"anything but exactly 0" are ON,
+        // exactly "0" is OFF). Decode only: the claim also requires is_f8,
+        // n_tok == 1 and b_rows == 1 (gaudi-ops.cpp, hoist_want).
+        fp8_moe_hoist_ = not_zero("GGML_GAUDI_FP8_MOE_HOIST");
         // h1421: dense BF16 decode GEMV cast-plane cache. Default OFF
         // (set_nonzero: unset/empty/"0" off; any other non-empty on).
         bf16_cast_cache_ = set_nonzero("GGML_GAUDI_BF16_CAST_CACHE");
@@ -716,7 +718,7 @@ class ops_knobs {
     bool             mme_in_pass_          = true;
     bool             fp8_                  = true;
     bool             mul_mat_id_           = true;
-    bool             fp8_moe_hoist_        = false;
+    bool             fp8_moe_hoist_        = true;
     bool             bf16_cast_cache_      = false;
     bool             bf16_gemv_auto_       = true;
     const char *     bf16_gemv_kernel_     = "ggml_gemv_bf16a_r2";
