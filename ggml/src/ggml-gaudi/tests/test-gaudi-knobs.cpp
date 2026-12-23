@@ -1437,25 +1437,23 @@ TEST(knobs, h1443_mul_dim0_form_predicates_model_shape_and_refusals) {
     ggml_free(ctx);
 }
 
-// h1440 Item 2: GGML_GAUDI_SIGMOID_EXACT is strict opt-in like the h1441
-// knobs: default OFF; OFF for unset, empty and exactly "0"; ON for any other
-// non-empty value.
-TEST(knobs, h1440_sigmoid_exact_knob_strict_opt_in_default_off) {
+// h1440 Item 2: GGML_GAUDI_SIGMOID_EXACT was strict opt-in; the user's
+// decision of 2026-12-23 makes it default ON in the not_zero form: unset,
+// empty and any value but exactly "0" are ON; the literal "0" is the opt-out.
+TEST(knobs, h1440_sigmoid_exact_knob_default_on_not_zero) {
     using ggml::gaudi::backend_knobs;
     const char * name = "GGML_GAUDI_SIGMOID_EXACT";
 
     env_writer::unsetenv(name);
-    EXPECT_FALSE(backend_knobs::instance().sigmoid_exact()) << "unset";
-    env_writer::setenv(name, "", 1);
-    EXPECT_FALSE(backend_knobs::instance().sigmoid_exact()) << "empty";
-    env_writer::setenv(name, "0", 1);
-    EXPECT_FALSE(backend_knobs::instance().sigmoid_exact()) << "\"0\"";
-    for (const char * v : { "1", "on", "yes", "00" }) {
+    EXPECT_TRUE(backend_knobs::instance().sigmoid_exact()) << "unset";
+    for (const char * v : { "", "1", "on", "yes", "00" }) {
         env_writer::setenv(name, v, 1);
         EXPECT_TRUE(backend_knobs::instance().sigmoid_exact()) << "\"" << v << "\"";
     }
+    env_writer::setenv(name, "0", 1);
+    EXPECT_FALSE(backend_knobs::instance().sigmoid_exact()) << "\"0\"";
     env_writer::unsetenv(name);
-    EXPECT_FALSE(backend_knobs::instance().sigmoid_exact()) << "restored unset";
+    EXPECT_TRUE(backend_knobs::instance().sigmoid_exact()) << "restored unset";
 }
 
 // h1440 Item 2: the SIGMOID exact-claim shape gate

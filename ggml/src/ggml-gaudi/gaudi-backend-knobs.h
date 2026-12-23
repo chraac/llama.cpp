@@ -275,14 +275,16 @@ class backend_knobs {
     // ON; the literal "0" is the opt-out.
     bool claim_cont() const { return claim_cont_; }
 
-    // h1440 Item 2: GGML_GAUDI_SIGMOID_EXACT — claim the 141 standalone
-    // decode SIGMOID islands with the bit-exact body
+    // h1440 Item 2: GGML_GAUDI_SIGMOID_EXACT — claim the standalone decode
+    // SIGMOID islands with the bit-exact body
     // (kernels/sigmoid_exact_f32_gaudi2.c, shape-gated by
-    // gaudi-sigmoid-exact-gate.h). STRICT opt-in, the same strict_on form as
-    // the h1441 knobs: default OFF; unset/empty/exactly "0" are OFF, any
-    // other non-empty value is ON. Independent of GGML_GAUDI_CLAIM_EXTRA,
+    // gaudi-sigmoid-exact-gate.h: the three large forms only). Default ON,
+    // `=0` off (not_zero form): unset, empty and any value but exactly "0" are
+    // ON; the literal "0" is the opt-out. Independent of GGML_GAUDI_CLAIM_EXTRA,
     // sp_fusable and the per-op off knobs (SILU and SOFTPLUS stay unclaimed
-    // by this knob). The shipped default stays OFF until the card A/B passes.
+    // by this knob). Flipped 2026-12-23 by the user's decision: the narrowed
+    // gate read -0.74 % tg128 with overlapping ranges on the card (no gain;
+    // the 50 KB exact body is the cost).
     bool sigmoid_exact() const { return sigmoid_exact_; }
 
     // h1443: GGML_GAUDI_CLAIM_SCALE_DECODE — claim the 91 standalone decode
@@ -399,8 +401,8 @@ class backend_knobs {
         claim_concat_decode_ = not_zero("GGML_GAUDI_CLAIM_CONCAT_DECODE");
         // h1443 (h1431 candidate): default ON, "0" off (see the getter).
         claim_cont_        = not_zero("GGML_GAUDI_CLAIM_CONT");
-        // h1440 Item 2: strict opt-in, default OFF (see the getter).
-        sigmoid_exact_    = strict_on("GGML_GAUDI_SIGMOID_EXACT");
+        // h1440 Item 2: default ON, "0" off (see the getter).
+        sigmoid_exact_    = not_zero("GGML_GAUDI_SIGMOID_EXACT");
         // h1443: default ON, "0" off (see the getter).
         claim_scale_decode_ = not_zero("GGML_GAUDI_CLAIM_SCALE_DECODE");
     }
@@ -482,7 +484,7 @@ class backend_knobs {
     bool        claim_mul_dim0_   = true;
     bool        claim_concat_decode_ = true;
     bool        claim_cont_        = true;
-    bool        sigmoid_exact_    = false;
+    bool        sigmoid_exact_    = true;
     bool        claim_scale_decode_ = true;
 };
 

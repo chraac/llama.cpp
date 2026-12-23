@@ -39,8 +39,9 @@
 // signaling NaNs, positive and negative payloads).
 // This test drives the SHIPPED backend (ggml_backend_gaudi_init -> graph_compute) and checks:
 //
-//   1. KnobGateAndShape: supports_op with the knob unset/""/"0" refuses the
-//      model forms; with "1" it admits exactly the three LARGE decode model
+//   1. KnobGateAndShape: supports_op with the knob unset or "" admits the
+//      model forms (default ON since 2026-12-23) and with "0" refuses them;
+//      with "1" it admits exactly the three LARGE decode model
 //      forms — hc_gate dense {8192}, z gate view {128,32} (nb
 //      4/512/49152/49152) and the attention gate dense {4096} — and refuses
 //      the three tiny forms of h1441 (hc_inject view {4,1} nb 1040, the
@@ -375,9 +376,9 @@ TEST(GaudiSigmoidExact, KnobGateAndShape) {
     ggml_tensor * hc_sp    = ggml_softplus(ctx, hc_src);
 
     env_writer::unsetenv("GGML_GAUDI_SIGMOID_EXACT");
-    EXPECT_FALSE(ggml_backend_dev_supports_op(dev, hc)) << "knob unset";
+    EXPECT_TRUE(ggml_backend_dev_supports_op(dev, hc)) << "knob unset (default ON)";
     env_writer::setenv("GGML_GAUDI_SIGMOID_EXACT", "", 1);
-    EXPECT_FALSE(ggml_backend_dev_supports_op(dev, hc)) << "knob empty";
+    EXPECT_TRUE(ggml_backend_dev_supports_op(dev, hc)) << "knob empty (default ON)";
     env_writer::setenv("GGML_GAUDI_SIGMOID_EXACT", "0", 1);
     EXPECT_FALSE(ggml_backend_dev_supports_op(dev, hc)) << "knob = 0";
 
