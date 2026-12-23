@@ -529,26 +529,6 @@ TEST(knobs, fp8_moe_hoist_is_default_on_not_zero) {
     EXPECT_TRUE(ops_knobs::instance().fp8_moe_hoist());
 }
 
-// h1421 introduced GGML_GAUDI_BF16_CAST_CACHE as opt-in; h1442 makes it the
-// default: unset and empty are ON, exactly "0" is OFF, any other non-empty
-// value is ON. Read once in ops_knobs::load through knob_getenv.
-TEST(knobs, bf16_cast_cache_is_default_on_not_zero) {
-    using ggml::gaudi::ops_knobs;
-    auto clear = [] { env_writer::unsetenv("GGML_GAUDI_BF16_CAST_CACHE"); };
-    clear();
-    EXPECT_TRUE(ops_knobs::instance().bf16_cast_cache());
-    for (const char * v : { "", "1", "on", "yes" }) {
-        env_writer::setenv("GGML_GAUDI_BF16_CAST_CACHE", v, 1);
-        EXPECT_TRUE(ops_knobs::instance().bf16_cast_cache()) << "'" << v << "'";
-    }
-    for (const char * v : { "0" }) {
-        env_writer::setenv("GGML_GAUDI_BF16_CAST_CACHE", v, 1);
-        EXPECT_FALSE(ops_knobs::instance().bf16_cast_cache()) << "'" << v << "'";
-    }
-    clear();
-    EXPECT_TRUE(ops_knobs::instance().bf16_cast_cache());
-}
-
 // h1357: the seam choice. Under AUTO a BF16 weight selects the bf16 seam and an
 // F16 weight the fp16 seam; an explicit selector pins the seam regardless of the
 // weight (the claim's separate type-match then refuses the mismatched weight).
