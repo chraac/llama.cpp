@@ -175,6 +175,14 @@ const blob blobs[GGML_GAUDI2_KERNEL_COUNT] = {
     {_binary___gemv_f16_r2_gaudi2_o_start, _binary___gemv_f16_r2_gaudi2_o_end},
     {_binary___gemv_f16a_r2_gaudi2_o_start, _binary___gemv_f16a_r2_gaudi2_o_end},
     {_binary___gemv_f16a_r6_gaudi2_o_start, _binary___gemv_f16a_r6_gaudi2_o_end},
+    // h1440 Item 2 / h1441: the exact sigmoid, the fused HC combine and the
+    // scalar-broadcast MUL (own blobs; sim-tested, gate-dispatched).
+    {_binary___sigmoid_exact_f32_gaudi2_o_start, _binary___sigmoid_exact_f32_gaudi2_o_end},
+    {_binary___dsv4_hc_post_f32_gaudi2_o_start, _binary___dsv4_hc_post_f32_gaudi2_o_end},
+    {_binary___mul_f32_scalar_bcast_gaudi2_o_start, _binary___mul_f32_scalar_bcast_gaudi2_o_end},
+    {_binary___mul_f32_dim0_bcast_gaudi2_o_start, _binary___mul_f32_dim0_bcast_gaudi2_o_end},
+    // h1443: the bit-exact scalar multiply (own blob; sim-tested, gate-dispatched).
+    {_binary___scale_f32_exact_gaudi2_o_start, _binary___scale_f32_exact_gaudi2_o_end},
 };
 
 const char kernel_names[GGML_GAUDI2_KERNEL_COUNT][tpc_lib_api::MAX_NODE_NAME] = {
@@ -304,6 +312,13 @@ const char kernel_names[GGML_GAUDI2_KERNEL_COUNT][tpc_lib_api::MAX_NODE_NAME] = 
     "ggml_gemv_f16_r2",
     "ggml_gemv_f16a_r2",
     "ggml_gemv_f16a_r6",
+    // h1440 Item 2 / h1441: the exact sigmoid, fused HC combine, scalar-broadcast MUL
+    "ggml_sigmoid_exact_f32",
+    "ggml_dsv4_hc_post_f32",
+    "ggml_mul_f32_scalar_bcast",
+    "ggml_mul_f32_dim0_bcast",
+    // h1443: the bit-exact scalar multiply
+    "ggml_scale_f32_exact",
 };
 
 // ---- shared helpers -------------------------------------------------------
@@ -436,6 +451,152 @@ tpc_lib_api::GlueCodeReturn instantiate_unary_f32(const tpc_lib_api::HabanaKerne
                                                  tpc_lib_api::HabanaKernelInstantiation * out_defs,
                                                  uint32_t kernel) {
     return instantiate_flat_f32(in_defs, out_defs, kernel, /*has_scalar*/ false);
+}
+
+// h1441: the fused hyper-connection combine (GGML_OP_DSV4_HC_POST, comb ==
+// nullptr; kernels/dsv4_hc_post_f32_gaudi2.c).
+//   in  x        {n_embd, n_tok}       f32
+//       post     {hc, n_tok}           f32
+//       residual {n_embd, hc, n_tok}   f32
+//   out out      {n_embd, hc, n_tok}   f32
+// Index space: dim0 = ceil(n_embd / 64) 64-lane blocks along e, dim1 = hc,
+// dim2 = n_tok. The kernel's coordinates are {base, t} on x, {h, t} on post
+// and {base, h, t} on residual/out; the access patterns match the launcher's
+// desc_hc_post() operands (gaudi-ops.cpp).
+tpc_lib_api::GlueCodeReturn instantiate_dsv4_hc_post_f32(const tpc_lib_api::HabanaKernelParams * in_defs,
+                                                         tpc_lib_api::HabanaKernelInstantiation * out_defs) {
+    using namespace tpc_lib_api;
+    if (in_defs->inputTensorNr != 3 || in_defs->outputTensorNr != 1) {
+        return GLUE_INCOMPATIBLE_INPUT_SIZE;
+    }
+    for (int i = 0; i < 3; i++) {
+        if (in_defs->inputTensors[i].geometry.dataType != DATA_F32) {
+            return GLUE_INCOMPATIBLE_DATA_TYPE;
+        }
+    }
+    if (in_defs->outputTensors[0].geometry.dataType != DATA_F32) {
+        return GLUE_INCOMPATIBLE_DATA_TYPE;
+    }
+
+    const uint64_t ne  = in_defs->inputTensors[0].geometry.maxSizes[0];  // n_embd (x)
+    const uint64_t ntx = in_defs->inputTensors[0].geometry.maxSizes[1];
+    const uint64_t hc  = in_defs->inputTensors[1].geometry.maxSizes[0];  // hc (post)
+    const uint64_t ntp = in_defs->inputTensors[1].geometry.maxSizes[1];
+    const uint64_t ner = in_defs->inputTensors[2].geometry.maxSizes[0];  // residual
+    const uint64_t hcr = in_defs->inputTensors[2].geometry.maxSizes[1];
+    const uint64_t ntr = in_defs->inputTensors[2].geometry.maxSizes[2];
+    const uint64_t neo = in_defs->outputTensors[0].geometry.maxSizes[0];  // out
+    const uint64_t hco = in_defs->outputTensors[0].geometry.maxSizes[1];
+    const uint64_t nto = in_defs->outputTensors[0].geometry.maxSizes[2];
+    if (ne == 0 || hc == 0 || ntr == 0 || ntx != ntr || ntp != ntr || ner != ne || hcr != hc ||
+        neo != ne || hco != hc || nto != ntr) {
+        return GLUE_INCOMPATIBLE_INPUT_SIZE;
+    }
+
+    out_defs->indexSpaceRank      = 5;
+    out_defs->indexSpaceGeometry[0] = (uint32_t) ((ne + 63) / 64);
+    out_defs->indexSpaceGeometry[1] = (uint32_t) hc;
+    out_defs->indexSpaceGeometry[2] = (uint32_t) ntr;
+    out_defs->indexSpaceGeometry[3] = 1;
+    out_defs->indexSpaceGeometry[4] = 1;
+
+    // x {ne, nt}: 64-lane block along dim0 (index space 0), token along dim1
+    // (index space 2).
+    TensorAccessPattern & px = out_defs->inputTensorAccessPattern[0];
+    px.mapping[0].indexSpaceDim = 0;
+    px.mapping[0].a             = 64;
+    px.mapping[0].start_b       = 0;
+    px.mapping[0].end_b         = 63;
+    px.mapping[1].indexSpaceDim = 2;
+    px.mapping[1].a             = 1;
+    px.mapping[1].start_b       = 0;
+    px.mapping[1].end_b         = 0;
+
+    // post {hc, nt}: head along dim0 (index space 1), token along dim1
+    // (index space 2).
+    TensorAccessPattern & pp = out_defs->inputTensorAccessPattern[1];
+    pp.mapping[0].indexSpaceDim = 1;
+    pp.mapping[0].a             = 1;
+    pp.mapping[0].start_b       = 0;
+    pp.mapping[0].end_b         = 0;
+    pp.mapping[1].indexSpaceDim = 2;
+    pp.mapping[1].a             = 1;
+    pp.mapping[1].start_b       = 0;
+    pp.mapping[1].end_b         = 0;
+
+    // residual / out {ne, hc, nt}: 64-lane block along dim0, head along dim1,
+    // token along dim2.
+    for (int t = 0; t < 2; t++) {
+        TensorAccessPattern & p = t == 0 ? out_defs->inputTensorAccessPattern[2]
+                                         : out_defs->outputTensorAccessPattern[0];
+        p.mapping[0].indexSpaceDim = 0;
+        p.mapping[0].a             = 64;
+        p.mapping[0].start_b       = 0;
+        p.mapping[0].end_b         = 63;
+        p.mapping[1].indexSpaceDim = 1;
+        p.mapping[1].a             = 1;
+        p.mapping[1].start_b       = 0;
+        p.mapping[1].end_b         = 0;
+        p.mapping[2].indexSpaceDim = 2;
+        p.mapping[2].a             = 1;
+        p.mapping[2].start_b       = 0;
+        p.mapping[2].end_b         = 0;
+    }
+
+    return copy_elf(blobs[GGML_GAUDI2_KERNEL_DSV4_HC_POST_F32], out_defs);
+}
+
+// h1443: the dim0-broadcast multiply (GGML_OP_MUL, a {n, k} * b {1, k}):
+//   in  a {n, k} f32   in b {1, k} f32   out {n, k} f32
+// Index space: dim0 = ceil(n / 64) 64-lane blocks along a's dim0, dim1 = k
+// (one b[0, j] scalar per column j). The access patterns match the launcher's
+// dense in()/out() operands (gaudi-ops.cpp desc_mul_dim0).
+tpc_lib_api::GlueCodeReturn instantiate_mul_f32_dim0_bcast(const tpc_lib_api::HabanaKernelParams * in_defs,
+                                                           tpc_lib_api::HabanaKernelInstantiation * out_defs) {
+    using namespace tpc_lib_api;
+    if (!validate_2in_1out(in_defs, DATA_F32, DATA_F32, DATA_F32)) {
+        return GLUE_INCOMPATIBLE_DATA_TYPE;
+    }
+    const uint64_t n = in_defs->inputTensors[0].geometry.maxSizes[0];  // n_embd (a)
+    const uint64_t k = in_defs->inputTensors[0].geometry.maxSizes[1];  // n_expert_used
+    if (n == 0 || k == 0 || in_defs->inputTensors[1].geometry.maxSizes[0] != 1 ||
+        in_defs->inputTensors[1].geometry.maxSizes[1] != k ||
+        in_defs->outputTensors[0].geometry.maxSizes[0] != n ||
+        in_defs->outputTensors[0].geometry.maxSizes[1] != k) {
+        return GLUE_INCOMPATIBLE_INPUT_SIZE;
+    }
+
+    out_defs->indexSpaceRank      = 5;
+    out_defs->indexSpaceGeometry[0] = (uint32_t) ((n + 63) / 64);
+    out_defs->indexSpaceGeometry[1] = (uint32_t) k;
+    out_defs->indexSpaceGeometry[2] = 1;
+    out_defs->indexSpaceGeometry[3] = 1;
+    out_defs->indexSpaceGeometry[4] = 1;
+
+    // a / out {n, k}: 64-lane block along dim0 (index space 0), column along
+    // dim1 (index space 1).
+    for (int t = 0; t < 2; t++) {
+        TensorAccessPattern & p = t == 0 ? out_defs->inputTensorAccessPattern[0]
+                                         : out_defs->outputTensorAccessPattern[0];
+        p.mapping[0].indexSpaceDim = 0;
+        p.mapping[0].a             = 64;
+        p.mapping[0].start_b       = 0;
+        p.mapping[0].end_b         = 63;
+        p.mapping[1].indexSpaceDim = 1;
+        p.mapping[1].a             = 1;
+        p.mapping[1].start_b       = 0;
+        p.mapping[1].end_b         = 0;
+    }
+
+    // b {1, k}: the degenerate dim0 is constant, dim1 is the column j.
+    TensorAccessPattern & pb = out_defs->inputTensorAccessPattern[1];
+    map_dim_const(pb, 0, 1);
+    pb.mapping[1].indexSpaceDim = 1;
+    pb.mapping[1].a             = 1;
+    pb.mapping[1].start_b       = 0;
+    pb.mapping[1].end_b         = 0;
+
+    return copy_elf(blobs[GGML_GAUDI2_KERNEL_MUL_F32_DIM0_BCAST], out_defs);
 }
 
 tpc_lib_api::GlueCodeReturn instantiate_gemv(const tpc_lib_api::HabanaKernelParams * in_defs,
@@ -3804,6 +3965,25 @@ extern "C" tpc_lib_api::GlueCodeReturn InstantiateTpcKernel(
                 case ggml::gaudi::glue::GGML_GAUDI2_KERNEL_SSM_CONV_F32:
                     // h1260: the depthwise f32 SSM conv (2 in / 1 out).
                     return ggml::gaudi::glue::instantiate_ssm_conv_f32(in_defs, out_defs);
+                case ggml::gaudi::glue::GGML_GAUDI2_KERNEL_SIGMOID_EXACT_F32:
+                    // h1440 Item 2: the bit-exact f32 sigmoid (1 in / 1 out,
+                    // flat 64-lane blocks; same geometry as the unary bodies).
+                    return ggml::gaudi::glue::instantiate_unary_f32(in_defs, out_defs, i);
+                case ggml::gaudi::glue::GGML_GAUDI2_KERNEL_DSV4_HC_POST_F32:
+                    // h1441: the fused hyper-connection combine (3 in / 1 out).
+                    return ggml::gaudi::glue::instantiate_dsv4_hc_post_f32(in_defs, out_defs);
+                case ggml::gaudi::glue::GGML_GAUDI2_KERNEL_MUL_F32_SCALAR_BCAST:
+                    // h1441: a {N} * b {1} scalar broadcast (2 in / 1 out); the
+                    // flat-f32 geometry with the {1} second operand.
+                    return ggml::gaudi::glue::instantiate_flat_f32(in_defs, out_defs, i, /*has_scalar*/ true);
+                case ggml::gaudi::glue::GGML_GAUDI2_KERNEL_MUL_F32_DIM0_BCAST:
+                    // h1443: a {n,k} * b {1,k} dim0 broadcast (2 in / 1 out);
+                    // index space {ceil(n/64), k, 1}.
+                    return ggml::gaudi::glue::instantiate_mul_f32_dim0_bcast(in_defs, out_defs);
+                case ggml::gaudi::glue::GGML_GAUDI2_KERNEL_SCALE_F32_EXACT:
+                    // h1443: the bit-exact scalar multiply (2 in / 1 out); the
+                    // same flat-f32 geometry as scale_f32.
+                    return ggml::gaudi::glue::instantiate_flat_f32(in_defs, out_defs, i, /*has_scalar*/ true);
             }
         }
     }

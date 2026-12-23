@@ -21,7 +21,15 @@
 // feeds the next layer. At `-nkvo 0` the conv-state update has the same
 // constraint (its destination is a view of the device-resident cache).
 
+// h1441: the attention-gate strided copy reuses this body; the host twin
+// (tests/test-gaudi-h1441-twin.cpp) compiles this same source with the
+// intrinsics swapped under GAUDI_H1441_HOST_TWIN. The TPC build takes the
+// sync_gaudi2.h branch; the preprocessed source is unchanged.
+#if defined(GAUDI_H1441_HOST_TWIN)
+#include "../tests/h1441-host-twin-shim.h"
+#else
 #include "sync_gaudi2.h"
+#endif
 
 void main(tensor in, tensor out, tensor mailbox, tensor dep_idx, tensor word)
 {

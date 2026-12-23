@@ -247,6 +247,53 @@ class backend_knobs {
     bool claim_concat_off() const { return claim_concat_off_; }
     bool claim_ssm_conv_off() const { return claim_ssm_conv_off_; }
 
+    // h1441: the compound sigmoid islands' claims (Item 0: the fused
+    // hyper-connection combine GGML_OP_DSV4_HC_POST and its {4,1} x2.0 SCALE
+    // operand; Item 1: the scalar-broadcast MUL of the shared-expert / PLE
+    // gates; Item 2: the attention gate's strided 3-D->2-D CONT). Default ON,
+    // `=0` off (not_zero form): unset, empty and any value but exactly "0" are
+    // ON; the literal "0" is the opt-out.
+    bool hc_post() const { return hc_post_; }
+    bool claim_mul_scalar() const { return claim_mul_scalar_; }
+    bool claim_cont_attn() const { return claim_cont_attn_; }
+    // h1443: the dim0-broadcast MUL of the MoE weighted combine (a {2048,8,1}
+    // * b {1,8,1}). Default ON, `=0` off, the same not_zero form.
+    bool claim_mul_dim0() const { return claim_mul_dim0_; }
+
+    // h1443: GGML_GAUDI_CLAIM_CONCAT_DECODE — the NARROW decode-only CONCAT
+    // claim (the 10 Qwen4 indexer packed-row islands; form predicate
+    // gaudi-h1443-claims.h). Default ON, `=0` off (not_zero form, as the h1441
+    // knobs): unset, empty and any value but exactly "0" are ON; the literal
+    // "0" is the opt-out. It does NOT enable the SSM_CONV claim (the
+    // broad GGML_GAUDI_CONCAT_DECODE knob does, and that breaks `-lm mmap`
+    // loads via the loader's 512-token SSM_CONV placement probe).
+    bool claim_concat_decode() const { return claim_concat_decode_; }
+
+    // h1443 (port of the h1431 candidate): GGML_GAUDI_CLAIM_CONT — the
+    // hyper-connection stream mean's decode 2-D strided f32 CONT. Default ON,
+    // `=0` off (not_zero form): unset, empty and any value but exactly "0" are
+    // ON; the literal "0" is the opt-out.
+    bool claim_cont() const { return claim_cont_; }
+
+    // h1440 Item 2: GGML_GAUDI_SIGMOID_EXACT — claim the 141 standalone
+    // decode SIGMOID islands with the bit-exact body
+    // (kernels/sigmoid_exact_f32_gaudi2.c, shape-gated by
+    // gaudi-sigmoid-exact-gate.h). STRICT opt-in, the same strict_on form as
+    // the h1441 knobs: default OFF; unset/empty/exactly "0" are OFF, any
+    // other non-empty value is ON. Independent of GGML_GAUDI_CLAIM_EXTRA,
+    // sp_fusable and the per-op off knobs (SILU and SOFTPLUS stay unclaimed
+    // by this knob). The shipped default stays OFF until the card A/B passes.
+    bool sigmoid_exact() const { return sigmoid_exact_; }
+
+    // h1443: GGML_GAUDI_CLAIM_SCALE_DECODE — claim the 91 standalone decode
+    // SCALE islands (the hyper-connection mixes and the indexer pooled-key
+    // mean) with the bit-exact body (kernels/scale_f32_exact_gaudi2.c,
+    // shape-gated by gaudi-scale-decode-gate.h). Default ON, `=0` off (not_zero
+    // form): unset, empty and any value but exactly "0" are ON; the literal
+    // "0" is the opt-out. Kept separate from the broad scale claim family and
+    // from the h1441 hyper-connection combine weight claim.
+    bool claim_scale_decode() const { return claim_scale_decode_; }
+
     // Test-only: re-read every value from the environment. No production
     // caller invokes it.
     void reset() { load(); }
@@ -342,6 +389,20 @@ class backend_knobs {
         claim_delta_cpy_    = on("GGML_GAUDI_CLAIM_DELTA_CPY");
         claim_concat_off_   = off("GGML_GAUDI_CLAIM_CONCAT");
         claim_ssm_conv_off_ = off("GGML_GAUDI_CLAIM_SSM_CONV");
+        // h1441: default ON, "0" off (see the getters).
+        hc_post_          = not_zero("GGML_GAUDI_HC_POST");
+        claim_mul_scalar_ = not_zero("GGML_GAUDI_CLAIM_MUL_SCALAR");
+        claim_cont_attn_  = not_zero("GGML_GAUDI_CLAIM_CONT_ATTN");
+        // h1443: default ON, "0" off (see the getter).
+        claim_mul_dim0_   = not_zero("GGML_GAUDI_CLAIM_MUL_DIM0");
+        // h1443: narrow CONCAT decode claim; default ON, "0" off.
+        claim_concat_decode_ = not_zero("GGML_GAUDI_CLAIM_CONCAT_DECODE");
+        // h1443 (h1431 candidate): default ON, "0" off (see the getter).
+        claim_cont_        = not_zero("GGML_GAUDI_CLAIM_CONT");
+        // h1440 Item 2: strict opt-in, default OFF (see the getter).
+        sigmoid_exact_    = strict_on("GGML_GAUDI_SIGMOID_EXACT");
+        // h1443: default ON, "0" off (see the getter).
+        claim_scale_decode_ = not_zero("GGML_GAUDI_CLAIM_SCALE_DECODE");
     }
 
     // set and non-empty (compose forwards an unset knob as "")
@@ -415,6 +476,14 @@ class backend_knobs {
     bool        claim_delta_cpy_  = false;
     bool        claim_concat_off_ = false;
     bool        claim_ssm_conv_off_ = false;
+    bool        hc_post_          = true;
+    bool        claim_mul_scalar_ = true;
+    bool        claim_cont_attn_  = true;
+    bool        claim_mul_dim0_   = true;
+    bool        claim_concat_decode_ = true;
+    bool        claim_cont_        = true;
+    bool        sigmoid_exact_    = false;
+    bool        claim_scale_decode_ = true;
 };
 
 // h1377: the wait-loop timeout clock throttle interval. A power of two keeps

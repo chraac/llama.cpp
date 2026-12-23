@@ -17,6 +17,11 @@
 #include "knob_env.h"
 #include "gaudi-env.h"  // h1327: the environment table behind knob_getenv
 #include "gaudi-closer-plan.h"  // h1381/h1382: the closer plan predicates
+#include "gaudi-cont-claim.h"    // h1443 (h1431 port): the CONT claim form predicate
+#include "gaudi-h1441-claims.h"  // h1441: HC post / scalar MUL / attention CONT form predicates
+#include "gaudi-h1443-claims.h"  // h1443: MoE dim0-broadcast MUL and narrow decode-only CONCAT form predicates
+#include "gaudi-sigmoid-exact-gate.h"  // h1440: the exact-SIGMOID claim's decode-form gate
+#include "gaudi-scale-decode-gate.h"  // h1443: the exact-SCALE decode claim's shape gate
 #include "gaudi-ops.h"
 #include "gaudi-qids.h"  // h1381: real TPC launch queue ids in the idle-queue tests
 
@@ -30,6 +35,7 @@
 #include <cstring>
 #include <fstream>
 #include <functional>
+#include <limits>
 #include <sstream>
 #include <string>
 #include <unordered_map>
@@ -1152,4 +1158,1057 @@ TEST(knobs, cast_body_default_shipped_and_unroll) {
     env_writer::setenv("GGML_GAUDI_CAST_BODY", "bogus", 1);
     EXPECT_FALSE(ops_knobs::instance().cast_unroll());
     env_writer::unsetenv("GGML_GAUDI_CAST_BODY");
+}
+
+// h1441: the three compound-sigmoid-island knobs. Default ON, `=0` off:
+// unset, empty and any value but exactly "0" are ON; exactly "0" is OFF.
+TEST(knobs, h1441_claim_knobs_default_on_not_zero) {
+    using ggml::gaudi::backend_knobs;
+
+    const char * names[3] = { "GGML_GAUDI_HC_POST", "GGML_GAUDI_CLAIM_MUL_SCALAR", "GGML_GAUDI_CLAIM_CONT_ATTN" };
+    auto         getter   = [](int i) -> bool {
+        const backend_knobs & k = backend_knobs::instance();
+        return i == 0 ? k.hc_post() : i == 1 ? k.claim_mul_scalar() : k.claim_cont_attn();
+    };
+    std::string saved[3];
+    bool        had[3] = {};
+    for (int i = 0; i < 3; i++) {
+        if (const char * v = std::getenv(names[i])) {
+            had[i]   = true;
+            saved[i] = v;
+        }
+    }
+
+    for (int i = 0; i < 3; i++) {
+        env_writer::unsetenv(names[i]);
+        EXPECT_TRUE(getter(i)) << names[i] << " unset";
+        env_writer::setenv(names[i], "", 1);
+        EXPECT_TRUE(getter(i)) << names[i] << " empty";
+        env_writer::setenv(names[i], "0", 1);
+        EXPECT_FALSE(getter(i)) << names[i] << "=\"0\"";
+        for (const char * v : { "1", "on", "yes" }) {
+            env_writer::setenv(names[i], v, 1);
+            EXPECT_TRUE(getter(i)) << names[i] << "=\"" << v << "\"";
+        }
+        env_writer::unsetenv(names[i]);
+        EXPECT_TRUE(getter(i)) << names[i] << " restored unset";
+    }
+    for (int i = 0; i < 3; i++) {
+        if (had[i]) {
+            env_writer::setenv(names[i], saved[i].c_str(), 1);
+        }
+    }
+}
+
+// h1441: the form predicates (gaudi-h1441-claims.h) against the Qwen4 graph
+// forms and their refusals. Admitted: the DSV4_HC_POST identity comb at decode
+// and prefill, its {4,1} x2.0 SIGMOID-fed SCALE, the scalar-b MUL over
+// {2048,1} and {2048,4,1}, and the attention gate's strided CONT. Everything
+// else stays on the CPU.
+TEST(knobs, h1441_form_predicates_model_shapes_and_refusals) {
+    struct ggml_init_params ip = {
+        /*.mem_size   =*/ ggml_tensor_overhead() * 128 + ggml_graph_overhead(),
+        /*.mem_buffer =*/ nullptr,
+        /*.no_alloc   =*/ true,
+    };
+    ggml_context * ctx = ggml_init(ip);
+    ASSERT_NE(ctx, nullptr);
+
+    using ggml::gaudi::cont_attn_claim_refusal;
+    using ggml::gaudi::hc_post_claim_refusal;
+    using ggml::gaudi::hc_post_scale_claim_refusal;
+    using ggml::gaudi::mul_scalar_claim_refusal;
+
+    // --- A: GGML_OP_DSV4_HC_POST ------------------------------------------
+    {
+        ggml_tensor * x  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 2048, 1);
+        ggml_tensor * r  = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 2048, 4, 1);
+        ggml_tensor * p  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 4, 1);
+        ggml_tensor * op = ggml_dsv4_hc_post(ctx, x, r, p, nullptr);
+        ASSERT_EQ(op->op, GGML_OP_DSV4_HC_POST);
+        EXPECT_EQ(hc_post_claim_refusal(op), nullptr) << "decode shape";
+
+        // every n_tokens is admitted: the resolve probe builds at
+        // n_tokens_per_seq * n_seqs, so prefill must be claimable too.
+        ggml_tensor * x8  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 2048, 8);
+        ggml_tensor * r8  = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 2048, 4, 8);
+        ggml_tensor * p8  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 4, 8);
+        ggml_tensor * op8 = ggml_dsv4_hc_post(ctx, x8, r8, p8, nullptr);
+        EXPECT_EQ(hc_post_claim_refusal(op8), nullptr) << "prefill shape";
+
+        // comb != nullptr is refused (the op is claimed for the identity comb
+        // only).
+        ggml_tensor * comb = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 4, 4, 1);
+        ggml_tensor * opc  = ggml_dsv4_hc_post(ctx, x, r, p, comb);
+        EXPECT_STREQ(hc_post_claim_refusal(opc), "comb != nullptr");
+
+        // non-F32 stays on the CPU (ggml_dsv4_hc_post admits F32/BF16 only).
+        ggml_tensor * xh  = ggml_new_tensor_3d(ctx, GGML_TYPE_BF16, 2048, 1, 1);
+        ggml_tensor * rh  = ggml_new_tensor_3d(ctx, GGML_TYPE_BF16, 2048, 4, 1);
+        ggml_tensor * ph  = ggml_new_tensor_2d(ctx, GGML_TYPE_BF16, 4, 1);
+        ggml_tensor * oph = ggml_dsv4_hc_post(ctx, xh, rh, ph, nullptr);
+        EXPECT_STREQ(hc_post_claim_refusal(oph), "not F32");
+    }
+
+    // --- A: the {4,1} x2.0 SCALE that feeds the fused op -------------------
+    {
+        ggml_tensor * inject = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 4, 1);
+        ggml_tensor * sig    = ggml_sigmoid(ctx, inject);
+        ggml_tensor * w      = ggml_scale(ctx, sig, 2.0f);
+        EXPECT_EQ(hc_post_scale_claim_refusal(w), nullptr) << "the HC post weight";
+
+        ggml_tensor * w3 = ggml_scale(ctx, sig, 3.0f);
+        EXPECT_STREQ(hc_post_scale_claim_refusal(w3), "scale != 2.0");
+
+        ggml_tensor * wb = ggml_scale_bias(ctx, sig, 2.0f, 0.5f);
+        EXPECT_STREQ(hc_post_scale_claim_refusal(wb), "bias != 0");
+
+        // decode-only: at n_tokens > 1 w is {4, T}, not the tiny {4,1}.
+        ggml_tensor * inject8 = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 4, 8);
+        ggml_tensor * sig8    = ggml_sigmoid(ctx, inject8);
+        ggml_tensor * w8      = ggml_scale(ctx, sig8, 2.0f);
+        EXPECT_STREQ(hc_post_scale_claim_refusal(w8), "not the HC post weight shape {4,1}");
+
+        // the producer must be the SIGMOID (no other SCALE node is admitted).
+        ggml_tensor * ns = ggml_scale(ctx, inject, 2.0f);
+        EXPECT_STREQ(hc_post_scale_claim_refusal(ns), "src not SIGMOID");
+    }
+
+    // --- B: the scalar-broadcast MUL --------------------------------------
+    {
+        ggml_tensor * a  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 2048, 1);
+        ggml_tensor * b  = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 1);
+        ggml_tensor * m  = ggml_mul(ctx, a, b);
+        EXPECT_EQ(mul_scalar_claim_refusal(m), nullptr) << "shared_expert_gate shape";
+
+        ggml_tensor * ap = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 2048, 4, 1);
+        ggml_tensor * mp = ggml_mul(ctx, ap, b);
+        EXPECT_EQ(mul_scalar_claim_refusal(mp), nullptr) << "ple_gate {2048,4,1} shape";
+
+        ggml_tensor * w  = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 2048);
+        ggml_tensor * mw = ggml_mul(ctx, a, w);
+        EXPECT_STREQ(mul_scalar_claim_refusal(mw), "b not scalar {1,1}");
+
+        ggml_tensor * s1    = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 2048, 1);
+        ggml_tensor * msame = ggml_mul(ctx, a, s1);
+        EXPECT_NE(mul_scalar_claim_refusal(msame), nullptr) << "same-shape MUL is the existing claim's";
+
+        ggml_tensor * a1 = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 1, 4);
+        ggml_tensor * m1 = ggml_mul(ctx, a1, b);
+        EXPECT_STREQ(mul_scalar_claim_refusal(m1), "a dim0 == 1 (same-shape/broadcast form owns it)");
+
+        ggml_tensor * af = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, 2048, 1);
+        ggml_tensor * bf = ggml_new_tensor_1d(ctx, GGML_TYPE_F16, 1);
+        ggml_tensor * mf = ggml_mul(ctx, af, bf);
+        EXPECT_STREQ(mul_scalar_claim_refusal(mf), "not F32");
+    }
+
+    // --- C: the attention gate's strided CONT ------------------------------
+    {
+        ggml_tensor * qfull = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 8192, 1);
+        ggml_tensor * gate =
+            ggml_view_3d(ctx, qfull, 256, 16, 1, 4 * 256 * 2, 4 * 256 * 2 * 16, 4 * 256);
+        ggml_tensor * c = ggml_cont_2d(ctx, gate, 256 * 16, 1);
+        ASSERT_EQ(c->op, GGML_OP_CONT);
+        EXPECT_EQ(cont_attn_claim_refusal(c), nullptr) << "attention gate decode form";
+
+        // the Q half of the same packed view (offset 0) is not the gate.
+        ggml_tensor * qview = ggml_view_3d(ctx, qfull, 256, 16, 1, 4 * 256 * 2, 4 * 256 * 2 * 16, 0);
+        ggml_tensor * cq    = ggml_cont_2d(ctx, qview, 256 * 16, 1);
+        EXPECT_STREQ(cont_attn_claim_refusal(cq), "not the gate half offset");
+
+        // decode only: prefill stays on the CPU.
+        ggml_tensor * qfull8 = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 8192, 8);
+        ggml_tensor * gate8 =
+            ggml_view_3d(ctx, qfull8, 256, 16, 8, 4 * 256 * 2, 4 * 256 * 2 * 16, 4 * 256);
+        ggml_tensor * c8 = ggml_cont_2d(ctx, gate8, 256 * 16, 8);
+        EXPECT_STREQ(cont_attn_claim_refusal(c8), "not decode 2-D dst");
+
+        // the h1431 stream-mean 2-D densify (2-D view, dense dim0) is not
+        // admitted by this predicate.
+        ggml_tensor * gated = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 2048, 4, 1);
+        ggml_tensor * mixed = ggml_view_2d(ctx, gated, 2048, 1, 2048 * 4 * 4, 0);
+        ggml_tensor * c2    = ggml_cont(ctx, mixed);
+        EXPECT_STREQ(cont_attn_claim_refusal(c2), "not the packed Q+gate row stride");
+
+        // a non-doubled row stride is not the packed Q+gate layout.
+        ggml_tensor * gs = ggml_view_3d(ctx, qfull, 256, 16, 1, 4 * 256, 4 * 256 * 16, 4 * 256);
+        ggml_tensor * cs = ggml_cont_2d(ctx, gs, 256 * 16, 1);
+        EXPECT_STREQ(cont_attn_claim_refusal(cs), "not the packed Q+gate row stride");
+
+        // non-F32 stays on the CPU.
+        ggml_tensor * qf16 = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, 8192, 1);
+        ggml_tensor * gf16 = ggml_view_3d(ctx, qf16, 256, 16, 1, 2 * 256 * 2, 2 * 256 * 2 * 16, 2 * 256);
+        ggml_tensor * cf16 = ggml_cont_2d(ctx, gf16, 256 * 16, 1);
+        EXPECT_STREQ(cont_attn_claim_refusal(cf16), "not F32");
+    }
+
+    ggml_free(ctx);
+}
+
+// h1443: GGML_GAUDI_CLAIM_MUL_DIM0 is default ON, `=0` off: ON for unset,
+// empty and any value but exactly "0"; OFF for exactly "0".
+TEST(knobs, h1443_claim_mul_dim0_knob_default_on_not_zero) {
+    using ggml::gaudi::backend_knobs;
+    const char * name = "GGML_GAUDI_CLAIM_MUL_DIM0";
+    const char * orig = std::getenv(name);
+    const std::string saved = orig != nullptr ? orig : "";
+
+    env_writer::unsetenv(name);
+    EXPECT_TRUE(backend_knobs::instance().claim_mul_dim0()) << "unset";
+    env_writer::setenv(name, "", 1);
+    EXPECT_TRUE(backend_knobs::instance().claim_mul_dim0()) << "empty";
+    env_writer::setenv(name, "0", 1);
+    EXPECT_FALSE(backend_knobs::instance().claim_mul_dim0()) << "\"0\"";
+    for (const char * v : { "1", "on", "yes" }) {
+        env_writer::setenv(name, v, 1);
+        EXPECT_TRUE(backend_knobs::instance().claim_mul_dim0()) << "\"" << v << "\"";
+    }
+    env_writer::unsetenv(name);
+    EXPECT_TRUE(backend_knobs::instance().claim_mul_dim0()) << "restored unset";
+    if (orig != nullptr) {
+        env_writer::setenv(name, saved.c_str(), 1);
+    }
+}
+
+// h1443: the dim0-broadcast MUL form predicate (gaudi-h1443-claims.h) against
+// the Qwen4 MoE weighted-combine shape and its refusals. Admitted: the decode
+// {2048,8,1} x {1,8,1} f32 form. Refused: the hc-combine k=4 form, prefill,
+// scalar and same-shape b, non-f32, non-contiguous b, and non-MUL nodes.
+TEST(knobs, h1443_mul_dim0_form_predicates_model_shape_and_refusals) {
+    struct ggml_init_params ip = {
+        /*.mem_size   =*/ ggml_tensor_overhead() * 128 + ggml_graph_overhead(),
+        /*.mem_buffer =*/ nullptr,
+        /*.no_alloc   =*/ true,
+    };
+    ggml_context * ctx = ggml_init(ip);
+    ASSERT_NE(ctx, nullptr);
+
+    using ggml::gaudi::mul_dim0_claim_refusal;
+
+    // --- the admitted MoE weighted-combine decode form {2048,8,1} x {1,8,1} ---
+    ggml_tensor * a = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 2048, 8, 1);
+    ggml_tensor * b = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 1, 8, 1);
+    ggml_tensor * m = ggml_mul(ctx, a, b);
+    ASSERT_EQ(m->op, GGML_OP_MUL);
+    EXPECT_EQ(m->ne[0], 2048);
+    EXPECT_EQ(m->ne[1], 8);
+    EXPECT_EQ(m->ne[2], 1);
+    EXPECT_EQ(mul_dim0_claim_refusal(m), nullptr) << "MoE weighted-combine shape";
+
+    // the hc-combine multiply is {2048,4,1} x {1,4,1}: a different family.
+    ggml_tensor * ah = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 2048, 4, 1);
+    ggml_tensor * bh = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 1, 4, 1);
+    ggml_tensor * mh = ggml_mul(ctx, ah, bh);
+    EXPECT_STREQ(mul_dim0_claim_refusal(mh), "not the MoE weighted shape {2048,8,1}");
+
+    // decode only: a prefill-shaped pair (token axis 2) stays on the CPU.
+    ggml_tensor * a8 = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 2048, 8, 2);
+    ggml_tensor * b8 = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 1, 8, 2);
+    ggml_tensor * m8 = ggml_mul(ctx, a8, b8);
+    EXPECT_STREQ(mul_dim0_claim_refusal(m8), "not decode (token axis != 1)");
+
+    // the scalar-broadcast form (b {1,1,1}) is the h1441 claim's, not this one.
+    ggml_tensor * bs = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 1);
+    ggml_tensor * ms = ggml_mul(ctx, a, bs);
+    EXPECT_STREQ(mul_dim0_claim_refusal(ms), "b not {1,8,1,1}");
+
+    // a same-shape b is the existing MUL claim's, not this one.
+    ggml_tensor * bfull  = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 2048, 8, 1);
+    ggml_tensor * mfull  = ggml_mul(ctx, a, bfull);
+    EXPECT_STREQ(mul_dim0_claim_refusal(mfull), "b not {1,8,1,1}");
+
+    // non-contiguous b (dim1 stride 8 B instead of 4 B) is refused.
+    ggml_tensor * bbase = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 1, 16, 1);
+    ggml_tensor * bnc   = ggml_view_3d(ctx, bbase, 1, 8, 1, 2 * 4, 2 * 4 * 16, 0);
+    ggml_tensor * mnc   = ggml_mul(ctx, a, bnc);
+    EXPECT_STREQ(mul_dim0_claim_refusal(mnc), "not contiguous");
+
+    // non-F32 stays on the CPU.
+    ggml_tensor * af = ggml_new_tensor_3d(ctx, GGML_TYPE_F16, 2048, 8, 1);
+    ggml_tensor * bf = ggml_new_tensor_3d(ctx, GGML_TYPE_F16, 1, 8, 1);
+    ggml_tensor * mf = ggml_mul(ctx, af, bf);
+    EXPECT_STREQ(mul_dim0_claim_refusal(mf), "not F32");
+
+    // a non-MUL node is refused.
+    ggml_tensor * ma = ggml_add(ctx, a, a);
+    EXPECT_STREQ(mul_dim0_claim_refusal(ma), "not MUL");
+
+    ggml_free(ctx);
+}
+
+// h1440 Item 2: GGML_GAUDI_SIGMOID_EXACT is strict opt-in like the h1441
+// knobs: default OFF; OFF for unset, empty and exactly "0"; ON for any other
+// non-empty value.
+TEST(knobs, h1440_sigmoid_exact_knob_strict_opt_in_default_off) {
+    using ggml::gaudi::backend_knobs;
+    const char * name = "GGML_GAUDI_SIGMOID_EXACT";
+
+    env_writer::unsetenv(name);
+    EXPECT_FALSE(backend_knobs::instance().sigmoid_exact()) << "unset";
+    env_writer::setenv(name, "", 1);
+    EXPECT_FALSE(backend_knobs::instance().sigmoid_exact()) << "empty";
+    env_writer::setenv(name, "0", 1);
+    EXPECT_FALSE(backend_knobs::instance().sigmoid_exact()) << "\"0\"";
+    for (const char * v : { "1", "on", "yes", "00" }) {
+        env_writer::setenv(name, v, 1);
+        EXPECT_TRUE(backend_knobs::instance().sigmoid_exact()) << "\"" << v << "\"";
+    }
+    env_writer::unsetenv(name);
+    EXPECT_FALSE(backend_knobs::instance().sigmoid_exact()) << "restored unset";
+}
+
+// h1440 Item 2: the SIGMOID exact-claim shape gate
+// (gaudi-sigmoid-exact-gate.h). Admitted: exactly the three large decode forms
+// (hc_gate {8192}, z gate {128,32} view of the 12288-wide qkvz row, attention
+// gate dense {4096}). The three tiny forms are refused with stable strings:
+// hc_inject {4,1} (80), beta {1,32} (30) and the scalar {1,1} (41). Also
+// refused: prefill, every other shape/stride, non-f32, non-contiguous sources,
+// and non-SIGMOID/non-UNARY nodes.
+TEST(knobs, h1440_sigmoid_exact_form_predicates_model_shapes_and_refusals) {
+    struct ggml_init_params ip = {
+        /*.mem_size   =*/ ggml_tensor_overhead() * 128 + ggml_graph_overhead(),
+        /*.mem_buffer =*/ nullptr,
+        /*.no_alloc   =*/ true,
+    };
+    ggml_context * ctx = ggml_init(ip);
+    ASSERT_NE(ctx, nullptr);
+
+    using ggml::gaudi::sigmoid_exact_claim_refusal;
+    using ggml::gaudi::sigmoid_exact_form_refusal;
+
+    // --- the three admitted decode model forms ------------------------------
+    // hc_gate: dense {8192, 1} (build_hc_mix: gate = w_up {256, 8192} * lo).
+    ggml_tensor * hc_src = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 8192);
+    ggml_tensor * hc     = ggml_sigmoid(ctx, hc_src);
+    ASSERT_EQ(hc->ne[0], 8192);
+    ASSERT_EQ(hc->ne[1], 1);
+    ASSERT_EQ(hc_src->nb[1], (size_t) 32768);
+    ASSERT_EQ(hc_src->nb[2], (size_t) 32768);
+    ASSERT_EQ(hc_src->nb[3], (size_t) 32768);
+    EXPECT_EQ(sigmoid_exact_claim_refusal(hc), nullptr) << "hc_gate decode form";
+
+    // beta gate: ba {64, 1} -> view_4d(1, 32, 1, 1, nb1=4, nb2=256, nb3=256).
+    // TINY FORM, refused since h1443b (the 2026-12-23 card A/B).
+    ggml_tensor * ba   = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 64, 1);
+    ggml_tensor * beta = ggml_view_4d(ctx, ba, 1, 32, 1, 1, 4, ba->nb[1], ba->nb[1], 0);
+    ASSERT_EQ(ba->nb[1], (size_t) 256);
+    ASSERT_EQ(beta->nb[1], (size_t) 4);
+    ASSERT_EQ(beta->nb[2], (size_t) 256);
+    ASSERT_EQ(beta->nb[3], (size_t) 256);
+    ggml_tensor * beta_sig = ggml_sigmoid(ctx, beta);
+    EXPECT_STREQ(sigmoid_exact_claim_refusal(beta_sig), "tiny form refused: beta {1,32}")
+        << "beta gate is a tiny form";
+
+    // z gate: qkvz {12288, 1} -> z view_2d(4096,1, nb1=49152) ->
+    // view_4d(128, 32, 1, 1, nb1=512, nb2=49152, nb3=49152)
+    ggml_tensor * qkvz = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 12288, 1);
+    ggml_tensor * z2d  = ggml_view_2d(ctx, qkvz, 4096, 1, qkvz->nb[1], 8192 * 4);
+    ggml_tensor * z    = ggml_view_4d(ctx, z2d, 128, 32, 1, 1, 512, z2d->nb[1], z2d->nb[1], 0);
+    ASSERT_EQ(qkvz->nb[1], (size_t) 49152);
+    ASSERT_EQ(z->nb[1], (size_t) 512);
+    ASSERT_EQ(z->nb[2], (size_t) 49152);
+    ASSERT_EQ(z->nb[3], (size_t) 49152);
+    ggml_tensor * z_sig = ggml_sigmoid(ctx, z);
+    EXPECT_EQ(sigmoid_exact_claim_refusal(z_sig), nullptr) << "z gate decode form";
+
+    // --- prefill: token/sequence dimension > 1 is refused -------------------
+    ggml_tensor * hc_pre_src = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 8192, 2);
+    ggml_tensor * hc_pre     = ggml_sigmoid(ctx, hc_pre_src);
+    EXPECT_STREQ(sigmoid_exact_claim_refusal(hc_pre), "token dimension > 1") << "hc_gate prefill";
+
+    ggml_tensor * ba8   = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 64, 2);
+    ggml_tensor * beta8 = ggml_view_4d(ctx, ba8, 1, 32, 2, 1, 4, ba8->nb[1], ba8->nb[1] * 2, 0);
+    ggml_tensor * beta_pre = ggml_sigmoid(ctx, beta8);
+    EXPECT_STREQ(sigmoid_exact_claim_refusal(beta_pre), "token dimension > 1") << "beta prefill";
+
+    ggml_tensor * qkvz8 = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 12288, 2);
+    ggml_tensor * z2d8  = ggml_view_2d(ctx, qkvz8, 4096, 2, qkvz8->nb[1], 8192 * 4);
+    ggml_tensor * z8    = ggml_view_4d(ctx, z2d8, 128, 32, 2, 1, 512, z2d8->nb[1], z2d8->nb[1] * 2, 0);
+    ggml_tensor * z_pre = ggml_sigmoid(ctx, z8);
+    EXPECT_STREQ(sigmoid_exact_claim_refusal(z_pre), "token dimension > 1") << "z prefill";
+
+    // --- dense shapes of the same element counts are not the views ----------
+    ggml_tensor * dense_beta = ggml_sigmoid(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 1, 32));
+    EXPECT_STREQ(sigmoid_exact_claim_refusal(dense_beta), "tiny form refused: beta {1,32}")
+        << "the unaligned fixture's dense {1,32} reshape is refused as a tiny form";
+
+    ggml_tensor * dense_z = ggml_sigmoid(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 128, 32));
+    EXPECT_STREQ(sigmoid_exact_claim_refusal(dense_z), "z gate stride mismatch");
+
+    ggml_tensor * dense_256 = ggml_sigmoid(ctx, ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 256));
+    EXPECT_STREQ(sigmoid_exact_claim_refusal(dense_256), "not a decode model form");
+
+    // the attention gate's cont_2d output IS dense {4096, 1} (admitted since the
+    // 2026-12-23 widening; before it this case was refused)
+    ggml_tensor * dense_4096 = ggml_sigmoid(ctx, ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 4096));
+    EXPECT_EQ(sigmoid_exact_claim_refusal(dense_4096), nullptr) << "attention gate decode form";
+
+    // --- the three compound-island forms (h1441): all tiny, all refused -------
+    // hc_inject: lo_inject {260, 1} -> view_2d(4, 1, nb1 = 1040, offset 256 * 4)
+    ggml_tensor * lo_inject = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 260, 1);
+    ggml_tensor * inject    = ggml_view_2d(ctx, lo_inject, 4, 1, lo_inject->nb[1], 256 * 4);
+    ASSERT_EQ(lo_inject->nb[1], (size_t) 1040);
+    ASSERT_EQ(inject->nb[2], (size_t) 1040);
+    ggml_tensor * inject_sig = ggml_sigmoid(ctx, inject);
+    EXPECT_STREQ(sigmoid_exact_claim_refusal(inject_sig), "tiny form refused: hc_inject {4,1}")
+        << "hc_inject is a tiny form";
+
+    ggml_tensor * lo_inject8 = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 260, 2);
+    ggml_tensor * inject8    = ggml_view_2d(ctx, lo_inject8, 4, 2, lo_inject8->nb[1], 256 * 4);
+    // a two-token inject view is strided (nb1 = 1040 for 4 columns), so the
+    // generic contiguity check refuses it first; a dense {4, 2} passes the
+    // generic checks and gets the tiny refusal from the branch
+    EXPECT_STREQ(sigmoid_exact_claim_refusal(ggml_sigmoid(ctx, inject8)), "source not contiguous")
+        << "hc_inject prefill view";
+    EXPECT_STREQ(sigmoid_exact_claim_refusal(ggml_sigmoid(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 4, 2))),
+                 "tiny form refused: hc_inject {4,1}") << "hc_inject prefill, dense";
+
+    // shared-expert gate scalar and PLE gate: dense {1, 1}
+    ggml_tensor * scalar_sig = ggml_sigmoid(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 1, 1));
+    EXPECT_STREQ(sigmoid_exact_claim_refusal(scalar_sig), "tiny form refused: scalar {1,1}")
+        << "scalar gate is a tiny form";
+    EXPECT_STREQ(sigmoid_exact_claim_refusal(ggml_sigmoid(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 1, 2))),
+                 "tiny form refused: scalar {1,1}") << "scalar gate prefill";
+
+    // attention gate at prefill: {4096, 2}
+    EXPECT_STREQ(sigmoid_exact_claim_refusal(ggml_sigmoid(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 4096, 2))),
+                 "token dimension > 1") << "attention gate prefill";
+
+    ggml_tensor * dense_64 = ggml_sigmoid(ctx, ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 64));
+    EXPECT_STREQ(sigmoid_exact_claim_refusal(dense_64), "not a decode model form");
+
+    // --- non-contiguous source (same extents, wrong stride) -----------------
+    ggml_tensor * base_big = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 64, 64);
+    ggml_tensor * nc_beta  = ggml_view_4d(ctx, base_big, 1, 32, 1, 1, 8, 8 * 32, 8 * 32, 0);
+    ggml_tensor * nc_sig   = ggml_sigmoid(ctx, nc_beta);
+    EXPECT_STREQ(sigmoid_exact_claim_refusal(nc_sig), "source not contiguous");
+
+    // hc_gate extents with a non-dense word stride: contiguity ignores dim1/2
+    // (ne == 1 there), so the exact-form check catches the stride.
+    ggml_tensor * base_hc = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 16384);
+    ggml_tensor * hc_bad  = ggml_view_4d(ctx, base_hc, 8192, 1, 1, 1, 32772, 32772, 32772, 0);
+    ggml_tensor * hc_bad_sig = ggml_sigmoid(ctx, hc_bad);
+    EXPECT_STREQ(sigmoid_exact_claim_refusal(hc_bad_sig), "hc_gate stride mismatch");
+
+    // --- non-f32, other unaries, non-unary ----------------------------------
+    ggml_tensor * hc_f16     = ggml_sigmoid(ctx, ggml_new_tensor_1d(ctx, GGML_TYPE_F16, 8192));
+    EXPECT_STREQ(sigmoid_exact_claim_refusal(hc_f16), "not F32");
+
+    ggml_tensor * silu_8192 = ggml_silu(ctx, hc_src);
+    EXPECT_STREQ(sigmoid_exact_claim_refusal(silu_8192), "not SIGMOID")
+        << "SILU stays unclaimed by this knob's gate";
+
+    ggml_tensor * add_8192 = ggml_add(ctx, hc_src, hc_src);
+    EXPECT_STREQ(sigmoid_exact_claim_refusal(add_8192), "not UNARY");
+    EXPECT_STREQ(sigmoid_exact_claim_refusal(nullptr), "not UNARY");
+
+    // --- pure form check: destination layout and shape -----------------------
+    {
+        const int64_t sne[4] = { 8192, 1, 1, 1 };
+        const size_t  snb[4] = { 4, 32768, 32768, 32768 };
+        int64_t       dne[4] = { 8192, 1, 1, 1 };
+        size_t        dnb[4] = { 4, 32768, 32768, 32768 };
+        EXPECT_EQ(sigmoid_exact_form_refusal(true, true, sne, snb, dne, dnb), nullptr);
+
+        size_t bad_nb[4] = { 4, 32768, 65536, 32768 };
+        EXPECT_STREQ(sigmoid_exact_form_refusal(true, true, sne, snb, dne, bad_nb), "dst not dense");
+
+        int64_t bad_ne[4] = { 8192, 2, 1, 1 };
+        EXPECT_STREQ(sigmoid_exact_form_refusal(true, true, sne, snb, bad_ne, dnb), "dst shape != src shape");
+
+        int64_t zero_ne[4] = { 0, 1, 1, 1 };
+        EXPECT_STREQ(sigmoid_exact_form_refusal(true, true, zero_ne, snb, zero_ne, dnb), "empty");
+
+        size_t bad_snb0[4] = { 8, 32768, 32768, 32768 };
+        EXPECT_STREQ(sigmoid_exact_form_refusal(true, true, sne, bad_snb0, dne, dnb), "source dim0 not dense");
+
+        EXPECT_STREQ(sigmoid_exact_form_refusal(false, true, sne, snb, dne, dnb), "not F32");
+        EXPECT_STREQ(sigmoid_exact_form_refusal(true, false, sne, snb, dne, dnb), "not F32");
+    }
+
+    ggml_free(ctx);
+}
+
+
+// h1443: GGML_GAUDI_CLAIM_SCALE_DECODE is default ON, `=0` off: ON for unset,
+// empty and any value but exactly "0"; OFF for exactly "0".
+TEST(knobs, h1443_claim_scale_decode_knob_default_on_not_zero) {
+    using ggml::gaudi::backend_knobs;
+    const char * name = "GGML_GAUDI_CLAIM_SCALE_DECODE";
+    const char * orig = std::getenv(name);
+    const std::string saved = orig != nullptr ? orig : "";
+
+    env_writer::unsetenv(name);
+    EXPECT_TRUE(backend_knobs::instance().claim_scale_decode()) << "unset";
+    env_writer::setenv(name, "", 1);
+    EXPECT_TRUE(backend_knobs::instance().claim_scale_decode()) << "empty";
+    env_writer::setenv(name, "0", 1);
+    EXPECT_FALSE(backend_knobs::instance().claim_scale_decode()) << "\"0\"";
+    for (const char * v : { "1", "on", "yes" }) {
+        env_writer::setenv(name, v, 1);
+        EXPECT_TRUE(backend_knobs::instance().claim_scale_decode()) << "\"" << v << "\"";
+    }
+    env_writer::unsetenv(name);
+    EXPECT_TRUE(backend_knobs::instance().claim_scale_decode()) << "restored unset";
+    if (orig != nullptr) {
+        env_writer::setenv(name, saved.c_str(), 1);
+    }
+}
+
+// h1443: the SCALE exact-claim shape gate (gaudi-scale-decode-gate.h).
+// Admitted: the two decode model forms — the hyper-connection mix / head
+// result_norm dense {2048,1} and the indexer pooled-key mean dense {128,1},
+// both at scale 1/hc = 1/kpool = 0.25. Refused: prefill, biased scales,
+// non-finite scales, the h1441 {4,1} x2.0 combine weight, other shapes,
+// non-f32, non-contiguous layouts, and non-SCALE nodes.
+TEST(knobs, h1443_scale_decode_form_predicates_model_shapes_and_refusals) {
+    struct ggml_init_params ip = {
+        /*.mem_size   =*/ ggml_tensor_overhead() * 128 + ggml_graph_overhead(),
+        /*.mem_buffer =*/ nullptr,
+        /*.no_alloc   =*/ true,
+    };
+    ggml_context * ctx = ggml_init(ip);
+    ASSERT_NE(ctx, nullptr);
+
+    using ggml::gaudi::scale_decode_claim_refusal;
+    using ggml::gaudi::scale_decode_form_refusal;
+
+    // --- the two admitted decode model forms --------------------------------
+    ggml_tensor * mixed_src = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 2048, 1);
+    ggml_tensor * mixed     = ggml_scale(ctx, mixed_src, 0.25f);
+    ASSERT_EQ(mixed->ne[0], 2048);
+    ASSERT_EQ(mixed->ne[1], 1);
+    ASSERT_EQ(mixed_src->nb[1], (size_t) 8192);
+    EXPECT_EQ(scale_decode_claim_refusal(mixed), nullptr) << "hc_mixed / result_norm decode form";
+
+    ggml_tensor * pooled_src = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 128, 1);
+    ggml_tensor * pooled     = ggml_scale(ctx, pooled_src, 0.25f);
+    ASSERT_EQ(pooled_src->nb[1], (size_t) 512);
+    EXPECT_EQ(scale_decode_claim_refusal(pooled), nullptr) << "indexer pooled-key decode form";
+
+    // --- prefill / multi-token: token axis (dim1) > 1 ------------------------
+    EXPECT_STREQ(scale_decode_claim_refusal(ggml_scale(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 2048, 2), 0.25f)),
+                 "token dimension > 1") << "mixed prefill";
+    EXPECT_STREQ(scale_decode_claim_refusal(ggml_scale(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 128, 2), 0.25f)),
+                 "token dimension > 1") << "pooled prefill";
+
+    // --- biased scale refused, any bias value --------------------------------
+    EXPECT_STREQ(scale_decode_claim_refusal(ggml_scale_bias(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 2048, 1), 0.25f,
+                                                             1.0f)),
+                 "bias != 0");
+    EXPECT_STREQ(scale_decode_claim_refusal(ggml_scale_bias(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 128, 1), 0.25f,
+                                                             -1e-30f)),
+                 "bias != 0");
+
+    // --- non-finite scale refused --------------------------------------------
+    EXPECT_STREQ(scale_decode_claim_refusal(ggml_scale(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 2048, 1),
+                                                       std::numeric_limits<float>::infinity())),
+                 "scale not finite");
+    EXPECT_STREQ(scale_decode_claim_refusal(ggml_scale(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 2048, 1),
+                                                       std::numeric_limits<float>::quiet_NaN())),
+                 "scale not finite");
+
+    // --- the h1441 {4,1} x2.0 hyper-connection weight is NOT this form -------
+    ggml_tensor * hc_w = ggml_scale(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 4, 1), 2.0f);
+    EXPECT_STREQ(scale_decode_claim_refusal(hc_w), "not a decode model form")
+        << "the {4,1} x2.0 combine weight stays with its own claim";
+
+    // --- other shapes / non-f32 / non-SCALE -----------------------------------
+    EXPECT_STREQ(scale_decode_claim_refusal(ggml_scale(ctx, ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 64), 0.25f)),
+                 "not a decode model form");
+    EXPECT_STREQ(scale_decode_claim_refusal(ggml_scale(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 256, 1), 0.25f)),
+                 "not a decode model form");
+    EXPECT_STREQ(scale_decode_claim_refusal(ggml_scale(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_F16, 2048, 1), 0.25f)),
+                 "not F32");
+    EXPECT_STREQ(scale_decode_claim_refusal(ggml_add(ctx, mixed_src, mixed_src)), "not SCALE");
+    EXPECT_STREQ(scale_decode_claim_refusal(nullptr), "not SCALE");
+
+    // --- pure form check: layout, shape, dims ---------------------------------
+    {
+        const int64_t sne[4] = { 2048, 1, 1, 1 };
+        const size_t  snb[4] = { 4, 8192, 8192, 8192 };
+        int64_t       dne[4] = { 2048, 1, 1, 1 };
+        size_t        dnb[4] = { 4, 8192, 8192, 8192 };
+        EXPECT_EQ(scale_decode_form_refusal(true, true, sne, snb, dne, dnb, 0.25f, 0.0f), nullptr);
+
+        const int64_t p_ne[4] = { 128, 1, 1, 1 };
+        const size_t  p_nb[4] = { 4, 512, 512, 512 };
+        EXPECT_EQ(scale_decode_form_refusal(true, true, p_ne, p_nb, p_ne, p_nb, 0.25f, 0.0f), nullptr);
+
+        size_t bad_snb0[4] = { 8, 8192, 8192, 8192 };
+        EXPECT_STREQ(scale_decode_form_refusal(true, true, sne, bad_snb0, dne, dnb, 0.25f, 0.0f),
+                     "source not contiguous");
+        size_t bad_dnb0[4] = { 8, 8192, 8192, 8192 };
+        EXPECT_STREQ(scale_decode_form_refusal(true, true, sne, snb, dne, bad_dnb0, 0.25f, 0.0f),
+                     "destination not contiguous");
+
+        int64_t bad_dne[4] = { 1024, 1, 1, 1 };
+        EXPECT_STREQ(scale_decode_form_refusal(true, true, sne, snb, bad_dne, dnb, 0.25f, 0.0f),
+                     "dst shape != src shape");
+
+        int64_t zero_ne[4] = { 0, 1, 1, 1 };
+        EXPECT_STREQ(scale_decode_form_refusal(true, true, zero_ne, snb, zero_ne, dnb, 0.25f, 0.0f), "empty");
+
+        int64_t rank3_ne[4] = { 2048, 1, 2, 1 };
+        EXPECT_STREQ(scale_decode_form_refusal(true, true, rank3_ne, snb, rank3_ne, dnb, 0.25f, 0.0f), "rank > 2");
+
+        // a multi-token source with a non-packed dim1 stride is refused as
+        // prefill first (dim1 is the token axis)
+        const int64_t pre_ne[4] = { 2048, 2, 1, 1 };
+        const size_t  pre_nb[4] = { 4, 16384, 16384, 16384 };
+        EXPECT_STREQ(scale_decode_form_refusal(true, true, pre_ne, pre_nb, pre_ne, pre_nb, 0.25f, 0.0f),
+                     "token dimension > 1");
+
+        // finite-scale acceptance is generic (the body is any s); the model
+        // happens to use 0.25, and 2.0 is only refused for the {4,1} shape
+        EXPECT_EQ(scale_decode_form_refusal(true, true, sne, snb, dne, dnb, 2.0f, 0.0f), nullptr);
+        EXPECT_STREQ(scale_decode_form_refusal(true, true, sne, snb, dne, dnb, 0.25f, 1.0f), "bias != 0");
+        EXPECT_STREQ(scale_decode_form_refusal(true, true, sne, snb, dne, dnb,
+                                               std::numeric_limits<float>::infinity(), 0.0f),
+                     "scale not finite");
+        EXPECT_STREQ(scale_decode_form_refusal(false, true, sne, snb, dne, dnb, 0.25f, 0.0f), "not F32");
+        EXPECT_STREQ(scale_decode_form_refusal(true, false, sne, snb, dne, dnb, 0.25f, 0.0f), "not F32");
+    }
+
+    ggml_free(ctx);
+}
+
+// h1443: GGML_GAUDI_CLAIM_CONCAT_DECODE is the narrow, decode-only CONCAT
+// claim (the 31 conv-state/PLE + 10 indexer packed-row islands). Default ON,
+// `=0` off: ON for unset, empty and any value but exactly "0"; OFF for exactly
+// "0". It is independent of the broad GGML_GAUDI_CONCAT_DECODE knob in both
+// directions, so enabling it cannot turn on the SSM_CONV claim (which is what
+// breaks a `-lm mmap` load).
+TEST(knobs, h1443_claim_concat_decode_knob_default_on_and_independent) {
+    using ggml::gaudi::backend_knobs;
+    const char * name = "GGML_GAUDI_CLAIM_CONCAT_DECODE";
+    const char * orig = std::getenv(name);
+    const std::string saved = orig != nullptr ? orig : "";
+    const char * orig_broad = std::getenv("GGML_GAUDI_CONCAT_DECODE");
+    const std::string saved_broad = orig_broad != nullptr ? orig_broad : "";
+
+    env_writer::unsetenv("GGML_GAUDI_CLAIM_EXTRA");
+    env_writer::unsetenv("GGML_GAUDI_CONCAT_DECODE");
+    env_writer::unsetenv(name);
+
+    EXPECT_TRUE(backend_knobs::instance().claim_concat_decode()) << "unset";
+    env_writer::setenv(name, "", 1);
+    EXPECT_TRUE(backend_knobs::instance().claim_concat_decode()) << "empty";
+    env_writer::setenv(name, "0", 1);
+    EXPECT_FALSE(backend_knobs::instance().claim_concat_decode()) << "\"0\"";
+    for (const char * v : { "1", "on", "yes", "00" }) {
+        env_writer::setenv(name, v, 1);
+        EXPECT_TRUE(backend_knobs::instance().claim_concat_decode()) << "\"" << v << "\"";
+        // the narrow knob must not arm the broad CONCAT_DECODE gate or the
+        // CLAIM_EXTRA family (the SSM_CONV branch reads only those two).
+        EXPECT_FALSE(backend_knobs::instance().concat_decode()) << "narrow must not set the broad knob";
+        EXPECT_FALSE(backend_knobs::instance().claim_extra()) << "narrow must not set CLAIM_EXTRA";
+    }
+
+    // the broad knob does not arm the narrow claim either
+    env_writer::setenv(name, "0", 1);
+    env_writer::setenv("GGML_GAUDI_CONCAT_DECODE", "1", 1);
+    EXPECT_TRUE(backend_knobs::instance().concat_decode());
+    EXPECT_FALSE(backend_knobs::instance().claim_concat_decode());
+    env_writer::unsetenv("GGML_GAUDI_CONCAT_DECODE");
+
+    env_writer::unsetenv(name);
+    EXPECT_TRUE(backend_knobs::instance().claim_concat_decode()) << "restored unset";
+    if (orig != nullptr) {
+        env_writer::setenv(name, saved.c_str(), 1);
+    }
+    if (orig_broad != nullptr) {
+        env_writer::setenv("GGML_GAUDI_CONCAT_DECODE", saved_broad.c_str(), 1);
+    }
+}
+
+// h1443: the narrow CONCAT form predicate (gaudi-h1443-claims.h) against the
+// Qwen4 decode graph forms and their refusals. Admitted: the 10 indexer packed
+// rows ({128,1} | {128,1} -> {256,1}). Refused: the 31 conv-state / PLE
+// prepends (the transposed source's non-unit dim0 stride is not walkable on
+// the device; card run 2026-12-23) with one stable refusal, and everything
+// else stays on the CPU.
+TEST(knobs, h1443_concat_decode_form_predicates_model_shapes_and_refusals) {
+    struct ggml_init_params ip = {
+        /*.mem_size   =*/ ggml_tensor_overhead() * 128 + ggml_graph_overhead(),
+        /*.mem_buffer =*/ nullptr,
+        /*.no_alloc   =*/ true,
+    };
+    ggml_context * ctx = ggml_init(ip);
+    ASSERT_NE(ctx, nullptr);
+
+    using ggml::gaudi::concat_decode_claim_refusal;
+    const char * conv_refused = "conv-state form: transposed source not walkable on the device";
+
+    // --- (A) the conv-state / PLE forms are REFUSED outright -----------------
+    // The card run of 2026-12-23 (test-gaudi-concat-decode, tree 2e7eaaf407)
+    // showed the body writes past dst for these forms: the transposed source
+    // has ne[0] == 1 with nb[0] = the packed row stride (a non-unit dim0
+    // stride the tensor unit does not walk; h54, gaudi-ops.cpp CONCAT case).
+    // Every conv-state shape gets the one stable refusal, before any other
+    // form check.
+
+    // --- (A) the delta conv-state form: build_conv_state_at:1729 ------------
+    // state = conv_state_at {3, 8192, 1} dense; x = linear_attn_qkv_mixed
+    // {8192, 1, 1} view of the packed qkvz row (12288 f32 = 8192 + 4096 z);
+    // b = transpose(x) {1, 8192, 1}, nb0 = 12288*4 (the packed row stride),
+    // nb1 = 4; dst = {4, 8192, 1}.
+    ggml_tensor * state = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 3, 8192, 1);
+    ggml_tensor * qkvz  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 12288, 1);
+    ggml_tensor * qmix  = ggml_view_3d(ctx, qkvz, 8192, 1, 1, qkvz->nb[1], qkvz->nb[1], 0);
+    ggml_tensor * bdelta = ggml_transpose(ctx, qmix);
+    ASSERT_EQ(bdelta->ne[0], 1);
+    ASSERT_EQ(bdelta->ne[1], 8192);
+    ASSERT_EQ(bdelta->nb[0], (size_t) 12288 * 4);
+    ASSERT_EQ(bdelta->nb[1], (size_t) 4);
+    ggml_tensor * conv = ggml_concat(ctx, state, bdelta, 0);
+    ASSERT_EQ(conv->ne[0], 4);
+    ASSERT_EQ(conv->ne[1], 8192);
+    EXPECT_STREQ(concat_decode_claim_refusal(conv), conv_refused)
+        << "delta conv-state form (packed qkv row) is refused";
+
+    // dense {8192, 1, 1} x (no packed row): the same transpose layout, nb0 = 8192*4
+    ggml_tensor * x_dense = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 8192, 1, 1);
+    ggml_tensor * bdense  = ggml_transpose(ctx, x_dense);
+    ggml_tensor * conv_d  = ggml_concat(ctx, state, bdense, 0);
+    EXPECT_STREQ(concat_decode_claim_refusal(conv_d), conv_refused)
+        << "delta conv-state form (dense x) is refused";
+
+    // --- (A) the PLE form: qwen4exp.cpp:1812 (hist = 9, hc_dim = 8192) -------
+    ggml_tensor * ple_state = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 9, 8192, 1);
+    ggml_tensor * ple_x     = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 8192, 1, 1);
+    ggml_tensor * ple_b     = ggml_transpose(ctx, ple_x);
+    ggml_tensor * ple       = ggml_concat(ctx, ple_state, ple_b, 0);
+    ASSERT_EQ(ple->ne[0], 10);
+    EXPECT_STREQ(concat_decode_claim_refusal(ple), conv_refused) << "PLE conv-state form is refused";
+
+    // --- (B) the indexer packed row: build_qsa_sel:1025 ---------------------
+    ggml_tensor * k_raw = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 128, 1);
+    ggml_tensor * pzero = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 128, 1);
+    ggml_tensor * packed = ggml_concat(ctx, k_raw, pzero, 0);
+    ASSERT_EQ(packed->ne[0], 256);
+    ASSERT_EQ(packed->ne[1], 1);
+    EXPECT_EQ(concat_decode_claim_refusal(packed), nullptr) << "indexer packed-row decode concat";
+
+    // --- prefill: token axis > 1 is refused ---------------------------------
+    ggml_tensor * x2 = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 8192, 2, 1);
+    ggml_tensor * b2 = ggml_transpose(ctx, x2);
+    EXPECT_STREQ(concat_decode_claim_refusal(ggml_concat(ctx, state, b2, 0)), conv_refused)
+        << "delta conv prefill is refused by the conv-state branch";
+    EXPECT_STREQ(concat_decode_claim_refusal(ggml_concat(ctx, ple_state, b2, 0)), conv_refused)
+        << "PLE conv prefill is refused by the conv-state branch";
+    ggml_tensor * k_raw2 = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 128, 2);
+    ggml_tensor * pzero2 = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 128, 2);
+    EXPECT_STREQ(concat_decode_claim_refusal(ggml_concat(ctx, k_raw2, pzero2, 0)), "token dimension > 1")
+        << "indexer prefill";
+
+    // --- the I32 sel_idx concat (build_qsa_mask:1166) stays on the CPU ------
+    ggml_tensor * sel_i32  = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 256, 1);
+    ggml_tensor * tail_i32 = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 3, 1);
+    EXPECT_STREQ(concat_decode_claim_refusal(ggml_concat(ctx, sel_i32, tail_i32, 0)), "not F32");
+
+    // --- the F32 `live` concat (build_qsa_mask:1198) with the run's 259-wide
+    //     row (live_pool {256,1} + live_tail {3,1}) is NOT the packed row -----
+    ggml_tensor * live_pool = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 256, 1);
+    ggml_tensor * live_tail = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 3, 1);
+    EXPECT_STREQ(concat_decode_claim_refusal(ggml_concat(ctx, live_pool, live_tail, 0)),
+                 "not a decode model concat form");
+
+    // --- dim != 0 is refused ------------------------------------------------
+    ggml_tensor * k_col = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 128, 1);
+    EXPECT_STREQ(concat_decode_claim_refusal(ggml_concat(ctx, k_col, k_col, 1)), "not dim0 concat");
+
+    // --- wrong conv-state width (d_conv != 4) -------------------------------
+    ggml_tensor * st5 = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 5, 8192, 1);
+    EXPECT_STREQ(concat_decode_claim_refusal(ggml_concat(ctx, st5, bdense, 0)), conv_refused)
+        << "wrong conv-state width still hits the conv-state refusal";
+
+    // --- wrong channel count is not the model form --------------------------
+    ggml_tensor * st4k = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 3, 4096, 1);
+    ggml_tensor * x4k  = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 4096, 1, 1);
+    EXPECT_STREQ(concat_decode_claim_refusal(ggml_concat(ctx, st4k, ggml_transpose(ctx, x4k), 0)),
+                 "not a decode model concat form");
+
+    // --- indexer width other than 128 is not the model form -----------------
+    ggml_tensor * k64 = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 64, 1);
+    ggml_tensor * p64 = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 64, 1);
+    EXPECT_STREQ(concat_decode_claim_refusal(ggml_concat(ctx, k64, p64, 0)), "not a decode model concat form");
+
+    // --- n_seqs > 1 is refused (sequence dimension) -------------------------
+    ggml_tensor * st3s = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 3, 8192, 2);
+    ggml_tensor * x2s  = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 8192, 1, 2);
+    EXPECT_STREQ(concat_decode_claim_refusal(ggml_concat(ctx, st3s, ggml_transpose(ctx, x2s), 0)), conv_refused)
+        << "n_seqs > 1 still hits the conv-state refusal";
+
+    // --- the transposed operand must have channel stride nb[1] == 4 ----------
+    ggml_tensor * big = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 8192 * 8);
+    ggml_tensor * b_bad_nb1 = ggml_view_4d(ctx, big, 1, 8192, 1, 1, 8, 8192 * 8, 8192 * 8, 0);
+    ASSERT_EQ(b_bad_nb1->nb[1], (size_t) 8);
+    EXPECT_STREQ(concat_decode_claim_refusal(ggml_concat(ctx, state, b_bad_nb1, 0)), conv_refused)
+        << "bad transposed layout still hits the conv-state refusal";
+
+    // --- the state must be the dense reshape of the history row -------------
+    ggml_tensor * a_bad = ggml_view_4d(ctx, ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 3 * 8192 * 5), 3, 8192, 1, 1,
+                                       16, 16 * 8192, 16 * 8192, 0);
+    ASSERT_EQ(a_bad->nb[1], (size_t) 16);
+    EXPECT_STREQ(concat_decode_claim_refusal(ggml_concat(ctx, a_bad, bdense, 0)), conv_refused)
+        << "non-dense state still hits the conv-state refusal";
+
+    // --- F16 is refused -----------------------------------------------------
+    ggml_tensor * h_state = ggml_new_tensor_3d(ctx, GGML_TYPE_F16, 3, 8192, 1);
+    ggml_tensor * h_x     = ggml_new_tensor_3d(ctx, GGML_TYPE_F16, 8192, 1, 1);
+    EXPECT_STREQ(concat_decode_claim_refusal(ggml_concat(ctx, h_state, ggml_transpose(ctx, h_x), 0)), "not F32");
+
+    // --- not CONCAT ---------------------------------------------------------
+    EXPECT_STREQ(concat_decode_claim_refusal(nullptr), "not CONCAT");
+    ggml_tensor * mul = ggml_mul(ctx, k_col, k_col);
+    EXPECT_STREQ(concat_decode_claim_refusal(mul), "not CONCAT");
+
+    // --- destination / indexer-source layout guards (synthetic layouts the
+    //     ggml view builders cannot make for a width-1 tensor) --------------
+    {
+        ggml_tensor * iop = ggml_concat(ctx, k_raw, pzero, 0);
+
+        ggml_tensor bad_dst = *iop;
+        bad_dst.nb[0]       = 8;  // dst dim0 no longer element-dense
+        EXPECT_STREQ(concat_decode_claim_refusal(&bad_dst), "dst not contiguous");
+
+        ggml_tensor bad_a = *k_raw;
+        bad_a.nb[0]       = 8;  // dim0 not element-dense
+        ggml_tensor bad_b = *pzero;
+        bad_b.nb[0]       = 8;
+        ggml_tensor op_a  = *iop;
+        op_a.src[0]       = &bad_a;
+        EXPECT_STREQ(concat_decode_claim_refusal(&op_a), "indexer src not contiguous");
+        ggml_tensor op_b = *iop;
+        op_b.src[1]      = &bad_b;
+        EXPECT_STREQ(concat_decode_claim_refusal(&op_b), "indexer src not contiguous");
+    }
+
+    ggml_free(ctx);
+}
+
+// h1443: host check that the narrow claim reuses the SHIPPED CONCAT dispatch
+// (gaudi-ops.cpp `case GGML_OP_CONCAT`), whose body is the pure copy
+// kernels/concat_f32_gaudi2.c, and that the SSM_CONV branch is untouched (the
+// narrow knob never reaches it). The body's ideal bitwise copy at the decode
+// shapes is checked by the host twin in tests/test-gaudi-concat-twin.cpp; the
+// device does NOT walk the conv-state form (A)'s non-unit dim0 stride (card
+// run 2026-12-23; the predicate refuses it), so only the indexer form is
+// claimed.
+TEST(knobs, h1443_concat_dispatch_is_the_copy_body_and_ssm_conv_untouched) {
+    const std::string ops = read_file(std::string(GAUDI_SOURCE_DIR) + "/gaudi-ops.cpp");
+    ASSERT_FALSE(ops.empty());
+
+    const size_t cat0 = ops.find("case GGML_OP_CONCAT:");
+    ASSERT_NE(cat0, std::string::npos);
+    const size_t cat1 = ops.find("case GGML_OP_FILL:", cat0);
+    ASSERT_NE(cat1, std::string::npos);
+    const std::string cat_block = ops.substr(cat0, cat1 - cat0);
+    EXPECT_NE(cat_block.find("d.kernel_name                    = \"ggml_concat_f32\";"), std::string::npos)
+        << "the CONCAT dispatch must launch the shipped copy body ggml_concat_f32";
+    EXPECT_NE(cat_block.find("const uint32_t es = 4;"), std::string::npos);
+    EXPECT_NE(cat_block.find("gaudi_tensor_view_strided(a, fd, es)"), std::string::npos);
+    EXPECT_NE(cat_block.find("gaudi_tensor_view_strided(b, fd, es)"), std::string::npos);
+    EXPECT_NE(cat_block.find("gaudi_tensor_view(dst, fd)"), std::string::npos);
+    EXPECT_EQ(cat_block.find("ssm_conv"), std::string::npos) << "CONCAT dispatch is not the SSM_CONV body";
+
+    const size_t ssm0 = ops.find("case GGML_OP_SSM_CONV:");
+    ASSERT_NE(ssm0, std::string::npos);
+    ASSERT_LT(ssm0, cat0);
+    const std::string ssm_block = ops.substr(ssm0, cat1 - ssm0);
+    EXPECT_EQ(ssm_block.find("claim_concat_decode"), std::string::npos)
+        << "the SSM_CONV dispatch must not read the narrow CONCAT knob";
+
+    const std::string dev = read_file(std::string(GAUDI_SOURCE_DIR) + "/ggml-gaudi.cpp");
+    ASSERT_FALSE(dev.empty());
+
+    const size_t cat_dev0 = dev.find("if (op->op == GGML_OP_CONCAT) {");
+    ASSERT_NE(cat_dev0, std::string::npos);
+    const size_t cat_dev1 = dev.find("if (op->op == GGML_OP_SSM_CONV) {", cat_dev0);
+    ASSERT_NE(cat_dev1, std::string::npos);
+    const std::string cat_dev = dev.substr(cat_dev0, cat_dev1 - cat_dev0);
+    EXPECT_NE(cat_dev.find("claim_concat_decode()"), std::string::npos);
+    EXPECT_NE(cat_dev.find("concat_decode_claim_refusal(op)"), std::string::npos)
+        << "the narrow CONCAT claim must go through the form predicate";
+
+    const size_t ssm_dev0 = dev.find("if (op->op == GGML_OP_SSM_CONV) {");
+    ASSERT_NE(ssm_dev0, std::string::npos);
+    const size_t ssm_dev1 = dev.find("if (op->op == GGML_OP_FILL)", ssm_dev0);
+    ASSERT_NE(ssm_dev1, std::string::npos);
+    const std::string ssm_dev = dev.substr(ssm_dev0, ssm_dev1 - ssm_dev0);
+    EXPECT_EQ(ssm_dev.find("claim_concat_decode"), std::string::npos)
+        << "the narrow CONCAT knob must not enable the SSM_CONV claim";
+
+    const std::string kern = read_file(std::string(GAUDI_SOURCE_DIR) + "/kernels/concat_f32_gaudi2.c");
+    ASSERT_FALSE(kern.empty());
+    EXPECT_NE(kern.find("v_f32_ld_tnsr_b(c, a)"), std::string::npos);
+    EXPECT_NE(kern.find("v_f32_ld_tnsr_b(sc, b)"), std::string::npos);
+    EXPECT_NE(kern.find("v_f32_st_tnsr(c, out, v)"), std::string::npos);
+    EXPECT_NE(kern.find("v_f32_st_tnsr_partial(c, out, v, left - 1, 0)"), std::string::npos);
+    EXPECT_EQ(kern.find("v_f32_mul_b"), std::string::npos) << "the concat body must be a pure copy";
+    EXPECT_EQ(kern.find("v_f32_add_b"), std::string::npos) << "the concat body must be a pure copy";
+}
+
+// h1443 (port of the h1431 candidate): the CONT claim knob. Default ON, `=0`
+// off: ON for unset, empty and any value but exactly "0"; OFF for exactly "0".
+TEST(knobs, h1443_claim_cont_default_on_not_zero) {
+    using ggml::gaudi::backend_knobs;
+    const char * name = "GGML_GAUDI_CLAIM_CONT";
+    const char * orig = std::getenv(name);
+    const std::string saved = orig != nullptr ? orig : "";
+
+    env_writer::unsetenv(name);
+    EXPECT_TRUE(backend_knobs::instance().claim_cont()) << "unset";
+    env_writer::setenv(name, "", 1);
+    EXPECT_TRUE(backend_knobs::instance().claim_cont()) << "empty";
+    env_writer::setenv(name, "0", 1);
+    EXPECT_FALSE(backend_knobs::instance().claim_cont()) << "\"0\"";
+    for (const char * v : { "1", "on", "yes", "00" }) {
+        env_writer::setenv(name, v, 1);
+        EXPECT_TRUE(backend_knobs::instance().claim_cont()) << "\"" << v << "\"";
+    }
+    env_writer::unsetenv(name);
+    EXPECT_TRUE(backend_knobs::instance().claim_cont()) << "restored unset";
+    if (orig != nullptr) {
+        env_writer::setenv(name, saved.c_str(), 1);
+    }
+}
+
+// h1443 (h1431 port): the stream-mean CONT form predicate
+// (gaudi-cont-claim.h). Admitted: the Qwen4 hyper-connection stream-mean
+// densify, a decode-time 2-D f32 view of a wider-row 3-D {2048, hc, 1}
+// tensor copied to a contiguous {2048, 1} f32 tensor. Refused: prefill, the
+// attention gate's 3-D -> 2-D CONT, the QSA indexer's pooled-key slice (the
+// h1431 predicate admitted it by form; the width gate refuses it), the PLE
+// conv's permuted CONT, non-f32, non-dense dim0, overlapping / non-strided
+// strides, and views that are not the stream-0 slice of a dense wider base.
+TEST(knobs, h1443_cont_form_predicate_model_shape_and_refusals) {
+    using ggml::gaudi::cont_claim_refusal;
+
+    struct ggml_init_params ip = {
+        /*.mem_size   =*/ ggml_tensor_overhead() * 160 + ggml_graph_overhead(),
+        /*.mem_buffer =*/ nullptr,
+        /*.no_alloc   =*/ true,
+    };
+    ggml_context * ctx = ggml_init(ip);
+    ASSERT_NE(ctx, nullptr);
+
+    // The model's graph (src/models/qwen4exp.cpp build_hc_mix): the MUL is
+    // {hc_dim = n_embd*hc = 8192, nt}; ggml_reshape_3d views it as
+    // {2048, hc=4, nt}; mixed is its stream-0 2-D view with row stride
+    // row_size(F32, 2048) * 4 = 32768 B; ggml_cont densifies it. ggml's view
+    // chain resolves the source base to the 2-D {8192, 1} MUL tensor.
+    auto model_stream_cont = [&](int64_t nt, int64_t hc) {
+        ggml_tensor * flat  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 2048 * hc, nt);
+        ggml_tensor * gated = ggml_reshape_3d(ctx, flat, 2048, hc, nt);
+        ggml_tensor * mixed = ggml_view_2d(ctx, gated, 2048, nt, ggml_row_size(flat->type, 2048) * hc, 0);
+        return ggml_cont(ctx, mixed);
+    };
+    {
+        ggml_tensor * cont = model_stream_cont(1, 4);
+        ASSERT_EQ(cont->op, GGML_OP_CONT);
+        ASSERT_EQ(cont->src[0]->nb[1], (size_t) 2048 * 4 * 4);
+        ASSERT_EQ(cont->src[0]->view_src->ne[0], (int64_t) 8192);
+        ASSERT_EQ(cont->src[0]->view_src->ne[1], (int64_t) 1);
+        EXPECT_EQ(cont_claim_refusal(cont), nullptr) << "model decode stream-mean shape";
+    }
+
+    // decode only: at n_tok > 1 the ADD chain's stream views are non-contiguous
+    // and stay CPU, so CONT stays CPU with them.
+    {
+        ggml_tensor * cont = model_stream_cont(8, 4);
+        EXPECT_STREQ(cont_claim_refusal(cont), "not decode (ne1 != 1)");
+    }
+
+    // the attention gate (build_layer_attn): ggml_cont_2d of a packed 3-D
+    // Q+gate view — shape mismatch and handled by h1441's own predicate.
+    {
+        ggml_tensor * qcur = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 512, 16, 1);
+        ggml_tensor * gate = ggml_view_3d(ctx, qcur, 256, 16, 1, ggml_element_size(qcur) * 256 * 2,
+                                          ggml_element_size(qcur) * 256 * 2 * 16, ggml_element_size(qcur) * 256);
+        ggml_tensor * cont = ggml_cont_2d(ctx, gate, 256 * 16, 1);
+        EXPECT_STREQ(cont_claim_refusal(cont), "shape mismatch");
+    }
+
+    // the QSA indexer's pooled-key slice (qwen4exp.cpp:1038-1039): the same
+    // 2-D view-of-wider-row form at decode, width 128. The h1431 predicate
+    // admitted this (91 islands); the width gate refuses it (81).
+    {
+        ggml_tensor * flat  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 128, 4);
+        ggml_tensor * rows  = ggml_reshape_3d(ctx, flat, 128, 4, 1);
+        ggml_tensor * slice = ggml_view_2d(ctx, rows, 128, 1, rows->nb[2], 0);
+        ggml_tensor * cont  = ggml_cont(ctx, slice);
+        ASSERT_EQ(cont->ne[0], 128);
+        ASSERT_EQ(cont->src[0]->nb[1], (size_t) 4 * 128 * 4);
+        EXPECT_STREQ(cont_claim_refusal(cont), "not the stream-mean width (n_embd != 2048)");
+    }
+
+    // the PLE conv's permuted CONT (32K, {8192, 1}, dim1 stride size-1).
+    {
+        ggml_tensor * y4 = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 1, 1, 8192, 1);
+        ggml_tensor * pv = ggml_permute(ctx, y4, 2, 1, 0, 3);
+        ggml_tensor * c  = ggml_cont(ctx, pv);
+        ASSERT_EQ(c->ne[0], 8192);
+        ASSERT_EQ(c->ne[1], 1);
+        EXPECT_STREQ(cont_claim_refusal(c), "not the stream-mean width (n_embd != 2048)");
+    }
+
+    // a 4-D PLE permute-then-cont shape stays on the CPU.
+    {
+        ggml_tensor * y4 = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 4, 1, 2048, 2);
+        ggml_tensor * p  = ggml_permute(ctx, y4, 2, 1, 0, 3);
+        ggml_tensor * c  = ggml_cont(ctx, p);
+        EXPECT_STREQ(cont_claim_refusal(c), "not 2-D");
+    }
+
+    // a transposed source can have a non-dense dim0.
+    {
+        ggml_tensor * base = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 32768);
+        ggml_tensor * v    = ggml_view_2d(ctx, base, 1, 2048, 64, 0);
+        ggml_tensor * cont = ggml_cont(ctx, ggml_transpose(ctx, v));
+        ASSERT_EQ(cont->ne[0], 2048);
+        ASSERT_EQ(cont->ne[1], 1);
+        ASSERT_NE(cont->src[0]->nb[0], (size_t) 4);
+        EXPECT_STREQ(cont_claim_refusal(cont), "src dim0 not dense");
+    }
+
+    // non-f32 stays on the CPU (the copy body is f32-only).
+    {
+        ggml_tensor * flat = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, 8192, 1);
+        ggml_tensor * m    = ggml_view_2d(ctx, flat, 2048, 1, ggml_row_size(flat->type, 2048) * 4, 0);
+        ggml_tensor * cont = ggml_cont(ctx, m);
+        EXPECT_STREQ(cont_claim_refusal(cont), "not F32");
+    }
+
+    // overlapping / non-strided / misaligned row strides.
+    {
+        ggml_tensor * flat = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 8192, 1);
+        ggml_tensor * ov   = ggml_cont(ctx, ggml_view_2d(ctx, flat, 2048, 1, 4096, 0));
+        EXPECT_STREQ(cont_claim_refusal(ov), "src rows overlap");
+
+        ggml_tensor * ns = ggml_cont(ctx, ggml_view_2d(ctx, flat, 2048, 1, 8192, 0));
+        EXPECT_STREQ(cont_claim_refusal(ns), "src not strided");
+
+        ggml_tensor * al = ggml_cont(ctx, ggml_view_2d(ctx, flat, 2048, 1, 32770, 0));
+        EXPECT_STREQ(cont_claim_refusal(al), "src row stride not f32-aligned");
+    }
+
+    // the view must be the stream-0 slice of a dense wider base at offset 0
+    // (this also disjoints it from h1441's packed Q+gate form).
+    {
+        ggml_tensor * base_narrow = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 2048, 2);
+        ggml_tensor * vn = ggml_cont(ctx, ggml_view_2d(ctx, base_narrow, 2048, 1, 16384, 0));
+        EXPECT_STREQ(cont_claim_refusal(vn), "view base not a wider stream tensor");
+
+        ggml_tensor * flat = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 8192, 1);
+        ggml_tensor * off  = ggml_cont(ctx, ggml_view_2d(ctx, flat, 2048, 1, 32768, 8192));
+        EXPECT_STREQ(cont_claim_refusal(off), "view offset != 0");
+
+        ggml_tensor * ws = ggml_cont(ctx, ggml_view_2d(ctx, flat, 2048, 1, 16384, 0));
+        EXPECT_STREQ(cont_claim_refusal(ws), "view stride != base row stride");
+    }
+
+    ggml_free(ctx);
 }

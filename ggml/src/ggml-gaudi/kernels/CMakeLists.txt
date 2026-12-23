@@ -42,7 +42,7 @@ configure_file(${CMAKE_CURRENT_SOURCE_DIR}/sync_gaudi2.h
 # loop below.
 # h1383: do not grow closer_fused — its image size is paid per pass (10.3 KB vs
 # 5.8 KB cost 3.1 % tg256); variants (closer_fused_tailfold) get their own ELF.
-foreach(k gemv_q4_0_blk128bias_xr_r256_c0x2 gemv_q4_0_blk128shuf_xp_r768_c0x2 gemv_q4_0_blk128shuf_xp_r256_c0x2 gemv_q4_0_blk128shuf_xp_r256_noshuf gemv_q4_0_blk128shuf_xp_r256_noact gemv_q4_0_blk128shuf_xp_r256_noact_c0x2 gemv_q4_0_blk128shuf_xp_r256_noact_bx2 gemv_q4_0_blk128shuf_xp_r256 gemv_q4_0_blk128shuf_xp_r128 gemv_q4_0_blk128shuf_xp_fq gemv_q4_0_blk128shuf_xp_fqd gemv_q4_0_blk128shuf_xp_fs gemv_q4_0_blk128shuf_xp_fr vlm_size_probe add_f32 add_f32_tail mul_f32 scale_f32 rms_norm_f32 rms_norm_f32_strided rms_norm_scale_f32 swiglu_f32 rope_f32 set_rows_f16 set_rows_f32 shuf_probe x2_probe bc_probe x2_zp_probe unpack_probe pad_probe bf16_probe s4_probe ld_probe k35_probe get_rows_f32 copy_f32 copy_packed_f32 concat_f32 shuffle_transpose_f32 ssm_conv_f32 cast_f32_to_bf16 cast_f32_to_f16 cast_f16_to_f32 gated_delta_net_f32 gated_delta_net_f32_uj8 gated_delta_net_f32_rb16 gdn_block_f32 flash_attn_ext_f32 closer_fused closer_fused_tailfold wait_so wait_idx wait_idx_flush wait_idx_rstpref wait_nop signal signal_dual signal_retry signal_const signal_fence signal_sentinel signal_selfwitness seq_advance wait_idx_const wait_idx_const_flush reduce_splitk gemv_q8_0_lanes_splitk gemv_f32 gemv_f32_r2 gemv_f32_r4 gemv_f32_r6 gemv_f16 gemv_f16_r2 gemv_f16a gemv_f16a_r2 gemv_f16a_r6 gemm_f16_wide_tok gemv_q8_0_lanes gemv_q8_0_lanes_const gemv_q8_0_lanes_c gemv_q8_0_lanes_bc gemv_q8_0_lanes_tok4_bc gemv_q8_0_lanes_gu gemv_q8_0_lanes_gu_hoist gemv_q4_0_lanes gemv_q4_0_lanes_gu gemv_q4_0_bias gemv_q4_0_bias_sp gemv_q4_0_bias_splp gemv_q4_0_bias_splp_reord gemv_q4_0_bias_splp_negbias gemv_q4_0_blk128bias_xr gemv_q4_0_blk128shuf_xp gemv_q4_0_blk128shuf_xr gemv_mxfp4_lanes gemv_q6_k_lanes gemv_q6_k_lanes_c gemv_q4_k_lanes gemv_q4_k_lanes_gu gemv_q5_k_lanes gemv_q5_k_lanes_gu gemv_iq4_xs_lanes quantize_q8_1 quantize_q8_1s imac_probe gemv_row gemv_kdim gemv_wsel gemv_flat gemv_lddump gemv_stream gemv_lanes stream_load stream_triad xdrow_blk128 gated_delta_net_f32_fused dequant_pass dequant_pass_q8 mme_chain h1317_seqprobe dequant_q4_0_f16_blk128 dequant_q4_0_f16_blk128_dhoist mme_epilogue_nop mme_epilogue_widen_bf16 mme_epilogue_widen_f32 mme_epilogue_scale_bf16 mme_epilogue_scale_f32 mme_epilogue_sscale_bf16 mme_epilogue_sscale_f32 gemv_f8_e4m3_lanes fp8_amax_f32 fp8_quant_f32 fp8_quant_dyn_f32 fp8_epilogue_f32 gemv_q8_0_lanes_xp gemv_q8_0_lanes_xdp gemv_iq4_xs_lanes_constxprobe gemv_bf16a_r2 gemv_bf16a_r6 cast_f16_to_f32_u4 cast_f32_to_bf16_u2)
+foreach(k gemv_q4_0_blk128bias_xr_r256_c0x2 gemv_q4_0_blk128shuf_xp_r768_c0x2 gemv_q4_0_blk128shuf_xp_r256_c0x2 gemv_q4_0_blk128shuf_xp_r256_noshuf gemv_q4_0_blk128shuf_xp_r256_noact gemv_q4_0_blk128shuf_xp_r256_noact_c0x2 gemv_q4_0_blk128shuf_xp_r256_noact_bx2 gemv_q4_0_blk128shuf_xp_r256 gemv_q4_0_blk128shuf_xp_r128 gemv_q4_0_blk128shuf_xp_fq gemv_q4_0_blk128shuf_xp_fqd gemv_q4_0_blk128shuf_xp_fs gemv_q4_0_blk128shuf_xp_fr vlm_size_probe add_f32 add_f32_tail mul_f32 scale_f32 rms_norm_f32 rms_norm_f32_strided rms_norm_scale_f32 swiglu_f32 rope_f32 set_rows_f16 set_rows_f32 shuf_probe x2_probe bc_probe x2_zp_probe unpack_probe pad_probe bf16_probe s4_probe ld_probe k35_probe get_rows_f32 copy_f32 copy_packed_f32 concat_f32 shuffle_transpose_f32 ssm_conv_f32 cast_f32_to_bf16 cast_f32_to_f16 cast_f16_to_f32 gated_delta_net_f32 gated_delta_net_f32_uj8 gated_delta_net_f32_rb16 gdn_block_f32 flash_attn_ext_f32 closer_fused closer_fused_tailfold wait_so wait_idx wait_idx_flush wait_idx_rstpref wait_nop signal signal_dual signal_retry signal_const signal_fence signal_sentinel signal_selfwitness seq_advance wait_idx_const wait_idx_const_flush reduce_splitk gemv_q8_0_lanes_splitk gemv_f32 gemv_f32_r2 gemv_f32_r4 gemv_f32_r6 gemv_f16 gemv_f16_r2 gemv_f16a gemv_f16a_r2 gemv_f16a_r6 gemm_f16_wide_tok gemv_q8_0_lanes gemv_q8_0_lanes_const gemv_q8_0_lanes_c gemv_q8_0_lanes_bc gemv_q8_0_lanes_tok4_bc gemv_q8_0_lanes_gu gemv_q8_0_lanes_gu_hoist gemv_q4_0_lanes gemv_q4_0_lanes_gu gemv_q4_0_bias gemv_q4_0_bias_sp gemv_q4_0_bias_splp gemv_q4_0_bias_splp_reord gemv_q4_0_bias_splp_negbias gemv_q4_0_blk128bias_xr gemv_q4_0_blk128shuf_xp gemv_q4_0_blk128shuf_xr gemv_mxfp4_lanes gemv_q6_k_lanes gemv_q6_k_lanes_c gemv_q4_k_lanes gemv_q4_k_lanes_gu gemv_q5_k_lanes gemv_q5_k_lanes_gu gemv_iq4_xs_lanes quantize_q8_1 quantize_q8_1s imac_probe gemv_row gemv_kdim gemv_wsel gemv_flat gemv_lddump gemv_stream gemv_lanes stream_load stream_triad xdrow_blk128 gated_delta_net_f32_fused dequant_pass dequant_pass_q8 mme_chain h1317_seqprobe dequant_q4_0_f16_blk128 dequant_q4_0_f16_blk128_dhoist mme_epilogue_nop mme_epilogue_widen_bf16 mme_epilogue_widen_f32 mme_epilogue_scale_bf16 mme_epilogue_scale_f32 mme_epilogue_sscale_bf16 mme_epilogue_sscale_f32 gemv_f8_e4m3_lanes fp8_amax_f32 fp8_quant_f32 fp8_quant_dyn_f32 fp8_epilogue_f32 gemv_q8_0_lanes_xp gemv_q8_0_lanes_xdp gemv_iq4_xs_lanes_constxprobe gemv_bf16a_r2 gemv_bf16a_r6 cast_f16_to_f32_u4 cast_f32_to_bf16_u2 sigmoid_exact_f32 dsv4_hc_post_f32 mul_f32_scalar_bcast mul_f32_dim0_bcast scale_f32_exact)
     # cross-compile: C -> TPC ELF (tpc-clang wants ./name.c in cwd; compile to
     # ./name_gaudi2.o so objcopy's symbol name is stable)
     #
@@ -56,6 +56,7 @@ foreach(k gemv_q4_0_blk128bias_xr_r256_c0x2 gemv_q4_0_blk128shuf_xp_r768_c0x2 ge
     # CSE/unroll schedule difference), verified by sim-gdn_block_f32 and by the
     # card's bitwise block-vs-unfused check at nt=1/2/4/7/42.
     set(k_extra_flags)
+    set(k_extra_deps)
     # h167: probe-only bodies (timing ablations) live under tests/, not beside
     # the shipped kernels; everything else compiles from this directory.
     set(k_src_dir ${CMAKE_CURRENT_SOURCE_DIR})
@@ -171,6 +172,28 @@ foreach(k gemv_q4_0_blk128bias_xr_r256_c0x2 gemv_q4_0_blk128shuf_xp_r768_c0x2 ge
     if(k STREQUAL "gdn_block_f32")
         set(k_extra_flags -mllvm -tpc-lookup-licm=false -fno-unroll-loops)
     endif()
+    if(k STREQUAL "sigmoid_exact_f32")
+        # h1440 Item 1/2: the bit-exact sigmoid replays glibc's expf in
+        # triple-f32 with materialised constants. At plain -O2 tpc-clang
+        # 2.7.33's machine scheduler inflates their live ranges and spills
+        # 768 B VLM (40 VRF); with the scheduler off the same source is
+        # 36 VRF / 0 VLM / 0 SLM. The source also includes sigmoid_exact.h
+        # from kernels/, which the cross-compile copies only the .c of, so the
+        # include dir and the header's dependency are carried here.
+        set(k_extra_flags -mllvm -enable-misched=false -I${CMAKE_CURRENT_SOURCE_DIR})
+        set(k_extra_deps ${CMAKE_CURRENT_SOURCE_DIR}/sigmoid_exact.h)
+    endif()
+    if(k STREQUAL "dsv4_hc_post_f32" OR k STREQUAL "mul_f32_scalar_bcast" OR k STREQUAL "mul_f32_dim0_bcast" OR k STREQUAL "scale_f32_exact")
+        # h1440 exact-f32 fix: the bodies include f32_exact_ops.h from kernels/.
+        # dsv4_hc_post_f32 also needs the machine scheduler off: the bit-exact
+        # mul+add inlined in its nested loop spills 768 B VLM at plain -O2
+        # (40 VRF); with -enable-misched=false it is 40 VRF / 0 VLM spill.
+        set(k_extra_flags -I${CMAKE_CURRENT_SOURCE_DIR})
+        if(k STREQUAL "dsv4_hc_post_f32")
+            set(k_extra_flags -mllvm -enable-misched=false -I${CMAKE_CURRENT_SOURCE_DIR})
+        endif()
+        set(k_extra_deps ${CMAKE_CURRENT_SOURCE_DIR}/f32_exact_ops.h)
+    endif()
     if(k STREQUAL "gemv_q4_0_blk128shuf_xp_fqd")
         # h1349 Item 1: the write-back variant includes the fused body's source
         # from the tree; the loop compiles a copy of its own file only.
@@ -197,7 +220,7 @@ foreach(k gemv_q4_0_blk128bias_xr_r256_c0x2 gemv_q4_0_blk128shuf_xp_r768_c0x2 ge
         COMMAND ${CMAKE_COMMAND} -E copy ${k_src_dir}/${k}_gaudi2.c ${CMAKE_CURRENT_BINARY_DIR}/${k}_gaudi2.c
         COMMAND ${k_compile_cmd}
         WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
-        DEPENDS ${k_src_dir}/${k}_gaudi2.c ${CMAKE_CURRENT_SOURCE_DIR}/sync_gaudi2.h
+        DEPENDS ${k_src_dir}/${k}_gaudi2.c ${CMAKE_CURRENT_SOURCE_DIR}/sync_gaudi2.h ${k_extra_deps}
         VERBATIM)
 
     # disassembly (objdump round-trip assertion)
@@ -2263,7 +2286,7 @@ add_test(NAME vlm_gate_selftest
 # sim-harness kernels additionally wrap into an x86 object for the glue .so.
 # The Q8_0 tiled kernel is in here so the simulator can check its column tail
 # (nc not a multiple of 4) -- the card is not the first place it runs.
-foreach(k add_f32 add_f32_tail mul_f32 scale_f32 rms_norm_f32 rms_norm_f32_strided rms_norm_scale_f32 swiglu_f32 rope_f32 set_rows_f16 set_rows_f32 shuf_probe x2_probe bc_probe unpack_probe bf16_probe s4_probe ld_probe k35_probe get_rows_f32 copy_f32 copy_packed_f32 concat_f32 shuffle_transpose_f32 gated_delta_net_f32 gated_delta_net_f32_uj8 gemv_q8_0_lanes_splitk reduce_splitk flash_attn_ext_f32 flash_attn_ext_f32_cephes flash_attn_ext_f32_chains2 gemv_f32 gemv_f32_r2 gemv_f32_r4 gemv_f32_r6 gemv_f16 gemv_f16_r2 quantize_q8_1 quantize_q8_1s gemv_q4_0_lanes gemv_q4_0_bias gemv_q4_0_blk128bias gemv_q4_0_blk128bias_xr gemv_q4_0_blk128shuf_xp gemv_q4_0_blk128shuf_xr gemv_q8_0_lanes gemv_q8_0_lanes_const gemv_q8_0_lanes_c gemv_q8_0_lanes_bc gemv_q8_0_lanes_tok4_bc gemv_q8_0_lanes_tok4 gemv_mxfp4_lanes gemv_q6_k_lanes gemv_q6_k_lanes_c gemv_q6_k_lanes_tok2 gemv_q4_k_lanes gemv_q4_k_lanes_gu gemv_q5_k_lanes_gu gemv_q4_k_lanes_tok4 gemv_q5_k_lanes gemv_q5_k_lanes_tok4 gemv_iq4_xs_lanes gemv_iq4_xs_lanes_tok4 gdn_block_f32 gemv_q8_0_lanes_splitk4_tok1 gemv_q8_0_lanes_splitk4_tok2 gemv_q8_0_lanes_splitk4_tok2_diet gemv_q8_0_lanes_splitk4_tok2_adiet gemv_f32_tok2 gemv_f32_tok4 gemv_q6_k_lanes_hoist gemv_q6_k_tok4_uj2 gemv_q6_k_tok4_uj2_diet gemm_f16_wide_tok cast_f32_to_bf16 cast_f32_to_f16 cast_f16_to_f32 cast_f16_to_f32_u4 cast_f32_to_bf16_u2 add_bcast_f32 copy_packed_f32_sqz0probe gemv_mxfp4_lanes_tok4 gemv_q4_0_lanes_gu gemv_q4_0_lanes_tok4 gemv_q4_0_lanes_tok_zw4 gemv_q8_0_lanes_gu quantize_q8_1_pack quantize_q8_1_pack_xp gemv_f16a gemv_f16a_r2 gemv_f16a_r6 gemv_bf16a_r2 gemv_bf16a_r6 gemv_q4_0_bias_splp ssm_conv_f32 gemv_q4_0_zp gated_delta_net_f32_rb16 gated_delta_net_f32_fused gemv_q8_0_lanes_gu_hoist gemv_q8_0_lanes_xp gemv_q8_0_lanes_xdp)
+foreach(k add_f32 add_f32_tail mul_f32 scale_f32 rms_norm_f32 rms_norm_f32_strided rms_norm_scale_f32 swiglu_f32 rope_f32 set_rows_f16 set_rows_f32 shuf_probe x2_probe bc_probe unpack_probe bf16_probe s4_probe ld_probe k35_probe get_rows_f32 copy_f32 copy_packed_f32 concat_f32 shuffle_transpose_f32 gated_delta_net_f32 gated_delta_net_f32_uj8 gemv_q8_0_lanes_splitk reduce_splitk flash_attn_ext_f32 flash_attn_ext_f32_cephes flash_attn_ext_f32_chains2 gemv_f32 gemv_f32_r2 gemv_f32_r4 gemv_f32_r6 gemv_f16 gemv_f16_r2 quantize_q8_1 quantize_q8_1s gemv_q4_0_lanes gemv_q4_0_bias gemv_q4_0_blk128bias gemv_q4_0_blk128bias_xr gemv_q4_0_blk128shuf_xp gemv_q4_0_blk128shuf_xr gemv_q8_0_lanes gemv_q8_0_lanes_const gemv_q8_0_lanes_c gemv_q8_0_lanes_bc gemv_q8_0_lanes_tok4_bc gemv_q8_0_lanes_tok4 gemv_mxfp4_lanes gemv_q6_k_lanes gemv_q6_k_lanes_c gemv_q6_k_lanes_tok2 gemv_q4_k_lanes gemv_q4_k_lanes_gu gemv_q5_k_lanes_gu gemv_q4_k_lanes_tok4 gemv_q5_k_lanes gemv_q5_k_lanes_tok4 gemv_iq4_xs_lanes gemv_iq4_xs_lanes_tok4 gdn_block_f32 gemv_q8_0_lanes_splitk4_tok1 gemv_q8_0_lanes_splitk4_tok2 gemv_q8_0_lanes_splitk4_tok2_diet gemv_q8_0_lanes_splitk4_tok2_adiet gemv_f32_tok2 gemv_f32_tok4 gemv_q6_k_lanes_hoist gemv_q6_k_tok4_uj2 gemv_q6_k_tok4_uj2_diet gemm_f16_wide_tok cast_f32_to_bf16 cast_f32_to_f16 cast_f16_to_f32 cast_f16_to_f32_u4 cast_f32_to_bf16_u2 add_bcast_f32 copy_packed_f32_sqz0probe gemv_mxfp4_lanes_tok4 gemv_q4_0_lanes_gu gemv_q4_0_lanes_tok4 gemv_q4_0_lanes_tok_zw4 gemv_q8_0_lanes_gu quantize_q8_1_pack quantize_q8_1_pack_xp gemv_f16a gemv_f16a_r2 gemv_f16a_r6 gemv_bf16a_r2 gemv_bf16a_r6 gemv_q4_0_bias_splp ssm_conv_f32 gemv_q4_0_zp gated_delta_net_f32_rb16 gated_delta_net_f32_fused gemv_q8_0_lanes_gu_hoist gemv_q8_0_lanes_xp gemv_q8_0_lanes_xdp sigmoid_exact_f32 dsv4_hc_post_f32 mul_f32_scalar_bcast mul_f32_dim0_bcast scale_f32_exact)
     add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/${k}_gaudi2_x86.o
         COMMAND objcopy -I binary -O elf64-x86-64 -B i386:x86-64
                 --add-section .note.GNU-stack=/dev/null
@@ -2337,7 +2360,7 @@ if (TPC_OBJDUMP)
 endif()
 
 # sim gtests — same binaries run on silicon later via TPC_RUNNER=1
-foreach(t add_f32 mul_f32 scale_f32 rms_norm_f32 swiglu_f32 rope_f32 set_rows_f16 set_rows_f32 shuf_probe x2_probe bc_probe unpack_probe bf16_probe s4_probe ld_probe k35_probe get_rows_f32 copy_f32 copy_packed_f32 concat_f32 shuffle_transpose_f32 gated_delta_net_f32 gated_delta_net_f32_uj8 flash_attn_ext_f32 gemv_f32 gemv_f16 gemv_block_f32 quantize_q8_1 quantize_q8_1s gemv_q4_0 gemv_q4_0_bias gemv_q8_0 gemv_q8_0_lanes_const gemv_q8_0_lanes_c gemv_q8_0_lanes_bc gemv_q8_0_lanes_tok4_bc gemv_mxfp4 gemv_q6_k gemv_q6_k_lanes_c gemv_q4_k gemv_q5_k gemv_iq4_xs gemv_q8_splitk unary_f32 gemm_f16_wide_tok gemv_q4_0_blk128bias gemv_q4_0_blk128bias_xr gemv_q4_0_blk128shuf_xp gemv_q4_0_blk128shuf_xr gdn_block_f32 h1213_glue_registration rms_norm_scale_f32 copy_packed_f32_sqz0probe gemv_q4_0_zp quantize_q8_1_pack_xp gemv_f16a gemv_q4_0_bias_splp ssm_conv_f32 gemv_q8_0_lanes_gu_hoist gated_delta_net_f32_rb16 gated_delta_net_f32_fused dequant_q4_0_f16_blk128 epilogue_probe fp8_kernels gemv_f8_e4m3 gemv_q8_0_lanes_xp gemv_q8_0_lanes_xdp gemv_bf16a_variants)
+foreach(t add_f32 mul_f32 scale_f32 rms_norm_f32 swiglu_f32 rope_f32 set_rows_f16 set_rows_f32 shuf_probe x2_probe bc_probe unpack_probe bf16_probe s4_probe ld_probe k35_probe get_rows_f32 copy_f32 copy_packed_f32 concat_f32 shuffle_transpose_f32 gated_delta_net_f32 gated_delta_net_f32_uj8 flash_attn_ext_f32 gemv_f32 gemv_f16 gemv_block_f32 quantize_q8_1 quantize_q8_1s gemv_q4_0 gemv_q4_0_bias gemv_q8_0 gemv_q8_0_lanes_const gemv_q8_0_lanes_c gemv_q8_0_lanes_bc gemv_q8_0_lanes_tok4_bc gemv_mxfp4 gemv_q6_k gemv_q6_k_lanes_c gemv_q4_k gemv_q5_k gemv_iq4_xs gemv_q8_splitk unary_f32 gemm_f16_wide_tok gemv_q4_0_blk128bias gemv_q4_0_blk128bias_xr gemv_q4_0_blk128shuf_xp gemv_q4_0_blk128shuf_xr gdn_block_f32 h1213_glue_registration rms_norm_scale_f32 copy_packed_f32_sqz0probe gemv_q4_0_zp quantize_q8_1_pack_xp gemv_f16a gemv_q4_0_bias_splp ssm_conv_f32 gemv_q8_0_lanes_gu_hoist gated_delta_net_f32_rb16 gated_delta_net_f32_fused dequant_q4_0_f16_blk128 epilogue_probe fp8_kernels gemv_f8_e4m3 gemv_q8_0_lanes_xp gemv_q8_0_lanes_xdp gemv_bf16a_variants sigmoid_exact_f32 dsv4_hc_post_f32 mul_f32_scalar_bcast mul_f32_dim0_bcast scale_f32_exact)
     add_executable(sim-${t} tests/${t}_test.cpp tests/sim_test.hpp)
     target_include_directories(sim-${t} PRIVATE ${HABANATOOLS_INCLUDE} ${CMAKE_CURRENT_SOURCE_DIR}/glue)
     target_link_libraries(sim-${t} PRIVATE ggml_gaudi_kernels_glue
@@ -2351,6 +2374,11 @@ foreach(t add_f32 mul_f32 scale_f32 rms_norm_f32 swiglu_f32 rope_f32 set_rows_f1
         target_compile_definitions(sim-${t} PRIVATE
             DEQUANT_Q4_0_F16_BLK128_ELF="${CMAKE_CURRENT_BINARY_DIR}/dequant_q4_0_f16_blk128_gaudi2.o")
         add_dependencies(sim-${t} ${t}-elf)
+    endif()
+    if(t MATCHES "^(sigmoid_exact_f32|dsv4_hc_post_f32|mul_f32_scalar_bcast|mul_f32_dim0_bcast|scale_f32_exact)$")
+        # h1440 exact-f32 fix: the CPU reference expressions must round once per
+        # op (no FMA contraction of mul+add in the hc_post reference).
+        target_compile_options(sim-${t} PRIVATE -ffp-contract=off)
     endif()
     # h1143: register each sim binary as a ctest case so `ctest -R 'sim-'`
     # (run in this dir, where enable_testing() above makes it discoverable)

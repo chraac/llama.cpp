@@ -101,6 +101,12 @@ set(ELF_MANIFEST_ROWS
     # or kxn_strip rung (GAUDI_DQ4B_KERNEL / GAUDI_KXN_DQ_KERNEL), no glue blob,
     # no sim test by design.
     "dequant_q4_0_f16_blk128_dhoist|1|0|-||-1||||1"
+    # h1441 Item 0: the fused hyper-connection combine (GGML_OP_DSV4_HC_POST,
+    # comb == nullptr). Own ELF, 3 in / 1 out; glue + sim twin
+    # tests/dsv4_hc_post_f32_test.cpp; dispatched only with GGML_GAUDI_HC_POST.
+    # h1440 fix: bit-exact mul/add (f32_exact_ops.h) in u32 bits; registered
+    # with -mllvm -enable-misched=false (plain -O2 spills 768 B VLM).
+    "dsv4_hc_post_f32|1|1|generic|dsv4_hc_post_f32|107|ggml_dsv4_hc_post_f32|instantiate_dsv4_hc_post_f32||1"
     # h1403: the native FP8 E4M3 production kernel set (activation amax
     # partials, static/dynamic fp8_143 quantizer, scaled MME C bf16 epilogue).
     # Own ELFs (h1383); direct-ELF sim twin tests/fp8_kernels_test.cpp, no glue.
@@ -391,6 +397,15 @@ set(ELF_MANIFEST_ROWS
     "mme_epilogue_widen_bf16|1|0|-|epilogue_probe|-1||||1"
     "mme_epilogue_widen_f32|1|0|-|epilogue_probe|-1||||1"
     "mul_f32|1|1|generic|mul_f32|10|ggml_mul_f32_gaudi2|instantiate_mul_f32||1"
+    # h1443: the dim0-broadcast multiply (a {2048,8,1} * b {1,8,1}, the MoE
+    # weighted combine). Own ELF, 2 in / 1 out; glue + sim twin
+    # tests/mul_f32_dim0_bcast_test.cpp; bit-exact multiply (f32_exact_ops.h)
+    # in u32 bits; dispatched only with GGML_GAUDI_CLAIM_MUL_DIM0.
+    "mul_f32_dim0_bcast|1|1|generic|mul_f32_dim0_bcast|109|ggml_mul_f32_dim0_bcast|instantiate_mul_f32_dim0_bcast||1"
+    # h1441 Item 1: the scalar-broadcast multiply (a {N} * b {1}). Own ELF,
+    # 2 in / 1 out; glue + sim twin tests/mul_f32_scalar_bcast_test.cpp;
+    # h1440 fix: bit-exact multiply (f32_exact_ops.h) in u32 bits.
+    "mul_f32_scalar_bcast|1|1|generic|mul_f32_scalar_bcast|108|ggml_mul_f32_scalar_bcast|instantiate_flat_f32|i,true|1"
     "pad_probe|1|0|-||-1||||1"
     "quantize_q8_1|1|1|generic|quantize_q8_1|6|ggml_quantize_q8_1_gaudi2|instantiate_quantize_q8_1||1"
     # h1245: glued so the sim runs it as the chain test's control arm (the
@@ -409,10 +424,20 @@ set(ELF_MANIFEST_ROWS
     "rope_f32|1|1|generic|rope_f32|13|ggml_rope_f32_gaudi2|instantiate_rope_f32||1"
     "s4_probe|1|1|generic|s4_probe|28|ggml_s4_probe|instantiate_s4_probe||1"
     "scale_f32|1|1|generic|scale_f32|23|ggml_scale_f32_gaudi2|instantiate_scale_f32||1"
+    # h1443: the bit-exact scalar multiply (2 in / 1 out with a {1} factor,
+    # kernels/scale_f32_exact_gaudi2.c). Own ELF, flat 64-lane geometry; glue +
+    # sim twin tests/scale_f32_exact_test.cpp; dispatched only with
+    # GGML_GAUDI_CLAIM_SCALE_DECODE.
+    "scale_f32_exact|1|1|generic|scale_f32_exact|110|ggml_scale_f32_exact|instantiate_flat_f32|i,true|1"
     "set_rows_f16|1|1|generic|set_rows_f16|14|ggml_set_rows_f16_gaudi2|instantiate_set_rows|i|1"
     "set_rows_f32|1|1|generic|set_rows_f32|15|ggml_set_rows_f32_gaudi2|instantiate_set_rows|i|1"
     "shuf_probe|1|1|generic|shuf_probe|16|ggml_shuf_probe_gaudi2|instantiate_shuf_probe||1"
     "shuffle_transpose_f32|1|1|generic|shuffle_transpose_f32|47|ggml_shuffle_transpose_f32_gaudi2|instantiate_shuffle_transpose_f32||1"
+    # h1440 Item 2: the bit-exact f32 sigmoid (1 in / 1 out, flat 64-lane
+    # blocks; registered with -mllvm -enable-misched=false, 36 VRF / 0 spill).
+    # Exact-store: result bits (subnormal mantissa, quiet(-x) NaN) via u32 store.
+    # Glue + sim twin tests/sigmoid_exact_f32_test.cpp.
+    "sigmoid_exact_f32|1|1|generic|sigmoid_exact_f32|106|ggml_sigmoid_exact_f32|instantiate_unary_f32|i|1"
     "signal|1|0|-||-1||||1"
     # h1317 Item 9: the tail signal's publish that stores the same value into a
     # second spare word (its own ELF, selected by GGML_GAUDI_BATCH_SIGNAL_DUAL;

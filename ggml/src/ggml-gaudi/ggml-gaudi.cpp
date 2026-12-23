@@ -33,8 +33,13 @@
 #include "ggml-gaudi.h"
 
 #include "gaudi-backend-knobs.h"
+#include "gaudi-cont-claim.h"
 #include "gaudi-f16-copy.h"
 #include "gaudi-fp8.h"
+#include "gaudi-h1441-claims.h"  // h1441: HC post / scalar MUL / attention CONT form predicates
+#include "gaudi-h1443-claims.h"  // h1443: MoE dim0-broadcast MUL and narrow decode-only CONCAT form predicates
+#include "gaudi-sigmoid-exact-gate.h"  // h1440: the exact-SIGMOID claim's decode-form gate
+#include "gaudi-scale-decode-gate.h"  // h1443: the exact-SCALE decode claim's shape gate
 #include "gaudi-host-cpu-timer.h"
 #include "gaudi-hlthunk-shim.h"
 #include "gaudi-hlthunk-session.h"
@@ -2288,6 +2293,30 @@ struct ggml_backend_gaudi_device_impl {
                               b->ne[3] == a->ne[3];
             const bool bcast = b->ne[0] == a->ne[0] && b->ne[1] == 1 && b->ne[2] == 1 && b->ne[3] == 1;
             if (!same && !bcast) {
+                // h1441: the shared-expert / PLE gate's scalar-broadcast MUL
+                // (b is {1,1,1,1}, a is the flattened {2048,1} or {2048,hc,1}
+                // activation). GGML_GAUDI_CLAIM_MUL_SCALAR, default ON, `=0`
+                // off; the form predicate is gaudi-h1441-claims.h.
+                // Dispatch chooses the scalar body by shape (gaudi-ops.cpp).
+                if (kb.claim_mul_scalar() && !gaudi_hlthunk_is_stub() &&
+                    ggml::gaudi::mul_scalar_claim_refusal(op) == nullptr) {
+                    if (kb.claim_trace()) {
+                        GGML_LOG_INFO("ggml-gaudi: MUL scalar-bcast CLAIMED (%s)\n", op->name);
+                    }
+                    return true;
+                }
+                // h1443: the MoE weighted combine's dim0-broadcast MUL
+                // (a {2048,8,1}, b {1,8,1}, decode only). GGML_GAUDI_CLAIM_MUL_DIM0,
+                // default ON, `=0` off; the form predicate is
+                // gaudi-h1443-claims.h. Dispatch chooses the dim0 body by
+                // shape (gaudi-ops.cpp).
+                if (kb.claim_mul_dim0() && !gaudi_hlthunk_is_stub() &&
+                    ggml::gaudi::mul_dim0_claim_refusal(op) == nullptr) {
+                    if (kb.claim_trace()) {
+                        GGML_LOG_INFO("ggml-gaudi: MUL dim0-bcast CLAIMED (%s)\n", op->name);
+                    }
+                    return true;
+                }
                 return false;
             }
             return ggml_is_contiguous(op) && ggml_is_contiguous(a) && ggml_is_contiguous(b);
@@ -2375,6 +2404,36 @@ struct ggml_backend_gaudi_device_impl {
         // env gate still governs graph-allocated token-scaling instances, which
         // remain the measured-negative set and stay on the CPU.
         if (op->op == GGML_OP_SCALE) {
+            // h1441: the hyper-connection combine's post weight
+            // `w = ggml_scale(ggml_sigmoid(inject), 2.0f)` at decode is the
+            // tiny {4,1} f32 tensor (qwen4exp.cpp:460-461). The existing
+            // exact body (kernels/scale_f32_gaudi2.c, one f32 multiply) is
+            // claimed ONLY for that form, behind GGML_GAUDI_HC_POST (default
+            // ON, `=0` off). Every other SCALE — including the 284
+            // CPU SCALE islands (h1429 measured a bare claim at -2.60 %) —
+            // falls through to the existing gates below unchanged.
+            if (kb.hc_post() && !gaudi_hlthunk_is_stub() &&
+                ggml::gaudi::hc_post_scale_claim_refusal(op) == nullptr) {
+                if (kb.claim_trace()) {
+                    GGML_LOG_INFO("ggml-gaudi: HC POST SCALE CLAIMED (%s)\n", op->name);
+                }
+                return true;
+            }
+            // h1443: the standalone decode SCALE islands (the 80 hyper-connection
+            // mixes + the head result_norm at {2048,1}, and the 10 indexer
+            // pooled-key means at {128,1}; 1/hc = 1/kpool = 0.25). Claimed
+            // ONLY behind GGML_GAUDI_CLAIM_SCALE_DECODE (default ON, `=0` off)
+            // and ONLY for those forms through gaudi-scale-decode-gate.h;
+            // the broad scale claim family and the h1441 {4,1} form are
+            // untouched, and prefill / biased / non-f32 / strided SCALE nodes
+            // fall through to the existing gates unchanged.
+            if (kb.claim_scale_decode() && !gaudi_hlthunk_is_stub() &&
+                ggml::gaudi::scale_decode_claim_refusal(op) == nullptr) {
+                if (kb.claim_trace()) {
+                    GGML_LOG_INFO("ggml-gaudi: SCALE exact CLAIMED (%s)\n", op->name);
+                }
+                return true;
+            }
             // h1201: the scalar l2-norm fold claim (default OFF,
             // GGML_GAUDI_RMS_NORM_SCALE_S). Claim a SCALE ONLY when its producer
             // is an RMS_NORM whose own input is contiguous — exactly the shape
@@ -2458,6 +2517,23 @@ struct ggml_backend_gaudi_device_impl {
         // (gelu, relu, exp, ...) stays on the CPU until something needs it.
         // Opt-in for the same measured reason as SCALE above (h19's switch).
         if (op->op == GGML_OP_UNARY) {
+            // h1440 Item 2: the exact SIGMOID claim. STRICT opt-in
+            // GGML_GAUDI_SIGMOID_EXACT, default OFF, kept SEPARATE from the
+            // broad claim family below: SILU and SOFTPLUS stay unclaimed by
+            // this knob, and claim_all / sp_fusable / the per-op off knobs are
+            // untouched. The pure shape gate (gaudi-sigmoid-exact-gate.h)
+            // admits exactly the decode forms of the 141 standalone islands
+            // (hc_gate 8192, beta gate {1,32}, z gate {128,32}) and refuses
+            // prefill, non-f32, non-contiguous and anything else. No hold and
+            // no shared state: the body is a pointwise elementwise pass, so a
+            // claimed node rides the producer's pass as dependent chunks.
+            if (kb.sigmoid_exact() && !gaudi_hlthunk_is_stub() &&
+                ggml::gaudi::sigmoid_exact_claim_refusal(op) == nullptr) {
+                if (kb.claim_trace()) {
+                    GGML_LOG_INFO("ggml-gaudi: SIGMOID exact CLAIMED (%s)\n", op->name);
+                }
+                return true;
+            }
             // h971: the softplus x scale fusion needs the softplus CLAIMED so
             // the launcher sees the node at all (it is a one-op host island
             // today). GGML_GAUDI_GEMV_SP claims SOFTPLUS alone; SILU and
@@ -3148,6 +3224,24 @@ struct ggml_backend_gaudi_device_impl {
             if (kb.claim_concat_off()) {
                 return false;
             }
+            // h1443: the NARROW decode-only CONCAT claim. Deliberately separate
+            // from the broad GGML_GAUDI_CONCAT_DECODE knob: that knob also
+            // opens the SSM_CONV branch below (concat_decode_on() at :3248),
+            // which makes the loader's 512-token SSM_CONV placement probe fail
+            // and drops blk.N.ssm_conv1d.weight to a CPU_Mapped buffer. This
+            // knob claims CONCAT alone; the predicate (gaudi-h1443-claims.h)
+            // admits exactly the 10 indexer packed-row islands of the Qwen4
+            // decode graph (the 31 conv-state/PLE prepends are refused: their
+            // transposed source has a non-unit dim0 stride the tensor unit
+            // cannot walk; card run 2026-12-23), and the existing exact body
+            // (kernels/concat_f32_gaudi2.c) is reused through the same handler.
+            if (kb.claim_concat_decode() &&
+                ggml::gaudi::concat_decode_claim_refusal(op) == nullptr) {
+                if (kb.claim_trace()) {
+                    GGML_LOG_INFO("ggml-gaudi: CONCAT decode-form CLAIMED (%s)\n", op->name);
+                }
+                return true;
+            }
             if (!kb.claim_extra() && !gaudi_gdn_block_enabled() &&
                 !concat_decode_on()) {
                 return false;
@@ -3261,6 +3355,65 @@ struct ggml_backend_gaudi_device_impl {
                 return false;
             }
             return ggml_is_contiguous(op) && ggml_is_contiguous(a);
+        }
+
+        // h1441: GGML_OP_CONT — the attention gate's densify
+        // (qwen4exp.cpp:1336-1340: ggml_cont_2d of the gate view of
+        // Qcur_full). Pure strided element copy: the shipped copy_f32 body
+        // with explicit element strides, bit-exact to the CPU cont. Decode
+        // only; GGML_GAUDI_CLAIM_CONT_ATTN, default ON, `=0` off. The
+        // form predicate (gaudi-h1441-claims.h) admits exactly this 3-D -> 2-D
+        // packed Q+gate view and nothing the h1431 2-D candidate admits.
+        if (op->op == GGML_OP_CONT) {
+            // h1441: the attention gate's densify (qwen4exp.cpp:1336-1340:
+            // ggml_cont_2d of the gate view of Qcur_full). Pure strided
+            // element copy: the shipped copy_f32 body with explicit element
+            // strides, bit-exact to the CPU cont. Decode only;
+            // GGML_GAUDI_CLAIM_CONT_ATTN, default ON, `=0` off. Its form predicate
+            // admits exactly this 3-D -> 2-D packed Q+gate view; the 2-D
+            // stream-mean predicate below admits the disjoint 2-D same-shape
+            // form (the two predicates cannot both admit one node).
+            if (kb.claim_cont_attn() && !gaudi_hlthunk_is_stub() &&
+                ggml::gaudi::cont_attn_claim_refusal(op) == nullptr) {
+                if (kb.claim_trace()) {
+                    GGML_LOG_INFO("ggml-gaudi: CONT attention-gate CLAIMED (%s)\n", op->name);
+                }
+                return true;
+            }
+            // h1443 (port of the h1431 candidate): GGML_OP_CONT — the
+            // hyper-connection stream mean's densify (`mixed =
+            // ggml_cont(view_2d(gated, 2048, 1, row*hc))`), one single-op CPU
+            // island per layer mix (81 per decode token), producer and
+            // consumer both GAUDI. GGML_GAUDI_CLAIM_CONT, default ON, `=0` off.
+            // The form predicate and its contract live in
+            // gaudi-cont-claim.h; the dispatch reuses the shipped strided f32
+            // copy body (ggml_copy_f32, gaudi-ops.cpp desc_copy_2d), which the
+            // CI stub's mock launcher CPU-computes, so no stub guard here.
+            if (kb.claim_cont() && ggml::gaudi::cont_claim_refusal(op) == nullptr) {
+                if (kb.claim_trace()) {
+                    GGML_LOG_INFO("ggml-gaudi: CONT stream-mean CLAIMED (%s)\n", op->name);
+                }
+                return true;
+            }
+            return false;
+        }
+
+        // h1441: GGML_OP_DSV4_HC_POST — the fused hyper-connection combine
+        // (`ggml_dsv4_hc_post(ctx, block_out, residual, w, nullptr)`,
+        // qwen4exp.cpp:451-479). GGML_GAUDI_HC_POST, default ON, `=0` off. The
+        // gate admits every n_tokens: the resolve probe builds the
+        // graph at n_tokens_per_seq * n_seqs, so a decode-only claim could
+        // pass the probe and still leave prefill on the CPU. Form predicate
+        // in gaudi-h1441-claims.h; dispatch in gaudi-ops.cpp.
+        if (op->op == GGML_OP_DSV4_HC_POST) {
+            if (!kb.hc_post() || gaudi_hlthunk_is_stub() ||
+                ggml::gaudi::hc_post_claim_refusal(op) != nullptr) {
+                return false;
+            }
+            if (kb.claim_trace()) {
+                GGML_LOG_INFO("ggml-gaudi: DSV4_HC_POST CLAIMED (%s)\n", op->name);
+            }
+            return true;
         }
 
         if (op->op != GGML_OP_ADD) {

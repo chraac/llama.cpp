@@ -335,7 +335,22 @@ enum ggml_gaudi2_kernel : uint32_t {
     GGML_GAUDI2_KERNEL_GEMV_F16_R2 = 103,
     GGML_GAUDI2_KERNEL_GEMV_F16A_R2 = 104,
     GGML_GAUDI2_KERNEL_GEMV_F16A_R6 = 105,
-    GGML_GAUDI2_KERNEL_COUNT = 106,
+    // h1440 Item 2: the bit-exact f32 sigmoid (one flat 64-lane elementwise
+    // body, kernels/sigmoid_exact_f32_gaudi2.c), the h1441 fused
+    // hyper-connection combine (3 in / 1 out, kernels/dsv4_hc_post_f32_gaudi2.c)
+    // and the h1441 scalar-broadcast multiply (2 in / 1 out with a {1} second
+    // operand, kernels/mul_f32_scalar_bcast_gaudi2.c).
+    GGML_GAUDI2_KERNEL_SIGMOID_EXACT_F32 = 106,
+    GGML_GAUDI2_KERNEL_DSV4_HC_POST_F32 = 107,
+    GGML_GAUDI2_KERNEL_MUL_F32_SCALAR_BCAST = 108,
+    // h1443: the dim0-broadcast multiply (2 in / 1 out: a {n,k} * b {1,k} per
+    // column j, kernels/mul_f32_dim0_bcast_gaudi2.c).
+    GGML_GAUDI2_KERNEL_MUL_F32_DIM0_BCAST = 109,
+    // h1443: the bit-exact scalar multiply (2 in / 1 out, the second operand a
+    // {1} factor; kernels/scale_f32_exact_gaudi2.c), dispatched only with
+    // GGML_GAUDI_CLAIM_SCALE_DECODE.
+    GGML_GAUDI2_KERNEL_SCALE_F32_EXACT = 110,
+    GGML_GAUDI2_KERNEL_COUNT = 111,
 };
 
 // gated_delta_net row ranges per head: the launch's index-space dim0 is

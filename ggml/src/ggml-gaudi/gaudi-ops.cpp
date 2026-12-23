@@ -2668,6 +2668,50 @@ bool desc_mul(ggml::gaudi::launcher & l,
     return l.launch(d) == 0;
 }
 
+// h1441: a * b[0] over a flattened {N}, b a {1} scalar tensor (the
+// shared-expert / PLE gate's multiply). One work item per 64-lane vector
+// (scale_f32's geometry); dispatch selects this body by shape, never by a
+// knob, so supports_op's gate is the only admission. d.n_tok carries the
+// graph's token count: a {2048, hc, 1} operand (the PLE gate) cannot reveal
+// the token axis from its own shape, and g_graph_n_tok is exact per graph
+// (the same carried count desc_copy_flat uses; 0 = unknown, never folds).
+bool desc_mul_scalar(ggml::gaudi::launcher & l,
+                     const ggml_tensor *     a,
+                     const ggml_tensor *     b,
+                     const ggml_tensor *     dst,
+                     uint32_t                n) {
+    if (n == 0) {
+        return true;
+    }
+    auto d = ggml::gaudi::gaudi_build(l, "ggml_mul_f32_scalar_bcast", { (uint32_t) ((n + 63) / 64) },
+                                      ggml::gaudi::in(ggml::gaudi::flat(a)), ggml::gaudi::in(b),
+                                      ggml::gaudi::out(ggml::gaudi::flat(dst)));
+    d.n_tok = g_graph_n_tok;
+    return l.launch(d) == 0;
+}
+
+// h1443: dst[i,j] = a[i,j] * b[0,j] over a dense {n, k} f32 and a dense
+// {1, k} f32 (the MoE weighted combine's expert-combine multiply: a is the
+// {2048, 8, 1} down-projection output, b the {1, 8, 1} router weights).
+// Index space {ceil(n/64), k, 1}; each work item is a 64-lane block of one
+// column j, whose scalar b[0, j] is loaded once and replicated across the
+// lanes. Dispatch selects this body by shape, never by a knob; supports_op's
+// gate is the only admission.
+bool desc_mul_dim0(ggml::gaudi::launcher & l,
+                   const ggml_tensor *     a,
+                   const ggml_tensor *     b,
+                   const ggml_tensor *     dst,
+                   uint32_t                n,
+                   uint32_t                k) {
+    if (n == 0 || k == 0) {
+        return true;
+    }
+    auto d = ggml::gaudi::gaudi_build(l, "ggml_mul_f32_dim0_bcast", { (uint32_t) ((n + 63) / 64), k, 1 },
+                                      ggml::gaudi::in(a), ggml::gaudi::in(b), ggml::gaudi::out(dst));
+    d.n_tok = g_graph_n_tok;
+    return l.launch(d) == 0;
+}
+
 // D7: silu(gate) * up in one launch.
 bool desc_swiglu(ggml::gaudi::launcher & l,
                  const ggml_tensor *     gate,
@@ -2700,9 +2744,18 @@ ggml::gaudi::gaudi_launch_desc desc_rms_norm(ggml::gaudi::launcher & l,
 }
 
 // qwen3.5 hybrid ladder: dst = src * s over a flattened {N}. Hold-eligible.
-bool desc_scale(ggml::gaudi::launcher & l, const ggml_tensor * dst, const ggml_tensor * a, uint64_t s_va, uint64_t n) {
+// h1443: `kernel` selects the shipped f32-multiply body (ggml::gaudi::
+// "ggml_scale_f32", scale_f32_gaudi2.c) or the bit-exact u32-bit body
+// ("ggml_scale_f32_exact", scale_f32_exact_gaudi2.c) under the decode knob;
+// the descriptor geometry is identical.
+bool desc_scale(ggml::gaudi::launcher & l,
+                const char *            kernel,
+                const ggml_tensor *     dst,
+                const ggml_tensor *     a,
+                uint64_t                s_va,
+                uint64_t                n) {
     auto d = ggml::gaudi::gaudi_build(
-        l, "ggml_scale_f32", { (uint32_t) ((n + 63) / 64) }, ggml::gaudi::in(ggml::gaudi::flat(a)),
+        l, kernel, { (uint32_t) ((n + 63) / 64) }, ggml::gaudi::in(ggml::gaudi::flat(a)),
         ggml::gaudi::in(ggml::gaudi::raw_va(s_va, { 1, 0, 0, 0, 0 }, 4)), ggml::gaudi::out(ggml::gaudi::flat(dst)));
     // h1312 Round 2: the delta l2-norm SCALE is head-wise {S, H, T}.
     d.n_tok = token_hint(a);
@@ -2757,6 +2810,85 @@ bool desc_copy_flat(ggml::gaudi::launcher & l, const ggml_tensor * a, const ggml
     // token count, so its own shape cannot tell decode from prefill; carry the
     // graph's count (the state update must fold in decode, not in prefill).
     d.n_tok = g_graph_n_tok;
+    return l.launch(d) == 0;
+}
+
+// h1443 (port of the h1431 candidate): 2-D strided -> dense f32 copy
+// (GGML_OP_CONT, the hyper-connection stream mean's densify). The shipped
+// copy_f32 body walks {N0, N1, 1} with explicit element strides, so a 2-D
+// view with a dense dim0 and a wider row stride copies element for element:
+// one 64-lane block along dim0 per work item, dim1 = rows (1 at decode),
+// dim2 = 1. Descriptor form of the CPY conv-state path below, two dims
+// instead of three; the form predicate (gaudi-cont-claim.h) proves the
+// destination dense, the source dim0 dense, the row stride a whole f32
+// element count within uint32, and the src a stream-0 view.
+bool desc_copy_2d(ggml::gaudi::launcher & l, const ggml_tensor * a, const ggml_tensor * dst) {
+    const uint32_t n0 = (uint32_t) dst->ne[0];
+    const uint32_t n1 = (uint32_t) dst->ne[1];
+    if (n0 == 0 || n1 == 0) {
+        return true;  // zero-sized: no work item (the graph loop skips empty nodes)
+    }
+    if (a->nb[0] != 4 || dst->nb[0] != 4 || a->nb[1] % 4 != 0) {
+        return false;
+    }
+    const uint32_t s1 = (uint32_t) (a->nb[1] / 4);
+    auto d = ggml::gaudi::gaudi_build(
+        l, "ggml_copy_f32", { (n0 + 63) / 64, n1, 1 },
+        ggml::gaudi::raw(a, { n0, n1, 0, 0, 0 }, { 1, s1, 0, 0, 0 }),
+        ggml::gaudi::out(dst, { n0, n1, 0, 0, 0 }, { 1, n0, 0, 0, 0 }));
+    // the CONT plane carries the token axis on dim1 (1 at decode)
+    d.n_tok = n1;
+    return l.launch(d) == 0;
+}
+
+// h1441: the attention gate's strided 3-D -> dense 2-D f32 copy
+// (GGML_OP_CONT; src/models/qwen4exp.cpp:1336-1340). The shipped copy_f32
+// body walks {N0, N1, N2} with EXPLICIT element strides: the source view
+// {n_embd_head, n_head, n_tokens} has row stride 2*n_embd_head elements (the
+// gate half of every packed Q+gate head) and token stride 2*n_embd_head*n_head;
+// the destination is the dense {n_embd_head, n_head, n_tokens} view of the
+// 2-D result {n_embd_head*n_head, n_tokens} (strides {1, n_embd_head,
+// n_embd_head*n_head}). The predicate cont_attn_claim_refusal admits only
+// decode (n_tokens == 1); the 2-D dims are trimmed the same way the other
+// strided descriptors are. One work item = one 64-lane block along dim0,
+// dim1 = n_head, dim2 = n_tokens.
+bool desc_copy_attn_gate(ggml::gaudi::launcher & l, const ggml_tensor * a, const ggml_tensor * dst) {
+    const uint32_t n0 = (uint32_t) a->ne[0];
+    const uint32_t n1 = (uint32_t) a->ne[1];
+    const uint32_t n2 = (uint32_t) a->ne[2];
+    if (n0 == 0 || n1 == 0 || n2 == 0) {
+        return true;  // zero-sized: no work item (the graph loop skips empty nodes)
+    }
+    const uint32_t s1 = (uint32_t) (a->nb[1] / 4);
+    const uint32_t s2 = n2 > 1 ? (uint32_t) (a->nb[2] / 4) : 0;
+    const uint32_t d2 = n2 > 1 ? n2 : 0;
+    auto d = ggml::gaudi::gaudi_build(
+        l, "ggml_copy_f32", { (n0 + 63) / 64, n1, n2 },
+        ggml::gaudi::raw(a, { n0, n1, d2, 0, 0 }, { 1, s1, s2, 0, 0 }),
+        ggml::gaudi::out(dst, { n0, n1, d2, 0, 0 }, { 1, n0, d2 != 0 ? n0 * n1 : 0, 0, 0 }));
+    d.n_tok = n2;  // the view's dim2 is the token axis (1 at decode)
+    return l.launch(d) == 0;
+}
+
+// h1441: the fused hyper-connection combine (GGML_OP_DSV4_HC_POST, comb ==
+// nullptr). Index space {ceil(n_embd/64), hc, n_tokens}; the operands are the
+// dense {n_embd, n_tokens} x, {hc, n_tokens} post, {n_embd, hc, n_tokens}
+// residual and dst (in()/out() trim trailing 1s, so the kernel's coordinates
+// {base, t} / {h, t} / {base, h, t} stay inside each descriptor's rank).
+bool desc_hc_post(ggml::gaudi::launcher & l, const ggml_tensor * dst) {
+    const ggml_tensor * x        = dst->src[0];
+    const ggml_tensor * residual = dst->src[1];
+    const ggml_tensor * post     = dst->src[2];
+    const uint32_t      ne       = (uint32_t) x->ne[0];
+    const uint32_t      hc       = (uint32_t) residual->ne[1];
+    const uint32_t      nt       = (uint32_t) x->ne[1];
+    if (ne == 0 || hc == 0 || nt == 0) {
+        return true;  // zero-sized: no work item
+    }
+    auto d = ggml::gaudi::gaudi_build(l, "ggml_dsv4_hc_post_f32", { (ne + 63) / 64, hc, nt },
+                                      ggml::gaudi::in(x), ggml::gaudi::in(post), ggml::gaudi::in(residual),
+                                      ggml::gaudi::out(dst));
+    d.n_tok = nt;  // the token axis is x's dim1 (1 at decode; prefill keeps the full list)
     return l.launch(d) == 0;
 }
 
@@ -8075,6 +8207,28 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher &             l,
                 const uint32_t rows = (uint32_t) ggml_nrows(a);
                 const bool     bc   = b->ne[1] == 1 && b->ne[2] == 1 && b->ne[3] == 1;
 
+                // h1441: the scalar right operand ({1,1,1,1}) is the
+                // shared-expert / PLE gate's multiply — y[i] = a[i] * b[0]
+                // over the flattened a. Chosen by shape: mul_f32_gaudi2.c can
+                // only express same-shape or a {K} row broadcast, and a scalar
+                // b with a->ne[0] != 1 passes neither supports_op form.
+                if (b->ne[0] == 1 && b->ne[1] == 1 && b->ne[2] == 1 && b->ne[3] == 1 && a->ne[0] != 1 &&
+                    ggml_nelements(dst) == ggml_nelements(a) && ggml_is_contiguous(a) && ggml_is_contiguous(dst)) {
+                    return desc_mul_scalar(l, a, b, dst, (uint32_t) ggml_nelements(a));
+                }
+
+                // h1443: the dim1 per-column right operand ({1, k, 1, 1}) is
+                // the MoE weighted combine's dim0-broadcast MUL —
+                // dst[i, j] = a[i, j] * b[0, j] over a {n, k, 1, 1} f32. Chosen
+                // by shape: mul_f32_gaudi2.c can only express same-shape or a
+                // {K} row broadcast (b->ne[0] == a->ne[0]), which rejects
+                // b->ne[0] == 1 with a->ne[0] > 1.
+                if (b->ne[0] == 1 && b->ne[1] == a->ne[1] && b->ne[1] > 1 && b->ne[2] == 1 && b->ne[3] == 1 &&
+                    a->ne[0] != 1 && a->ne[2] == 1 && a->ne[3] == 1 && ggml_nelements(dst) == ggml_nelements(a) &&
+                    ggml_is_contiguous(a) && ggml_is_contiguous(b) && ggml_is_contiguous(dst)) {
+                    return desc_mul_dim0(l, a, b, dst, (uint32_t) a->ne[0], (uint32_t) a->ne[1]);
+                }
+
                 // L8 (h889): the fused rms_norm × weight epilogue. The held
                 // norm's operands are x and eps_va; the MUL's rank-1 weight is
                 // the third input and the output is the MUL's destination. The
@@ -8259,7 +8413,14 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher &             l,
                 }
                 const uint64_t n = (uint64_t) ggml_nelements(dst);
 
-                return desc_scale(l, dst, a, s_va, n);
+                // h1443: the exact-SCALE decode claim (GGML_GAUDI_CLAIM_SCALE_DECODE,
+                // default ON, `=0` off). With the knob on, the admitted
+                // nodes (gaudi-scale-decode-gate.h) run the bit-exact u32-bit
+                // body; every other scale and the knob-off path keep the
+                // shipped ggml_scale_f32 body unchanged.
+                const char * kernel = ggml::gaudi::backend_knobs::instance().claim_scale_decode() ? "ggml_scale_f32_exact"
+                                                                                                   : "ggml_scale_f32";
+                return desc_scale(l, kernel, dst, a, s_va, n);
             }
         case GGML_OP_UNARY:
             {
@@ -8280,7 +8441,15 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher &             l,
                         kernel = "ggml_unary_silu";
                         break;
                     case GGML_UNARY_OP_SIGMOID:
-                        kernel = "ggml_unary_sigmoid";
+                        // h1440 Item 2: with GGML_GAUDI_SIGMOID_EXACT on, the
+                        // bit-exact body (kernels/sigmoid_exact_f32_gaudi2.c)
+                        // replaces the LUT-tanh unary body. The knob is read
+                        // once in backend_knobs; supports_op's shape gate
+                        // (gaudi-sigmoid-exact-gate.h) is what admits a node
+                        // at the scheduler. desc_unary is unchanged (same
+                        // flat geometry, same hold path).
+                        kernel = ggml::gaudi::backend_knobs::instance().sigmoid_exact() ? "ggml_sigmoid_exact_f32"
+                                                                                         : "ggml_unary_sigmoid";
                         break;
                     case GGML_UNARY_OP_SOFTPLUS:
                         kernel = "ggml_unary_softplus";
@@ -8456,6 +8625,34 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher &             l,
                 }
 
                 return desc_copy_flat(l, a, dst, n);
+            }
+        case GGML_OP_CONT:
+            {
+                const ggml_tensor * a = dst->src[0];
+                if (a == nullptr || l.device_fd() < 0) {
+                    return false;
+                }
+                // h1443 (h1431 port): the hyper-connection stream mean's
+                // densify — a 2-D f32 view of a wider-row tensor copied to a
+                // contiguous 2-D f32 tensor. Pure element copy through the
+                // shipped copy_f32 body with explicit element strides, bit-
+                // exact to the CPU reference. Same-shape 2-D source/dst; the
+                // claim predicate (gaudi-cont-claim.h) admits only the decode
+                // stream-mean width.
+                if (a->ne[2] == 1 && a->ne[3] == 1 && dst->ne[2] == 1 && dst->ne[3] == 1 &&
+                    dst->ne[0] == a->ne[0] && dst->ne[1] == a->ne[1]) {
+                    return desc_copy_2d(l, a, dst);
+                }
+                // h1441: the attention gate's strided 3-D -> dense 2-D copy
+                // (qwen4exp.cpp:1336-1340). Pure element copy through the
+                // shipped copy_f32 body with explicit element strides; no
+                // arithmetic, so bit-exact to the CPU cont.
+                if (a->ne[2] != 1 || a->ne[3] != 1 || a->ne[0] <= 0 || a->ne[1] <= 0 ||
+                    (int64_t) dst->ne[0] != a->ne[0] * a->ne[1] || dst->ne[1] != 1 || dst->ne[2] != 1 ||
+                    dst->ne[3] != 1) {
+                    return false;
+                }
+                return desc_copy_attn_gate(l, a, dst);
             }
         case GGML_OP_GATED_DELTA_NET:
             {
@@ -8882,6 +9079,26 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher &             l,
                 }
                 ggml_backend_tensor_set(dst, staging.data(), 0, nbytes);
                 return true;
+            }
+        case GGML_OP_DSV4_HC_POST:
+            {
+                // h1441: the fused hyper-connection combine. The claim
+                // predicate (gaudi-h1441-claims.h) already proved F32, comb ==
+                // nullptr, the exact shape contract and dense operands; keep
+                // the dispatch defensive on src presence and device.
+                const ggml_tensor * x        = dst->src[0];
+                const ggml_tensor * residual = dst->src[1];
+                const ggml_tensor * post     = dst->src[2];
+                if (x == nullptr || residual == nullptr || post == nullptr || dst->src[3] != nullptr ||
+                    l.device_fd() < 0) {
+                    return false;
+                }
+                if (dst->type != GGML_TYPE_F32 || x->type != GGML_TYPE_F32 || residual->type != GGML_TYPE_F32 ||
+                    post->type != GGML_TYPE_F32 || !ggml_is_contiguous(x) || !ggml_is_contiguous(residual) ||
+                    !ggml_is_contiguous(post) || !ggml_is_contiguous(dst)) {
+                    return false;
+                }
+                return desc_hc_post(l, dst);
             }
         default:
             return false;

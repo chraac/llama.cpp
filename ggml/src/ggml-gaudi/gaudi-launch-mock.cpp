@@ -2021,7 +2021,8 @@ class mock_launcher : public launcher {
             return compute_add_bcast_f32(d);
         }
 
-        if (strcmp(d.kernel_name, "ggml_scale_f32") == 0) {
+        if (strcmp(d.kernel_name, "ggml_scale_f32") == 0 ||
+            strcmp(d.kernel_name, "ggml_scale_f32_exact") == 0) {
             return compute_scale_f32(d);
         }
 

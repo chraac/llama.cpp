@@ -25,7 +25,14 @@
 // clipped at their own dim0 extent (short rows read padding), and the last
 // block of a run is a partial store.
 
+// h1443: the narrow decode-only CONCAT claim reuses this body; the host twin
+// (tests/test-gaudi-concat-twin.cpp) compiles this same source with the
+// intrinsics swapped under GAUDI_H1441_HOST_TWIN (the shared h1441 shim).
+#if defined(GAUDI_H1441_HOST_TWIN)
+#include "../tests/h1441-host-twin-shim.h"
+#else
 #include "sync_gaudi2.h"
+#endif
 
 void main(tensor a, tensor b, tensor out, tensor mailbox, tensor dep_idx, tensor word)
 {

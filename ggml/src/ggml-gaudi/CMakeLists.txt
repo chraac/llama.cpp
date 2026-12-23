@@ -295,6 +295,20 @@ if (GGML_GAUDI_TESTS)
         target_link_options(test-gaudi-knobs PRIVATE "LINKER:--no-as-needed")
         add_test(NAME test-gaudi-knobs COMMAND test-gaudi-knobs)
 
+        # h1443 (port of the h1431 candidate): the GGML_GAUDI_CLAIM_CONT claim
+        # — supports_op knob gate and the bit-exact strided 2-D f32 copy on the
+        # Qwen4 stream-mean shape. Runs on the CI stub + mock launcher
+        # (GGML_GAUDI_FAKE + GGML_GAUDI_STUB_COMPUTE) card-free; skips when
+        # neither a card nor the stub module is present.
+        add_executable(test-gaudi-cont-claim tests/test-gaudi-cont-claim.cpp)
+        target_include_directories(test-gaudi-cont-claim PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}
+            ${CMAKE_CURRENT_SOURCE_DIR}/..)
+        target_link_libraries(test-gaudi-cont-claim PRIVATE GTest::gtest_main ggml)
+        target_link_options(test-gaudi-cont-claim PRIVATE "LINKER:--no-as-needed")
+        add_dependencies(test-gaudi-cont-claim ggml-gaudi-stub)
+        add_test(NAME test-gaudi-cont-claim COMMAND test-gaudi-cont-claim)
+
         # h1265: the stage-probe body selector, host-side. The retired stage/
         # half arms must be refused and the live arms (shuf/bias/xdrow) must
         # still select; the predicate is the shared stage-probe-selector.h that
@@ -421,6 +435,121 @@ if (GGML_GAUDI_TESTS)
             ${CMAKE_CURRENT_SOURCE_DIR}/..)
         target_link_libraries(test-gaudi-fa-accx2 PRIVATE GTest::gtest_main ggml)
         target_link_options(test-gaudi-fa-accx2 PRIVATE "LINKER:--no-as-needed")
+
+        # h1441: host twins for the three new bodies. Compiles the KERNEL
+        # sources themselves with the TPC intrinsics swapped for scalar
+        # 64-lane loops (tests/h1441-host-twin-shim.h) under -ffp-contract=off
+        # (IEEE RNE, one rounding per op) and compares bitwise with the
+        # ggml-cpu arithmetic over random and special inputs at the deployed
+        # shapes. Host-only: no card, no backend, no ggml.
+        add_executable(test-gaudi-h1441-twin tests/test-gaudi-h1441-twin.cpp)
+        target_include_directories(test-gaudi-h1441-twin PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
+        target_compile_options(test-gaudi-h1441-twin PRIVATE -ffp-contract=off)
+        target_link_libraries(test-gaudi-h1441-twin PRIVATE GTest::gtest_main)
+        add_test(NAME test-gaudi-h1441-twin COMMAND test-gaudi-h1441-twin)
+
+        # h1443: host twin for the MoE dim0-broadcast MUL body. Reuses the h1441
+        # host shim (tests/h1441-host-twin-shim.h); host-only, no card.
+        add_executable(test-gaudi-h1443-twin tests/test-gaudi-h1443-twin.cpp)
+        target_include_directories(test-gaudi-h1443-twin PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
+        target_compile_options(test-gaudi-h1443-twin PRIVATE -ffp-contract=off)
+        target_link_libraries(test-gaudi-h1443-twin PRIVATE GTest::gtest_main)
+        add_test(NAME test-gaudi-h1443-twin COMMAND test-gaudi-h1443-twin)
+
+        # h1443: card cell for the dim0-broadcast MUL (GGML_GAUDI_CLAIM_MUL_DIM0;
+        # kernels/mul_f32_dim0_bcast_gaudi2.c). Links the shipped backend only,
+        # asserts exactness + a determinism 8/8 loop, SKIPs without a card.
+        add_executable(test-gaudi-mul-dim0 tests/test-gaudi-mul-dim0.cpp)
+        target_include_directories(test-gaudi-mul-dim0 PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}
+            ${CMAKE_CURRENT_SOURCE_DIR}/..)
+        target_compile_options(test-gaudi-mul-dim0 PRIVATE -ffp-contract=off)
+        target_link_libraries(test-gaudi-mul-dim0 PRIVATE GTest::gtest_main ggml)
+        target_link_options(test-gaudi-mul-dim0 PRIVATE "LINKER:--no-as-needed")
+
+        # h1443: host twin for the SHIPPED CONCAT body (the copy kernel the
+        # narrow GGML_GAUDI_CLAIM_CONCAT_DECODE dispatch reuses). Compiles
+        # kernels/concat_f32_gaudi2.c with the h1441 scalar shim and checks the
+        # bitwise copy at the Qwen4 decode forms (conv-state/PLE prepend with
+        # the transposed single-token view; indexer packed row). Host-only.
+        add_executable(test-gaudi-concat-twin tests/test-gaudi-concat-twin.cpp)
+        target_include_directories(test-gaudi-concat-twin PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
+        target_compile_options(test-gaudi-concat-twin PRIVATE -ffp-contract=off)
+        target_link_libraries(test-gaudi-concat-twin PRIVATE GTest::gtest_main)
+        add_test(NAME test-gaudi-concat-twin COMMAND test-gaudi-concat-twin)
+
+        # h1441: card cells for the fused hyper-connection combine
+        # (GGML_GAUDI_HC_POST + its {4,1} x2.0 SCALE; test-gaudi-hc-post), the
+        # scalar-broadcast MUL (GGML_GAUDI_CLAIM_MUL_SCALAR;
+        # test-gaudi-mul-scalar) and the attention gate's strided CONT
+        # (GGML_GAUDI_CLAIM_CONT_ATTN; test-gaudi-cont-attn). Each links the
+        # shipped backend only, asserts exactness + a determinism 8/8 loop,
+        # and SKIPs without a card (the new ELFs are registered at merge).
+        foreach(t hc-post mul-scalar cont-attn)
+            add_executable(test-gaudi-${t} tests/test-gaudi-${t}.cpp)
+            target_include_directories(test-gaudi-${t} PRIVATE
+                ${CMAKE_CURRENT_SOURCE_DIR}
+                ${CMAKE_CURRENT_SOURCE_DIR}/..)
+            target_compile_options(test-gaudi-${t} PRIVATE -ffp-contract=off)
+            target_link_libraries(test-gaudi-${t} PRIVATE GTest::gtest_main ggml)
+            target_link_options(test-gaudi-${t} PRIVATE "LINKER:--no-as-needed")
+        endforeach()
+
+        # h1443: card cell for the narrow decode-only CONCAT claim
+        # (GGML_GAUDI_CLAIM_CONCAT_DECODE). Links the shipped backend only;
+        # asserts the knob/shape gate admits the indexer packed-row decode form
+        # and refuses the conv-state/PLE form (A; card run 2026-12-23 wrote
+        # past dst on it), that the narrow knob does NOT claim SSM_CONV (the
+        # broad GGML_GAUDI_CONCAT_DECODE still does), bitwise exactness + a
+        # determinism 8/8 loop on the indexer form, and that the loader names
+        # ggml_concat_f32 and not ggml_ssm_conv_f32. SKIPs without a card.
+        add_executable(test-gaudi-concat-decode tests/test-gaudi-concat-decode.cpp)
+        target_include_directories(test-gaudi-concat-decode PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}
+            ${CMAKE_CURRENT_SOURCE_DIR}/..)
+        target_compile_options(test-gaudi-concat-decode PRIVATE -ffp-contract=off)
+        target_link_libraries(test-gaudi-concat-decode PRIVATE GTest::gtest_main ggml)
+        target_link_options(test-gaudi-concat-decode PRIVATE "LINKER:--no-as-needed")
+
+        # h1440 Item 3: card cells for the exact SIGMOID claim
+        # (GGML_GAUDI_SIGMOID_EXACT + kernels/sigmoid_exact_f32_gaudi2.c).
+        # Links the shipped backend only; asserts the knob/shape gate on the
+        # three decode model forms, bitwise exactness against the CPU
+        # 1/(1+expf(-x)) at dense 8192 / the z-gate view / dense 256 / the
+        # beta-gate view, a determinism 8/8 loop, and that the loader's line
+        # names ggml_sigmoid_exact_f32. SKIPs without a card.
+        add_executable(test-gaudi-sigmoid-exact tests/test-gaudi-sigmoid-exact.cpp)
+        target_include_directories(test-gaudi-sigmoid-exact PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}
+            ${CMAKE_CURRENT_SOURCE_DIR}/..)
+        target_compile_options(test-gaudi-sigmoid-exact PRIVATE -ffp-contract=off)
+        target_link_libraries(test-gaudi-sigmoid-exact PRIVATE GTest::gtest_main ggml)
+        target_link_options(test-gaudi-sigmoid-exact PRIVATE "LINKER:--no-as-needed")
+
+        # h1443: host twin for the exact SCALE body
+        # (kernels/scale_f32_exact_gaudi2.c), compiled with the TPC intrinsics
+        # swapped for scalar 64-lane loops (tests/h1441-host-twin-shim.h) under
+        # -ffp-contract=off and compared bitwise with C `a[i] * s` at {2048,1},
+        # {128,1} and tail widths. Host-only: no card, no backend, no ggml.
+        add_executable(test-gaudi-scale-exact-twin tests/test-gaudi-scale-exact-twin.cpp)
+        target_include_directories(test-gaudi-scale-exact-twin PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
+        target_compile_options(test-gaudi-scale-exact-twin PRIVATE -ffp-contract=off)
+        target_link_libraries(test-gaudi-scale-exact-twin PRIVATE GTest::gtest_main)
+        add_test(NAME test-gaudi-scale-exact-twin COMMAND test-gaudi-scale-exact-twin)
+
+        # h1443: card cells for the exact SCALE decode claim
+        # (GGML_GAUDI_CLAIM_SCALE_DECODE + kernels/scale_f32_exact_gaudi2.c).
+        # Links the shipped backend only; asserts the knob/shape gate on the two
+        # decode model forms, bitwise exactness against x * 0.25f at {2048,1}
+        # and {128,1}, a determinism 8/8 loop, and that the loader's line names
+        # ggml_scale_f32_exact. SKIPs without a card.
+        add_executable(test-gaudi-scale-decode tests/test-gaudi-scale-decode.cpp)
+        target_include_directories(test-gaudi-scale-decode PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}
+            ${CMAKE_CURRENT_SOURCE_DIR}/..)
+        target_compile_options(test-gaudi-scale-decode PRIVATE -ffp-contract=off)
+        target_link_libraries(test-gaudi-scale-decode PRIVATE GTest::gtest_main ggml)
+        target_link_options(test-gaudi-scale-decode PRIVATE "LINKER:--no-as-needed")
 
         # h890/h879 item 0: the numeric exactness comparator and its plants.
         # Pure host code -- no card, no backend, no ggml -- so it is the cheapest

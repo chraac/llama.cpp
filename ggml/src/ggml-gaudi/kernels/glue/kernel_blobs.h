@@ -318,4 +318,18 @@ extern unsigned char _binary___gemv_f16a_r2_gaudi2_o_start[];
 extern unsigned char _binary___gemv_f16a_r2_gaudi2_o_end[];
 extern unsigned char _binary___gemv_f16a_r6_gaudi2_o_start[];
 extern unsigned char _binary___gemv_f16a_r6_gaudi2_o_end[];
+// h1440 Item 2: the bit-exact f32 sigmoid (own ELF).
+extern unsigned char _binary___sigmoid_exact_f32_gaudi2_o_start[];
+extern unsigned char _binary___sigmoid_exact_f32_gaudi2_o_end[];
+// h1441: the fused hyper-connection combine and the scalar-broadcast MUL (own ELFs).
+extern unsigned char _binary___dsv4_hc_post_f32_gaudi2_o_start[];
+extern unsigned char _binary___dsv4_hc_post_f32_gaudi2_o_end[];
+extern unsigned char _binary___mul_f32_scalar_bcast_gaudi2_o_start[];
+extern unsigned char _binary___mul_f32_scalar_bcast_gaudi2_o_end[];
+// h1443: the dim0-broadcast MUL (own ELF).
+extern unsigned char _binary___mul_f32_dim0_bcast_gaudi2_o_start[];
+extern unsigned char _binary___mul_f32_dim0_bcast_gaudi2_o_end[];
+// h1443: the bit-exact scalar multiply (own ELF).
+extern unsigned char _binary___scale_f32_exact_gaudi2_o_start[];
+extern unsigned char _binary___scale_f32_exact_gaudi2_o_end[];
 }
