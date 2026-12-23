@@ -216,6 +216,10 @@ struct l10_census {
     // h1406: graphs refused by the MoE rule (a MUL_MAT_ID launch list depends
     // on the ids values; the key fold is content-blind).
     uint64_t moe_ids = 0;
+    // h1446: graphs refused because their build read the per-token cast cache
+    // (the pass has no cast chunk, so a replay on a later token would multiply
+    // the weights with the old token's activation plane).
+    uint64_t token_cache = 0;
     // L10 multi-pass (h1186): `xgen` counts graphs refused because an arena
     // reset mid-build made their passes span two generations. `multi_stores` /
     // `multi_hits` count entries with >1 pass, stored and replayed.
@@ -252,11 +256,11 @@ void l10_census_emit() {
     fprintf(stderr,
             "[gaudi-timing] --- L10 census: %llu graphs, submitted %llu chunks, %llu ops over"
             " %llu flushes, %llu host fills; refused: %llu holds, %llu repack-gen, %llu xgen,"
-            " %llu caps, %llu moe-ids ---\n",
+            " %llu caps, %llu moe-ids, %llu token-cache ---\n",
             (unsigned long long) g_l10.graphs, (unsigned long long) g_l10.chunks, (unsigned long long) g_l10.ops,
             (unsigned long long) g_l10.flushes, (unsigned long long) g_l10.fills, (unsigned long long) g_l10.holds,
             (unsigned long long) g_l10.repack, (unsigned long long) g_l10.xgen, (unsigned long long) g_l10.caps,
-            (unsigned long long) g_l10.moe_ids);
+            (unsigned long long) g_l10.moe_ids, (unsigned long long) g_l10.token_cache);
     // h1186: passes per graph (the quantity this session made cacheable) and how
     // many of the stored/replayed entries actually held more than one pass.
     {
@@ -860,12 +864,12 @@ class hlthunk_launcher final : public launcher {
                 fprintf(stderr,
                         "[gaudi-timing] --- L10 pass cache v2: %llu graphs, submitted %llu chunks,"
                         " %llu ops over %llu flushes; refused: %llu holds, %llu repack-gen,"
-                        " %llu xgen, %llu caps, %llu moe-ids ---\n",
+                        " %llu xgen, %llu caps, %llu moe-ids, %llu token-cache ---\n",
                         (unsigned long long) g_l10.graphs, (unsigned long long) g_l10.chunks,
                         (unsigned long long) g_l10.ops, (unsigned long long) g_l10.flushes,
                         (unsigned long long) g_l10.holds, (unsigned long long) g_l10.repack,
                         (unsigned long long) g_l10.xgen, (unsigned long long) g_l10.caps,
-                        (unsigned long long) g_l10.moe_ids);
+                        (unsigned long long) g_l10.moe_ids, (unsigned long long) g_l10.token_cache);
                 {
                     const double ppg = g_l10.graphs != 0 ? (double) g_l10.flushes / (double) g_l10.graphs : 0.0;
                     fprintf(stderr,
@@ -3185,6 +3189,10 @@ class hlthunk_launcher final : public launcher {
         pass_cache_key_ = 0;
         pass_cache_words_.clear();
         pass_cache_flushes_ = 0;
+        // h1446: this graph's build has read nothing from the per-token cast
+        // cache yet. A replay skips the node loop, so the flag stays false and
+        // a replayed (self-contained) pass is stored again as usual.
+        pass_cache_token_cache_read_ = false;
         // L10 multi-pass: this graph's finished passes are staged here as each
         // flush completes, then committed as one ordered entry by the flush that
         // closes an armed store. Drop anything half-staged from the last graph.
@@ -3524,10 +3532,20 @@ class hlthunk_launcher final : public launcher {
             case pass_cache_refused_moe_ids:
                 g_l10.moe_ids++;
                 break;
+            case pass_cache_refused_token_cache:
+                g_l10.token_cache++;
+                break;
             default:
                 break;
         }
     }
+
+    // h1446: the dispatch read a per-token cast plane while building this
+    // graph. The store decision (gaudi_pass_store_refusal) refuses the graph;
+    // this only remembers the fact for that decision.
+    void pass_cache_note_token_cache_read() override { pass_cache_token_cache_read_ = true; }
+
+    bool pass_cache_read_token_cache() const override { return pass_cache_token_cache_read_; }
 
     // h1395: consume one armed store and commit the passes staged by this
     // graph's flushes as a single ordered entry, or refuse by name. Called from
@@ -9781,6 +9799,10 @@ class hlthunk_launcher final : public launcher {
     std::vector<uint64_t>                  pass_cache_words_;          // ... and its record
     uint32_t                               pass_cache_flushes_   = 0;  // batch_flush() calls this graph
     uint64_t                               pass_cache_gen_begin_ = 0;  // repack generation at graph entry
+    // h1446: this graph's build read a per-token cast plane (set by the
+    // dispatch through pass_cache_note_token_cache_read, cleared at graph
+    // entry). The store decision refuses such a graph.
+    bool                                   pass_cache_token_cache_read_ = false;
     // L10 multi-pass: this graph's finished passes, staged at each flush and
     // committed as one ordered entry by the graph-closing flush of an armed
     // store. `pass_cache_ranges_cur_` is the in-progress pass's ranges, captured

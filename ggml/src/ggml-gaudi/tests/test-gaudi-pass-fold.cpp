@@ -549,12 +549,12 @@ TEST(GaudiPassFold, ContentDependentMulMatIdRefusesStoreAndReplay) {
     {
         std::vector<ggml_tensor *> nodes = { mat, add };
         EXPECT_FALSE(gaudi_pass_graph_content_dependent(nodes.data(), (int) nodes.size()));
-        EXPECT_EQ(gaudi_pass_store_refusal(false, true, false, false, false), 0);
-        EXPECT_EQ(gaudi_pass_store_refusal(false, true, false, true, false),
+        EXPECT_EQ(gaudi_pass_store_refusal(false, true, false, false, false, false), 0);
+        EXPECT_EQ(gaudi_pass_store_refusal(false, true, false, true, false, false),
                   (int) pass_cache_refused_holds);
-        EXPECT_EQ(gaudi_pass_store_refusal(true, false, false, false, false),
+        EXPECT_EQ(gaudi_pass_store_refusal(true, false, false, false, false, false),
                   (int) pass_cache_refused_fill);
-        EXPECT_EQ(gaudi_pass_store_refusal(true, true, true, false, false),
+        EXPECT_EQ(gaudi_pass_store_refusal(true, true, true, false, false, false),
                   (int) pass_cache_refused_fill);
 
         tensor_pool  gd(8);
@@ -572,9 +572,24 @@ TEST(GaudiPassFold, ContentDependentMulMatIdRefusesStoreAndReplay) {
     {
         std::vector<ggml_tensor *> nodes = { mat, moe, add };
         EXPECT_TRUE(gaudi_pass_graph_content_dependent(nodes.data(), (int) nodes.size()));
-        EXPECT_EQ(gaudi_pass_store_refusal(false, true, false, false, true),
+        EXPECT_EQ(gaudi_pass_store_refusal(false, true, false, false, true, false),
                   (int) pass_cache_refused_moe_ids);
-        EXPECT_EQ(gaudi_pass_store_refusal(true, false, true, true, true),
+        EXPECT_EQ(gaudi_pass_store_refusal(true, false, true, true, true, false),
+                  (int) pass_cache_refused_moe_ids);
+    }
+
+    // h1446: a graph whose build read the per-token cast cache is refused even
+    // when nothing else would refuse it (its pass has no cast chunk, so a
+    // replay on a later token would read the old token's plane). The earlier
+    // refusals keep winning.
+    {
+        EXPECT_EQ(gaudi_pass_store_refusal(false, true, false, false, false, true),
+                  (int) pass_cache_refused_token_cache);
+        EXPECT_EQ(gaudi_pass_store_refusal(true, false, false, false, false, true),
+                  (int) pass_cache_refused_fill);
+        EXPECT_EQ(gaudi_pass_store_refusal(false, true, false, true, false, true),
+                  (int) pass_cache_refused_holds);
+        EXPECT_EQ(gaudi_pass_store_refusal(false, true, false, false, true, true),
                   (int) pass_cache_refused_moe_ids);
     }
 
@@ -602,7 +617,7 @@ TEST(GaudiPassFold, ContentDependentMulMatIdRefusesStoreAndReplay) {
         ggml_tensor * view      = g.make(GGML_OP_VIEW, GGML_TYPE_F32, 9);
         std::vector<ggml_tensor *> nodes = { mat, nullptr, nocompute, empty, view, add };
         EXPECT_FALSE(gaudi_pass_graph_content_dependent(nodes.data(), (int) nodes.size()));
-        EXPECT_EQ(gaudi_pass_store_refusal(false, true, false, false, false), 0);
+        EXPECT_EQ(gaudi_pass_store_refusal(false, true, false, false, false, false), 0);
         EXPECT_FALSE(gaudi_pass_graph_content_dependent(nullptr, 5));
     }
 

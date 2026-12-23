@@ -1683,9 +1683,10 @@ struct ggml_backend_gaudi_context {
             // h1406: the store decision lives in gaudi-pass-fold.h so the host
             // test pins its precedence. A content-dependent MUL_MAT_ID graph
             // (moe_ids) refuses here; the pre-h1406 fill/hold order is intact.
+            // h1446: so does a graph whose build read the per-token cast cache.
             const int refusal = ggml::gaudi::gaudi_pass_store_refusal(
                 graph_has_fill, pass_cache_fill_on(), graph_host_fill, gaudi_holds_armed(),
-                graph_content_dependent);
+                graph_content_dependent, ctx->launcher->pass_cache_read_token_cache());
             if (refusal != 0) {
                 // Counted, not stored.
                 ctx->launcher->pass_cache_note_refused(refusal);

@@ -288,10 +288,14 @@ inline bool gaudi_pass_graph_content_dependent(const ggml_tensor * const * nodes
 // The end-of-graph store decision (graph_compute), in one place so the host
 // test pins the precedence: a content-dependent graph reports moe_ids even if
 // a FILL/hold would also refuse it; otherwise the pre-h1406 order holds.
+// h1446: a graph whose build read the per-token cast cache refuses last, with
+// pass_cache_refused_token_cache (its pass carries no cast chunk, so a replay
+// on a later token would read the old token's plane).
 // Returns 0 to store, else a pass_cache_refused_* code for
 // pass_cache_note_refused.
 inline int gaudi_pass_store_refusal(bool graph_has_fill, bool pass_cache_fill_on, bool graph_host_fill,
-                                    bool holds_armed, bool graph_content_dependent) {
+                                    bool holds_armed, bool graph_content_dependent,
+                                    bool graph_read_token_cache) {
     if (graph_content_dependent) {
         return pass_cache_refused_moe_ids;
     }
@@ -300,6 +304,9 @@ inline int gaudi_pass_store_refusal(bool graph_has_fill, bool pass_cache_fill_on
     }
     if (holds_armed) {
         return pass_cache_refused_holds;
+    }
+    if (graph_read_token_cache) {
+        return pass_cache_refused_token_cache;
     }
     return 0;
 }

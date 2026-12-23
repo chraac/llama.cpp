@@ -329,6 +329,7 @@ enum pass_cache_refusal {
     pass_cache_refused_caps     = 3,  // the word record exceeds the table's caps
     pass_cache_refused_fill     = 4,  // h1191: FILL=0 bypass — a fill-bearing graph
     pass_cache_refused_moe_ids  = 5,  // h1406: graph contains a content-dependent MUL_MAT_ID
+    pass_cache_refused_token_cache = 6,  // h1446: the build read the per-token cast cache
 };
 
 class launcher {
@@ -548,6 +549,18 @@ class launcher {
     // own checks ran (pass_cache_refusal above). Counted only; the shipped
     // path never calls it and the default is a no-op.
     virtual void pass_cache_note_refused(int reason) { (void) reason; }
+
+    // h1446: the two cache layers. The prepared-pass cache is persistent (it
+    // lives until the backend is freed) and a stored pass must be a pure
+    // function of its node list. The BF16 cast-plane cache is per-token state
+    // (cleared at every token boundary). A build that READ a per-token cast
+    // plane has no cast chunk in its pass, so replaying that pass on a later
+    // token would multiply the weights with the old token's activation. The
+    // dispatch reports every such read here; the store decision then refuses
+    // the graph (pass_cache_refused_token_cache). Defaults: never read, so the
+    // shipped path is unchanged.
+    virtual void pass_cache_note_token_cache_read() {}
+    virtual bool pass_cache_read_token_cache() const { return false; }
 
     // L10 + FILL (h1188): a `GGML_OP_FILL` the build just executed as a host
     // buffer write. It is not a launcher descriptor, so a prepared pass cannot

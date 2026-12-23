@@ -6386,6 +6386,13 @@ static bool gaudi_compute_mul_mat(ggml::gaudi::launcher &             l,
                                                        ggml::gaudi::quant_plane_kind::cast16);
             const size_t x16_stride = (x16_bytes + 255) & ~(size_t) 255;
             uint64_t     x16_va     = c16_hit ? c16_ent.x16.va() : 0;
+            if (c16_hit) {
+                // h1446: this pass has no cast chunk, so it is not a pure
+                // function of its node list -- the plane it reads is per-token
+                // state. Tell the launcher, which refuses to store the graph in
+                // the persistent pass cache.
+                l.pass_cache_note_token_cache_read();
+            }
             if (!c16_hit) {
                 const uint64_t x16_base =
                     cast_cache ? l.scratch_slot(0xD7u, 2 * x16_stride) : l.scratch(x16_buf);
