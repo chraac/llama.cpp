@@ -451,9 +451,11 @@ class ops_knobs {
         // exactly "0" is OFF). Decode only: the claim also requires is_f8,
         // n_tok == 1 and b_rows == 1 (gaudi-ops.cpp, hoist_want).
         fp8_moe_hoist_ = not_zero("GGML_GAUDI_FP8_MOE_HOIST");
-        // h1421: dense BF16 decode GEMV cast-plane cache. Default OFF
-        // (set_nonzero: unset/empty/"0" off; any other non-empty on).
-        bf16_cast_cache_ = set_nonzero("GGML_GAUDI_BF16_CAST_CACHE");
+        // h1421: dense BF16 decode GEMV cast-plane cache, opt-in until h1442.
+        // Default ON (not_zero: unset/empty/"anything but exactly 0" are ON,
+        // exactly "0" is OFF). Decode only: the cache is read at n_tok == 1 on
+        // BF16 weights (gaudi-ops.cpp, cast_cache).
+        bf16_cast_cache_ = not_zero("GGML_GAUDI_BF16_CAST_CACHE");
         // h1422: dense BF16 decode GEMV body selector. Unset/empty/"auto" is
         // the shape gate (gaudi-bf16-gemv-gate.h); the named force values
         // (bf16a_r2 / bf16a_r6) bypass it. The old one-row force value
@@ -719,7 +721,7 @@ class ops_knobs {
     bool             fp8_                  = true;
     bool             mul_mat_id_           = true;
     bool             fp8_moe_hoist_        = true;
-    bool             bf16_cast_cache_      = false;
+    bool             bf16_cast_cache_      = true;
     bool             bf16_gemv_auto_       = true;
     const char *     bf16_gemv_kernel_     = "ggml_gemv_bf16a_r2";
     uint32_t         bf16_gemv_rows_       = 2u;
