@@ -2211,19 +2211,19 @@ TEST(knobs, h1443_cont_form_predicate_model_shape_and_refusals) {
     ggml_free(ctx);
 }
 
-// h1450 route C: GGML_GAUDI_MOE_SLOT_TPC is the cast cache's set_nonzero form,
-// default OFF: unset, empty and exactly "0" are OFF; any other non-empty value
-// is ON. Read once in backend_knobs.
-TEST(knobs, h1450_moe_slot_tpc_knob_default_off_set_nonzero) {
+// h1450 route C: GGML_GAUDI_MOE_SLOT_TPC is the seven claims' not_zero form,
+// default ON: unset, empty and any value but exactly "0" are ON; exactly "0"
+// is OFF. Read once in backend_knobs.
+TEST(knobs, h1450_moe_slot_tpc_knob_default_on_not_zero) {
     using ggml::gaudi::backend_knobs;
     const char *      name  = "GGML_GAUDI_MOE_SLOT_TPC";
     const char *      orig  = std::getenv(name);
     const std::string saved = orig != nullptr ? orig : "";
 
     env_writer::unsetenv(name);
-    EXPECT_FALSE(backend_knobs::instance().moe_slot_tpc()) << "unset";
+    EXPECT_TRUE(backend_knobs::instance().moe_slot_tpc()) << "unset";
     env_writer::setenv(name, "", 1);
-    EXPECT_FALSE(backend_knobs::instance().moe_slot_tpc()) << "empty";
+    EXPECT_TRUE(backend_knobs::instance().moe_slot_tpc()) << "empty";
     env_writer::setenv(name, "0", 1);
     EXPECT_FALSE(backend_knobs::instance().moe_slot_tpc()) << "\"0\"";
     for (const char * v : { "1", "on", "yes", "00" }) {
@@ -2231,7 +2231,7 @@ TEST(knobs, h1450_moe_slot_tpc_knob_default_off_set_nonzero) {
         EXPECT_TRUE(backend_knobs::instance().moe_slot_tpc()) << "\"" << v << "\"";
     }
     env_writer::unsetenv(name);
-    EXPECT_FALSE(backend_knobs::instance().moe_slot_tpc()) << "restored unset";
+    EXPECT_TRUE(backend_knobs::instance().moe_slot_tpc()) << "restored unset";
     if (orig != nullptr) {
         env_writer::setenv(name, saved.c_str(), 1);
     }
@@ -2239,7 +2239,7 @@ TEST(knobs, h1450_moe_slot_tpc_knob_default_off_set_nonzero) {
 
 // h1450 route C: the dispatch and the pass-cache fold call the SAME predicate
 // (moe_slot_tpc_node in gaudi-moe-slot-gate.h), the knob is read once in
-// backend_knobs with the set_nonzero form and no pass-path source reads it
+// backend_knobs with the not_zero form and no pass-path source reads it
 // from the environment, and the slot dispatch does no host ids handling.
 TEST(knobs, h1450_moe_slot_tpc_predicate_shared_and_no_host_ids) {
     const std::string gate = read_file(std::string(GAUDI_SOURCE_DIR) + "/gaudi-moe-slot-gate.h");
@@ -2310,7 +2310,7 @@ TEST(knobs, h1450_moe_slot_tpc_predicate_shared_and_no_host_ids) {
 
     // the knob is never read from the environment on the dispatch/fold/plane
     // path: in the production sources (comments stripped) the knob literal
-    // appears only as backend_knobs' set_nonzero read, and no env-read call
+    // appears only as backend_knobs' not_zero read, and no env-read call
     // names it anywhere else.
     for (const char * file :
          { "gaudi-ops.cpp", "ggml-gaudi.cpp", "gaudi-pass-fold.h", "gaudi-moe-slot-gate.h" }) {
@@ -2323,8 +2323,8 @@ TEST(knobs, h1450_moe_slot_tpc_predicate_shared_and_no_host_ids) {
     const std::string bknobs = read_file(std::string(GAUDI_SOURCE_DIR) + "/gaudi-backend-knobs.h");
     ASSERT_FALSE(bknobs.empty());
     const std::string bknobs_code = strip_cc_comments(bknobs);
-    EXPECT_NE(bknobs_code.find("set_nonzero(\"GGML_GAUDI_MOE_SLOT_TPC\")"), std::string::npos)
-        << "the knob is read once in backend_knobs with the set_nonzero form";
+    EXPECT_NE(bknobs_code.find("not_zero(\"GGML_GAUDI_MOE_SLOT_TPC\")"), std::string::npos)
+        << "the knob is read once in backend_knobs with the not_zero form";
     EXPECT_EQ(bknobs_code.find("knob_getenv(\"GGML_GAUDI_MOE_SLOT_TPC\")"), std::string::npos)
         << "backend_knobs reads its knobs through its own parse helpers";
 }

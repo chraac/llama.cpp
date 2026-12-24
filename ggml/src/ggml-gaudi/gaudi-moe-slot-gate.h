@@ -35,7 +35,7 @@
 // its constructor). Header-only, C++ standard library only.
 //
 // The slot path admits:
-//   - GGML_GAUDI_MOE_SLOT_TPC on (backend_knobs, set_nonzero: default OFF);
+//   - GGML_GAUDI_MOE_SLOT_TPC on (backend_knobs, not_zero: default ON, "0" off);
 //   - weight F8_E4M3, 3-D [K, N, n_as] with n_as > 1, dense rows,
 //     N % 256 == 0 (the kernel's 256-row blocks are the padded TPC rows);
 //   - n_tok == 1 (b->ne[2] == 1), b dense F32 [K, b_rows, 1];

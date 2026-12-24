@@ -750,21 +750,21 @@ struct slot_fixture {
 TEST(GaudiPassFold, SlotTpcMulMatIdFoldsStoresAndReplays) {
     using namespace ggml::gaudi;
 
-    // The knob is default OFF (set_nonzero form).
+    // The knob is default ON (not_zero form): unset and empty are ON, "0" OFF.
     env_writer::unsetenv("GGML_GAUDI_MOE_SLOT_TPC");
-    EXPECT_FALSE(backend_knobs::instance().moe_slot_tpc());
+    EXPECT_TRUE(backend_knobs::instance().moe_slot_tpc());
     env_writer::setenv("GGML_GAUDI_MOE_SLOT_TPC", "0", 1);
     EXPECT_FALSE(backend_knobs::instance().moe_slot_tpc());
     env_writer::setenv("GGML_GAUDI_MOE_SLOT_TPC", "", 1);
-    EXPECT_FALSE(backend_knobs::instance().moe_slot_tpc());
+    EXPECT_TRUE(backend_knobs::instance().moe_slot_tpc());
 
     tensor_pool  g(16);
     slot_fixture f(g);
     ggml_tensor * mat = g.make(GGML_OP_MUL_MAT, GGML_TYPE_F32, 9);
     std::vector<ggml_tensor *> nodes = { mat, f.moe, mat };
 
-    // Knob off: the same graph still refuses with moe-ids.
-    env_writer::unsetenv("GGML_GAUDI_MOE_SLOT_TPC");
+    // Knob off ("0"): the same graph still refuses with moe-ids.
+    env_writer::setenv("GGML_GAUDI_MOE_SLOT_TPC", "0", 1);
     EXPECT_TRUE(gaudi_pass_graph_content_dependent(nodes.data(), (int) nodes.size()));
     EXPECT_EQ(gaudi_pass_store_refusal(false, true, false, false, true, false),
               (int) pass_cache_refused_moe_ids);
@@ -878,8 +878,10 @@ TEST(GaudiPassFold, SlotTpcMulMatIdFoldsStoresAndReplays) {
     env_writer::setenv("GGML_GAUDI_MOE_SLOT_TPC", "1", 1);
     EXPECT_TRUE(moe_slot_tpc_node(f.moe));
     EXPECT_FALSE(gaudi_pass_graph_content_dependent(nodes.data(), (int) nodes.size()));
+    // Unset is the default ON.
     env_writer::unsetenv("GGML_GAUDI_MOE_SLOT_TPC");
-    EXPECT_TRUE(gaudi_pass_graph_content_dependent(nodes.data(), (int) nodes.size()));
+    EXPECT_TRUE(moe_slot_tpc_node(f.moe));
+    EXPECT_FALSE(gaudi_pass_graph_content_dependent(nodes.data(), (int) nodes.size()));
     (void) gaudi_tensor_extra{};
 }
 

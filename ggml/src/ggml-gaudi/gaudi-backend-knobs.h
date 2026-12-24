@@ -300,8 +300,8 @@ class backend_knobs {
     // TPC MoE path for F8 MUL_MAT_ID at n_tok == 1 (one fused launch per op,
     // no host read of the ids; the pass becomes cacheable). The fused kernel
     // reads the existing MME expert plane directly; no second TPC plane is
-    // built. Default OFF: set_nonzero (unset / empty / "0" off; any other
-    // non-empty value on), the cast cache's form.
+    // built. Default ON: not_zero (unset, empty and any value but exactly "0"
+    // are on; "0" off), the seven-claim form.
     // Read once here; the dispatch and the pass-cache fold go through
     // gaudi-moe-slot-gate.h, never the environment.
     bool moe_slot_tpc() const { return moe_slot_tpc_; }
@@ -415,8 +415,8 @@ class backend_knobs {
         sigmoid_exact_    = not_zero("GGML_GAUDI_SIGMOID_EXACT");
         // h1443: default ON, "0" off (see the getter).
         claim_scale_decode_ = not_zero("GGML_GAUDI_CLAIM_SCALE_DECODE");
-        // h1450 route C: default OFF, set_nonzero (see the getter).
-        moe_slot_tpc_       = set_nonzero("GGML_GAUDI_MOE_SLOT_TPC");
+        // h1450 route C: default ON, "0" off (see the getter).
+        moe_slot_tpc_       = not_zero("GGML_GAUDI_MOE_SLOT_TPC");
     }
 
     // set and non-empty (compose forwards an unset knob as "")
@@ -505,7 +505,7 @@ class backend_knobs {
     bool        claim_cont_        = true;
     bool        sigmoid_exact_    = true;
     bool        claim_scale_decode_ = true;
-    bool        moe_slot_tpc_     = false;
+    bool        moe_slot_tpc_     = true;
 };
 
 // h1377: the wait-loop timeout clock throttle interval. A power of two keeps
