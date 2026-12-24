@@ -110,8 +110,13 @@ set(ELF_MANIFEST_ROWS
     # h1403: the native FP8 E4M3 production kernel set (activation amax
     # partials, static/dynamic fp8_143 quantizer, scaled MME C bf16 epilogue).
     # Own ELFs (h1383); direct-ELF sim twin tests/fp8_kernels_test.cpp, no glue.
+    # h1450 route C: the per-column dynamic-scale pair for the MoE down
+    # projection at n_tok == 1 (b_rows == 8 columns). Own ELFs, card-only,
+    # no glue blob, no sim test (host twin: tests/test-gaudi-fp8-col-twin.cpp).
+    "fp8_amax_cols_f32|1|0|-||-1||||1"
     "fp8_amax_f32|1|0|-|fp8_kernels|-1||||1"
     "fp8_epilogue_f32|1|0|-|fp8_kernels|-1||||1"
+    "fp8_quant_dyn_cols_f32|1|0|-||-1||||1"
     "fp8_quant_dyn_f32|1|0|-|fp8_kernels|-1||||1"
     "fp8_quant_f32|1|0|-|fp8_kernels|-1||||1"
     "flash_attn_ext_f32|1|1|generic|flash_attn_ext_f32|17|ggml_flash_attn_ext_f32_gaudi2|instantiate_flash_attn_ext_f32||1"
@@ -396,6 +401,22 @@ set(ELF_MANIFEST_ROWS
     "mme_epilogue_sscale_f32|1|0|-|epilogue_probe|-1||||1"
     "mme_epilogue_widen_bf16|1|0|-|epilogue_probe|-1||||1"
     "mme_epilogue_widen_f32|1|0|-|epilogue_probe|-1||||1"
+    # h1450 route C: the fused device-routed MoE decode GEMV for FP8 E4M3
+    # weights (ids read on device, one fixed-grid launch over all slots, the
+    # row_mult / weight-scale / x_scale epilogue folded in). Own ELF, card-only,
+    # no glue blob, no sim test (host twin:
+    # tests/test-gaudi-moe-f8-slot-twin.cpp).
+    "moe_f8_slot_gemv|1|0|-||-1||||1"
+    # h1450 route C K-contiguous alternative: reads the existing MME expert
+    # plane [n_as][N][K] (K contiguous) instead of a second N-fastest TPC
+    # plane; one item per (slot, row). Own ELF, card-only, no glue blob (host
+    # twin: tests/test-gaudi-moe-f8-slot-twin-kc.cpp).
+    "moe_f8_slot_gemv_kc|1|0|-||-1||||1"
+    # h1450 item 3: device-side slot gather for the static-slot MoE template
+    # (ids read on device; weights + row_mult + weight scale into the compact
+    # per-slot buffers). Card-only, loaded by name from the template dispatch;
+    # no glue blob, no sim test (host twin: tests/test-gaudi-moe-slot-twin.cpp).
+    "moe_slot_gather|1|0|-||-1||||1"
     "mul_f32|1|1|generic|mul_f32|10|ggml_mul_f32_gaudi2|instantiate_mul_f32||1"
     # h1443: the dim0-broadcast multiply (a {2048,8,1} * b {1,8,1}, the MoE
     # weighted combine). Own ELF, 2 in / 1 out; glue + sim twin

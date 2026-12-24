@@ -517,6 +517,12 @@ inline constexpr uint32_t kScratchASlot       = 25u;  // fp8_143 A {K, n_tok}
 inline constexpr uint32_t kScratchCSlot       = 26u;  // bf16 C {N, n_tok}
 inline constexpr uint32_t kScratchPartialSlot = 27u;  // amax partials {64} f32
 inline constexpr uint32_t kScratchXScaleSlot  = 28u;  // dynamic x_scale {1} f32
+// h1450 route C: the static-slot TPC MoE path's own tags (keyed by tag+bytes,
+// stable for the launcher lifetime): activation plane {K, b_rows} fp8, amax
+// partials {64, b_rows} f32, x_scale {b_rows} f32.
+inline constexpr uint32_t kSlotASlot          = 29u;
+inline constexpr uint32_t kSlotPartialSlot    = 30u;
+inline constexpr uint32_t kSlotXScaleSlot     = 31u;
 
 // Load-hook bounds: the default plane is the weight's own byte volume (the
 // MME `abt` image, 1 B/weight) plus the row_mult vector; with the opt-in

@@ -97,6 +97,28 @@ std::string read_file(const std::string & path) {
     return ss.str();
 }
 
+// Strip // and /* */ comments so the source census tests the code, not prose.
+std::string strip_cc_comments(const std::string & s) {
+    std::string out;
+    out.reserve(s.size());
+    for (size_t i = 0; i < s.size();) {
+        if (i + 1 < s.size() && s[i] == '/' && s[i + 1] == '/') {
+            while (i < s.size() && s[i] != '\n') {
+                ++i;
+            }
+        } else if (i + 1 < s.size() && s[i] == '/' && s[i + 1] == '*') {
+            i += 2;
+            while (i + 1 < s.size() && !(s[i] == '*' && s[i + 1] == '/')) {
+                ++i;
+            }
+            i = (i + 1 < s.size()) ? i + 2 : s.size();
+        } else {
+            out += s[i++];
+        }
+    }
+    return out;
+}
+
 struct violation {
     std::string file;
     int         line = 0;
@@ -2187,4 +2209,122 @@ TEST(knobs, h1443_cont_form_predicate_model_shape_and_refusals) {
     }
 
     ggml_free(ctx);
+}
+
+// h1450 route C: GGML_GAUDI_MOE_SLOT_TPC is the cast cache's set_nonzero form,
+// default OFF: unset, empty and exactly "0" are OFF; any other non-empty value
+// is ON. Read once in backend_knobs.
+TEST(knobs, h1450_moe_slot_tpc_knob_default_off_set_nonzero) {
+    using ggml::gaudi::backend_knobs;
+    const char *      name  = "GGML_GAUDI_MOE_SLOT_TPC";
+    const char *      orig  = std::getenv(name);
+    const std::string saved = orig != nullptr ? orig : "";
+
+    env_writer::unsetenv(name);
+    EXPECT_FALSE(backend_knobs::instance().moe_slot_tpc()) << "unset";
+    env_writer::setenv(name, "", 1);
+    EXPECT_FALSE(backend_knobs::instance().moe_slot_tpc()) << "empty";
+    env_writer::setenv(name, "0", 1);
+    EXPECT_FALSE(backend_knobs::instance().moe_slot_tpc()) << "\"0\"";
+    for (const char * v : { "1", "on", "yes", "00" }) {
+        env_writer::setenv(name, v, 1);
+        EXPECT_TRUE(backend_knobs::instance().moe_slot_tpc()) << "\"" << v << "\"";
+    }
+    env_writer::unsetenv(name);
+    EXPECT_FALSE(backend_knobs::instance().moe_slot_tpc()) << "restored unset";
+    if (orig != nullptr) {
+        env_writer::setenv(name, saved.c_str(), 1);
+    }
+}
+
+// h1450 route C: the dispatch and the pass-cache fold call the SAME predicate
+// (moe_slot_tpc_node in gaudi-moe-slot-gate.h), the knob is read once in
+// backend_knobs with the set_nonzero form and no pass-path source reads it
+// from the environment, and the slot dispatch does no host ids handling.
+TEST(knobs, h1450_moe_slot_tpc_predicate_shared_and_no_host_ids) {
+    const std::string gate = read_file(std::string(GAUDI_SOURCE_DIR) + "/gaudi-moe-slot-gate.h");
+    ASSERT_FALSE(gate.empty());
+    EXPECT_NE(gate.find("inline bool moe_slot_tpc_node(const ggml_tensor * node)"), std::string::npos);
+    EXPECT_NE(gate.find("backend_knobs::instance().moe_slot_tpc()"), std::string::npos);
+
+    const std::string fold = read_file(std::string(GAUDI_SOURCE_DIR) + "/gaudi-pass-fold.h");
+    ASSERT_FALSE(fold.empty());
+    const size_t f0 = fold.find("inline bool gaudi_pass_node_content_dependent(");
+    ASSERT_NE(f0, std::string::npos);
+    const size_t      f1        = fold.find("gaudi_pass_graph_content_dependent", f0);
+    ASSERT_NE(f1, std::string::npos);
+    const std::string fold_body = fold.substr(f0, f1 - f0);
+    EXPECT_NE(fold_body.find("moe_slot_tpc_node(node)"), std::string::npos)
+        << "the fold must call the shared slot predicate";
+
+    const std::string ops = read_file(std::string(GAUDI_SOURCE_DIR) + "/gaudi-ops.cpp");
+    ASSERT_FALSE(ops.empty());
+    const size_t d0 = ops.find("static int moe_slot_tpc_dispatch(");
+    ASSERT_NE(d0, std::string::npos);
+    const size_t      d1            = ops.find("static bool gaudi_compute_mul_mat_id(", d0);
+    ASSERT_NE(d1, std::string::npos);
+    const std::string slot_dispatch = strip_cc_comments(ops.substr(d0, d1 - d0));
+    EXPECT_NE(slot_dispatch.find("moe_slot_tpc_node(dst)"), std::string::npos)
+        << "the dispatch must call the shared slot predicate";
+    for (const char * forbidden :
+         { "group_rows", "ids->data", "moe_read_bytes", "memcpy", "gaudi_session_copy_h2d", "set_rows_f32",
+           "synchronize()" }) {
+        EXPECT_EQ(slot_dispatch.find(forbidden), std::string::npos)
+            << "the slot dispatch must not use " << forbidden;
+    }
+    // the launch list: amax, quant, K-contiguous fused GEMV (the shared pair at
+    // b_rows == 1, the per-column pair at b_rows > 1), one fixed fused launch
+    // reading the existing MME plane; the N-fastest body is not dispatched.
+    EXPECT_NE(slot_dispatch.find("\"ggml_moe_f8_slot_gemv_kc\""), std::string::npos);
+    EXPECT_EQ(slot_dispatch.find("\"ggml_moe_f8_slot_gemv\""), std::string::npos)
+        << "the slot dispatch must use the K-contiguous body, not the N-fastest one";
+    EXPECT_NE(slot_dispatch.find("fp8_tensor_view(pv.plane_va, k_u, n_u, 1)"), std::string::npos)
+        << "w_q must be addressed at the MME expert plane";
+    EXPECT_NE(slot_dispatch.find("d.index_space[0]    = n_used_u * n_u;"), std::string::npos);
+    EXPECT_EQ(slot_dispatch.find("tpc_plane_va"), std::string::npos)
+        << "the slot dispatch must not ask for the TPC plane";
+    EXPECT_NE(slot_dispatch.find("\"ggml_fp8_amax_f32\""), std::string::npos);
+    EXPECT_NE(slot_dispatch.find("\"ggml_fp8_amax_cols_f32\""), std::string::npos);
+    EXPECT_NE(slot_dispatch.find("\"ggml_fp8_quant_dyn_f32\""), std::string::npos);
+    EXPECT_NE(slot_dispatch.find("\"ggml_fp8_quant_dyn_cols_f32\""), std::string::npos);
+    EXPECT_NE(slot_dispatch.find("d.items_are_streams = true;"), std::string::npos);
+    EXPECT_NE(slot_dispatch.find("d.parts_hint        = 24u;"), std::string::npos);
+
+    // set_tensor builds no TPC plane for the slot knob: the only plane
+    // switch there is GGML_GAUDI_FP8_TPC_PLANE, and the slot predicate's
+    // weight form is never consulted.
+    const std::string gguf = read_file(std::string(GAUDI_SOURCE_DIR) + "/ggml-gaudi.cpp");
+    ASSERT_FALSE(gguf.empty());
+    const std::string gguf_code = strip_cc_comments(gguf);
+    EXPECT_EQ(gguf_code.find("moe_slot_tpc"), std::string::npos)
+        << "ggml-gaudi.cpp must not build a plane for the slot knob";
+    EXPECT_EQ(gguf_code.find("moe_slot_tpc_weight_form"), std::string::npos)
+        << "set_tensor must not branch on the slot weight form";
+
+    // the dispatch reaches the slot path before the entry synchronize / ids read
+    const size_t call = ops.find("const int slot_rc = moe_slot_tpc_dispatch(l, dst);");
+    ASSERT_NE(call, std::string::npos);
+    const size_t sync = ops.find("entry synchronize", call);
+    ASSERT_NE(sync, std::string::npos);
+    EXPECT_LT(call, sync);
+
+    // the knob is never read from the environment on the dispatch/fold/plane
+    // path: in the production sources (comments stripped) the knob literal
+    // appears only as backend_knobs' set_nonzero read, and no env-read call
+    // names it anywhere else.
+    for (const char * file :
+         { "gaudi-ops.cpp", "ggml-gaudi.cpp", "gaudi-pass-fold.h", "gaudi-moe-slot-gate.h" }) {
+        const std::string text = read_file(std::string(GAUDI_SOURCE_DIR) + "/" + file);
+        ASSERT_FALSE(text.empty()) << file;
+        const std::string code = strip_cc_comments(text);
+        EXPECT_EQ(code.find("GGML_GAUDI_MOE_SLOT_TPC"), std::string::npos)
+            << file << " must not name the knob (backend_knobs owns the one read)";
+    }
+    const std::string bknobs = read_file(std::string(GAUDI_SOURCE_DIR) + "/gaudi-backend-knobs.h");
+    ASSERT_FALSE(bknobs.empty());
+    const std::string bknobs_code = strip_cc_comments(bknobs);
+    EXPECT_NE(bknobs_code.find("set_nonzero(\"GGML_GAUDI_MOE_SLOT_TPC\")"), std::string::npos)
+        << "the knob is read once in backend_knobs with the set_nonzero form";
+    EXPECT_EQ(bknobs_code.find("knob_getenv(\"GGML_GAUDI_MOE_SLOT_TPC\")"), std::string::npos)
+        << "backend_knobs reads its knobs through its own parse helpers";
 }

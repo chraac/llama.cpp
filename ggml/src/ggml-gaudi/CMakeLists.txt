@@ -478,6 +478,66 @@ if (GGML_GAUDI_TESTS)
         target_link_libraries(test-gaudi-concat-twin PRIVATE GTest::gtest_main)
         add_test(NAME test-gaudi-concat-twin COMMAND test-gaudi-concat-twin)
 
+        # h1450 item 3: host twin for the MoE slot gather — the index-builder
+        # contract + the shipped GET_ROWS body (kernels/get_rows_f32_gaudi2.c)
+        # and kernels/moe_slot_gather_gaudi2.c over a synthetic expert plane
+        # viewed as f32 {K/4, n_expert*N}. Host-only.
+        add_executable(test-gaudi-moe-slot-twin tests/test-gaudi-moe-slot-twin.cpp)
+        target_include_directories(test-gaudi-moe-slot-twin PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
+        target_compile_options(test-gaudi-moe-slot-twin PRIVATE -ffp-contract=off)
+        target_link_libraries(test-gaudi-moe-slot-twin PRIVATE GTest::gtest_main)
+        add_test(NAME test-gaudi-moe-slot-twin COMMAND test-gaudi-moe-slot-twin)
+
+        # h1450 route C: host twin for the fused device-routed MoE decode GEMV
+        # (kernels/moe_f8_slot_gemv_gaudi2.c) against the shipped dense F8 GEMV
+        # body per slice, at the real MoE shapes with 8 slots. Host-only.
+        add_executable(test-gaudi-moe-f8-slot-twin tests/test-gaudi-moe-f8-slot-twin.cpp)
+        target_include_directories(test-gaudi-moe-f8-slot-twin PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
+        target_compile_options(test-gaudi-moe-f8-slot-twin PRIVATE -ffp-contract=off)
+        target_link_libraries(test-gaudi-moe-f8-slot-twin PRIVATE GTest::gtest_main)
+        add_test(NAME test-gaudi-moe-f8-slot-twin COMMAND test-gaudi-moe-f8-slot-twin)
+
+        # h1450 route C K-contiguous alternative: host twin for the body that
+        # reads the existing MME expert plane [n_as][N][K] (K contiguous) with
+        # one item per (slot, row) (kernels/moe_f8_slot_gemv_kc_gaudi2.c).
+        # Correctness against the plain f32 reference in the kernel's own
+        # operation order at both real shapes, plus the numeric difference
+        # against the N-fastest body. Host-only.
+        add_executable(test-gaudi-moe-f8-slot-twin-kc tests/test-gaudi-moe-f8-slot-twin-kc.cpp)
+        target_include_directories(test-gaudi-moe-f8-slot-twin-kc PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
+        target_compile_options(test-gaudi-moe-f8-slot-twin-kc PRIVATE -ffp-contract=off)
+        target_link_libraries(test-gaudi-moe-f8-slot-twin-kc PRIVATE GTest::gtest_main)
+        add_test(NAME test-gaudi-moe-f8-slot-twin-kc COMMAND test-gaudi-moe-f8-slot-twin-kc)
+
+        # h1450 route C K-contiguous alternative: the model-free card cell at
+        # the MoE decode slice shapes (8 slices in one launch, one token).
+        # Direct launcher dispatch; skips/fails without a card. Staged for the
+        # card host by the builder wrapper (test-gaudi-moe-f8-slot-kc-card).
+        add_executable(test-gaudi-moe-f8-slot-kc-card tests/test-gaudi-moe-f8-slot-kc-card.cpp)
+        target_include_directories(test-gaudi-moe-f8-slot-kc-card PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}/tests
+            ${CMAKE_CURRENT_SOURCE_DIR}
+            ${CMAKE_CURRENT_SOURCE_DIR}/..)
+        target_link_libraries(test-gaudi-moe-f8-slot-kc-card PRIVATE ggml ${CMAKE_DL_LIBS})
+        target_link_options(test-gaudi-moe-f8-slot-kc-card PRIVATE "LINKER:--no-as-needed")
+
+        # h1450 route C: host twin for the per-column dynamic FP8 scale pair
+        # (kernels/fp8_amax_cols_f32_gaudi2.c and fp8_quant_dyn_cols_f32_gaudi2.c),
+        # the MoE down projection at n_tok == 1 (b_rows == 8 columns). Compiles
+        # both real kernel sources under the h1441 shim and compares partials,
+        # per-column scales and fp8 codes against the gaudi-fp8.h codec.
+        # Host-only.
+        add_executable(test-gaudi-fp8-col-twin tests/test-gaudi-fp8-col-twin.cpp)
+        target_include_directories(test-gaudi-fp8-col-twin PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}/tests
+            ${CMAKE_CURRENT_SOURCE_DIR}
+            ${CMAKE_CURRENT_SOURCE_DIR}/..
+            ${CMAKE_CURRENT_SOURCE_DIR}/../..
+            ${CMAKE_CURRENT_SOURCE_DIR}/../../include)
+        target_compile_options(test-gaudi-fp8-col-twin PRIVATE -ffp-contract=off)
+        target_link_libraries(test-gaudi-fp8-col-twin PRIVATE GTest::gtest_main)
+        add_test(NAME test-gaudi-fp8-col-twin COMMAND test-gaudi-fp8-col-twin)
+
         # h1441: card cells for the fused hyper-connection combine
         # (GGML_GAUDI_HC_POST + its {4,1} x2.0 SCALE; test-gaudi-hc-post), the
         # scalar-broadcast MUL (GGML_GAUDI_CLAIM_MUL_SCALAR;

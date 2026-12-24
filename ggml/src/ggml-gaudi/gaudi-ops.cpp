@@ -36,6 +36,7 @@
 #include "gaudi-kxn-strip.h"  // h1392: the Q4_0 KxN strip decomposition + guard order
 #include "gaudi-mme-desc.h"   // h596: the `abt` emitter + the claim seam's plan
 #include "gaudi-moe-id.h"     // h1407: MoE grouping / scale descriptors / chunk planner
+#include "gaudi-moe-slot-gate.h"  // h1450 route C: the shared slot-path predicate
 #include "gaudi-ops-knobs.h"  // h1327: every knob read once, in one constructor
 #include "gaudi-backend-knobs.h"  // h1409: GGML_GAUDI_FP8_TPC_PLANE (lazy expert plane)
 #include "gaudi-q6-kernel-name.h"
@@ -6783,6 +6784,247 @@ static bool moe_bf16_mme_chunk(ggml::gaudi::launcher &              l,
     return true;
 }
 
+// ---------------------------------------------------------------------------
+// h1450 route C: the static-slot device-routed TPC MoE path for F8 MUL_MAT_ID
+// at n_tok == 1 (moe_slot_tpc_node, gaudi-moe-slot-gate.h — the same predicate
+// the pass-cache fold calls). The ids are read ON DEVICE by the fused kernel
+// and each slot is written straight into dst[:, slot]:
+//   gate/up (b_rows == 1): ggml_fp8_amax_f32 -> ggml_fp8_quant_dyn_f32 ->
+//                          ggml_moe_f8_slot_gemv_kc
+//                          (the hoisted path's amax and quant launches, reading
+//                          b's one contiguous column)
+//   down    (b_rows == 8): ggml_fp8_amax_cols_f32 ->
+//                          ggml_fp8_quant_dyn_cols_f32 ->
+//                          ggml_moe_f8_slot_gemv_kc
+//                          (one dynamic scale per slot column)
+// The K-contiguous fused kernel reads the existing MME expert plane directly
+// (w_q {K, N, n_as}, strides {1, K, N*K} at the plane address, K contiguous
+// per row) and its row_mult vector: no second TPC plane is needed or built.
+// One item per (slot, row): index space n_used * N.
+// A scalar input scale (scale_b) drops the amax launch and uses the shipped
+// static ggml_fp8_quant_f32 over all columns with that one scale.
+// Three launches on both projections for the fixture (dynamic scale). No host
+// ids read, no host grouping, no chunk/bucket planning, no control h2d, no
+// scatter and no skipped-slot host zeroing.
+//
+// Returns 1 handled, 0 not engaged (keep the shipped route), -1 engaged and
+// failed. `dst` must pass moe_slot_tpc_node.
+// ---------------------------------------------------------------------------
+static int moe_slot_tpc_dispatch(ggml::gaudi::launcher & l, ggml_tensor * dst) {
+    using namespace ggml::gaudi;
+    const ops_knobs & ok = ops_knobs::instance();
+    if (!moe_slot_tpc_node(dst)) {
+        return 0;
+    }
+    // The pass fold calls the same predicate: on the real launcher a true
+    // predicate means this node's pass is storable, so the runtime checks
+    // below do not fall back to the host-grouped route. The mock/stub launcher
+    // has no pass cache and keeps the shipped route.
+    if (!l.real_device()) {
+        return 0;
+    }
+    if (!ok.mul_mat_id() || !ok.fp8()) {
+        return 0;
+    }
+    const int fd = l.device_fd();
+    if (fd < 0) {
+        return -1;
+    }
+    const ggml_tensor * as  = dst->src[0];
+    const ggml_tensor * b   = dst->src[1];
+    const ggml_tensor * ids = dst->src[2];
+    const ggml_tensor * sa  = ggml_get_src_scale(dst, 0);
+    const ggml_tensor * sb  = ggml_get_src_scale(dst, 1);
+    const int64_t       K      = as->ne[0];
+    const int64_t       N      = as->ne[1];
+    const int64_t       n_as   = as->ne[2];
+    const int64_t       b_rows = b->ne[1];
+    const int64_t       n_used = ids->ne[0];
+    const bool          dyn    = (sb == nullptr);
+    moe::scale_desc     d_sa{};
+    moe::scale_desc     d_sb{};
+    if (moe::scale_as_desc(sa, /*required=*/true, N, n_as, &d_sa) != nullptr ||
+        moe::scale_b_desc(sb, n_as, &d_sb) != nullptr) {
+        GGML_LOG_ERROR("ggml-gaudi: moe-id slot: scale form refused\n");
+        return -1;
+    }
+    fp8::plane_view pv;
+    if (!fp8_plane_cached(as, &pv) || pv.n != (uint32_t) N || pv.k != (uint32_t) K ||
+        pv.n_as != (uint32_t) n_as || pv.plane_va == 0 || pv.row_mult_va == 0) {
+        GGML_LOG_ERROR("ggml-gaudi: moe-id slot: MME plane unavailable\n");
+        return -1;
+    }
+    const uint64_t b_va   = gaudi_tensor_addr(b, fd);
+    const uint64_t dst_va = gaudi_tensor_addr(dst, fd);
+    const uint64_t sa_va  = gaudi_tensor_addr(sa, fd);
+    // ids stay on the device: a device-resident tensor is its own VA, a CPU
+    // router's host tensor is mapped in place (the router-weight GET_ROWS
+    // path), so the kernel reads the ids at the tensor's address.
+    const uint64_t ids_va = gaudi_tensor_addr(ids, fd);
+    const uint64_t sb_va  = dyn ? 0u : gaudi_tensor_addr(sb, fd);
+    if (b_va == 0 || dst_va == 0 || sa_va == 0 || ids_va == 0 || (!dyn && sb_va == 0)) {
+        GGML_LOG_ERROR("ggml-gaudi: moe-id slot: an operand has no device address\n");
+        return -1;
+    }
+    const uint32_t k_u      = (uint32_t) K;
+    const uint32_t n_u      = (uint32_t) N;
+    const uint32_t n_as_u   = (uint32_t) n_as;
+    const uint32_t b_rows_u = (uint32_t) b_rows;
+    const uint32_t n_used_u = (uint32_t) n_used;
+    const bool     per_col  = b_rows_u > 1;
+
+    // -- scratch: fp8 activation plane + (dynamic) amax partials + x_scale ---
+    const uint64_t a_va = l.scratch_slot(fp8::kSlotASlot, (size_t) k_u * b_rows_u);
+    uint64_t       p_va = 0;
+    uint64_t       xs_va = 0;
+    if (dyn) {
+        p_va  = l.scratch_slot(fp8::kSlotPartialSlot, (size_t) fp8::kAmaxPartials * b_rows_u * sizeof(float));
+        xs_va = l.scratch_slot(fp8::kSlotXScaleSlot, 256u);
+    }
+    if (a_va == 0 || (dyn && (p_va == 0 || xs_va == 0))) {
+        GGML_LOG_ERROR("ggml-gaudi: moe-id slot: scratch slots unavailable\n");
+        return -1;
+    }
+
+    timing &       moe_tm    = timing::get();
+    const uint64_t moe_pass0 = l.pass_count();
+    moe_tm.moe_ops++;
+    scoped_timing moe_op_meas(moe_tm.moe_op);
+
+    // -- per-op pass boundary (today's entry/exit syncs' pass effect) --------
+    // The shipped op flushes its own pass with an entry and an exit sync
+    // because the host reads ids and zeroes skipped slots afterwards. Here the
+    // host waits for nothing: flush_pass closes the previous pass, the arena
+    // append of all of this pass's launches is reserved up front, and the exit
+    // flush closes this op's pass (the next flush retires it before submit).
+    if (l.flush_pass() != 0) {
+        GGML_LOG_ERROR("ggml-gaudi: moe-id slot: pass flush before failed\n");
+        return -1;
+    }
+    {
+        const uint64_t need = (uint64_t) l.batch_arena_op_bytes(fp8::kClaimParts) * (dyn ? 3u : 2u);
+        if (need != 0 && l.ensure_batch_arena(need) != 0) {
+            GGML_LOG_ERROR("ggml-gaudi: moe-id slot: arena reservation failed (need %llu B)\n",
+                           (unsigned long long) need);
+            return -1;
+        }
+    }
+
+    // -- amax (dynamic only; the hoisted path's launch at b_rows == 1) --------
+    if (dyn) {
+        gaudi_launch_desc d = {};
+        d.kernel_name       = per_col ? "ggml_fp8_amax_cols_f32" : "ggml_fp8_amax_f32";
+        d.index_space[0]    = per_col ? fp8::kAmaxPartials * b_rows_u : fp8::kAmaxPartials;
+        d.index_space[1]    = 1u;
+        d.n_inputs          = 1;
+        d.n_outputs         = 1;
+        d.parts_hint        = fp8::kClaimParts;
+        d.n_tok             = per_col ? b_rows_u : 1u;
+        d.items_are_streams = true;
+        d.tensors[0]        = per_col ? fp8_tensor_view(b_va, k_u, b_rows_u, 4)
+                                      : fp8_tensor_view(b_va, k_u * b_rows_u, 0, 4);
+        d.tensors[1]        = per_col ? fp8_tensor_view(p_va, fp8::kAmaxPartials, b_rows_u, 4)
+                                      : fp8_tensor_view(p_va, fp8::kAmaxPartials, 0, 4);
+        if (l.launch(d) != 0) {
+            GGML_LOG_ERROR("ggml-gaudi: moe-id slot: amax launch failed\n");
+            return -1;
+        }
+    }
+    // -- quant ----------------------------------------------------------------
+    {
+        gaudi_launch_desc d = {};
+        d.index_space[0]    = ((k_u + 255u) / 256u) * b_rows_u;
+        d.index_space[1]    = 1u;
+        d.parts_hint        = fp8::kClaimParts;
+        d.n_tok             = b_rows_u;
+        d.items_are_streams = true;
+        if (dyn) {
+            d.kernel_name = per_col ? "ggml_fp8_quant_dyn_cols_f32" : "ggml_fp8_quant_dyn_f32";
+            d.n_inputs    = 2;
+            d.n_outputs   = 2;
+            d.tensors[0]  = fp8_tensor_view(b_va, k_u, b_rows_u, 4);
+            d.tensors[1]  = per_col ? fp8_tensor_view(p_va, fp8::kAmaxPartials, b_rows_u, 4)
+                                    : fp8_tensor_view(p_va, fp8::kAmaxPartials, 0, 4);
+            d.tensors[2]  = fp8_tensor_view(a_va, k_u, b_rows_u, 1);
+            d.tensors[3]  = fp8_tensor_view(xs_va, per_col ? b_rows_u : 1u, 0, 4);
+        } else {
+            // scalar input scale: the shipped static quantizer handles both
+            // projections (one scale for every column, x {K, b_rows})
+            d.kernel_name = "ggml_fp8_quant_f32";
+            d.n_inputs    = 2;
+            d.n_outputs   = 1;
+            d.tensors[0]  = fp8_tensor_view(b_va, k_u, b_rows_u, 4);
+            d.tensors[1]  = fp8_tensor_view(sb_va, 1u, 0, 4);
+            d.tensors[2]  = fp8_tensor_view(a_va, k_u, b_rows_u, 1);
+        }
+        if (l.launch(d) != 0) {
+            GGML_LOG_ERROR("ggml-gaudi: moe-id slot: activation quant launch failed\n");
+            return -1;
+        }
+    }
+    // -- fused device-routed MoE GEMV -----------------------------------------
+    {
+        gaudi_launch_desc d = {};
+        d.kernel_name       = "ggml_moe_f8_slot_gemv_kc";
+        d.index_space[0]    = n_used_u * n_u;
+        d.index_space[1]    = 1u;
+        d.parts_hint        = 24u;
+        d.n_tok             = 1u;
+        d.items_are_streams = true;
+        d.n_inputs          = 6;
+        d.n_outputs         = 1;
+        // x_q {K, b_rows} fp8
+        d.tensors[0] = fp8_tensor_view(a_va, k_u, b_rows_u, 1);
+        // w_q {K, N, n_as} fp8 at the MME expert plane address, strides
+        // {1, K, N*K}: [n_as][N][K], K contiguous per row, expert e at dim2
+        // coordinate e (no TPC plane)
+        d.tensors[1]            = fp8_tensor_view(pv.plane_va, k_u, n_u, 1);
+        d.tensors[1].dims[2]    = n_as_u;
+        d.tensors[1].strides[0] = 1u;
+        d.tensors[1].strides[1] = k_u;
+        d.tensors[1].strides[2] = n_u * k_u;
+        // w_scale: {N, n_as} per-channel-expert / {1, n_as} per-expert /
+        // {1, 1} shared scalar, with the scale table's own element strides
+        if (d_sa.form == moe::scale_form::per_channel_expert) {
+            d.tensors[2]            = fp8_tensor_view(sa_va, n_u, n_as_u, 4);
+            d.tensors[2].strides[0] = (uint32_t) (d_sa.nb0 / sizeof(float));
+            d.tensors[2].strides[1] = (uint32_t) (d_sa.nb1 / sizeof(float));
+        } else if (d_sa.form == moe::scale_form::per_expert) {
+            d.tensors[2]            = fp8_tensor_view(sa_va, 1u, n_as_u, 4);
+            d.tensors[2].strides[0] = 1u;
+            d.tensors[2].strides[1] = (uint32_t) (d_sa.nb0 / sizeof(float));
+        } else {
+            d.tensors[2] = fp8_tensor_view(sa_va, 1u, 1u, 4);
+        }
+        // row_mult {N, n_as} f32 (dense: dim1 stride N)
+        d.tensors[3] = fp8_tensor_view(pv.row_mult_va, n_u, n_as_u, 4);
+        // x_scale {b_rows} (per-column dynamic) / {1} (shared dynamic or a
+        // scalar static input scale, which the kernel reads at index 0)
+        d.tensors[4] = fp8_tensor_view(dyn ? xs_va : sb_va, (dyn && per_col) ? b_rows_u : 1u, 0, 4);
+        // ids {n_used} i32 at its tensor address, dim0 stride nb0/4 elements
+        d.tensors[5]            = fp8_tensor_view(ids_va, n_used_u, 0, 4);
+        d.tensors[5].strides[0] = (uint32_t) (ids->nb[0] / sizeof(int32_t));
+        // dst {N, n_used} f32: slot s is column s (element offset s*N)
+        d.tensors[6] = fp8_tensor_view(dst_va, n_u, n_used_u, 4);
+        if (l.launch(d) != 0) {
+            GGML_LOG_ERROR("ggml-gaudi: moe-id slot: fused GEMV launch failed\n");
+            return -1;
+        }
+    }
+    if (l.flush_pass() != 0) {
+        GGML_LOG_ERROR("ggml-gaudi: moe-id slot: pass flush after failed\n");
+        return -1;
+    }
+    moe_tm.moe_passes += (size_t) (l.pass_count() - moe_pass0);
+    if (ok.claim_trace()) {
+        GGML_LOG_INFO("ggml-gaudi: moe-id slot: MUL_MAT_ID %s engaged (F8, N=%u K=%u n_as=%u, n_used %u, "
+                      "b_rows %u, %s scale, fused TPC slot GEMV, ids on device)\n",
+                      dst->name[0] != '\0' ? dst->name : "(unnamed)", n_u, k_u, n_as_u, n_used_u, b_rows_u,
+                      dyn ? (per_col ? "per-column dynamic" : "dynamic") : "scalar static");
+    }
+    return 1;
+}
+
 static bool gaudi_compute_mul_mat_id(ggml::gaudi::launcher &             l,
                                      ggml_tensor *                       dst,
                                      ggml::gaudi::gaudi_dispatch_state & state) {
@@ -6843,6 +7085,19 @@ static bool gaudi_compute_mul_mat_id(ggml::gaudi::launcher &             l,
     if (b->type != GGML_TYPE_F32 || !ggml_is_contiguous(b) || ids->type != GGML_TYPE_I32 ||
         dst->type != GGML_TYPE_F32 || !ggml_is_contiguous(dst)) {
         return false;
+    }
+
+    // h1450 route C: the static-slot device-routed TPC path. The predicate is
+    // shared with the pass-cache fold (gaudi-moe-slot-gate.h); on a match the
+    // ids are never read on the host and the fused kernel writes dst directly.
+    {
+        const int slot_rc = moe_slot_tpc_dispatch(l, dst);
+        if (slot_rc < 0) {
+            return false;
+        }
+        if (slot_rc > 0) {
+            return true;
+        }
     }
 
     // h1410: per-op host-path breakdown counters (always counted, timed under

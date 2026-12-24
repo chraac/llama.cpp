@@ -20,7 +20,15 @@
 // recurrent/conv state slices plus the token embedding), and every one of them
 // is a split between the device and the CPU tower.
 
+// h1450 item 3: the MoE slot-gather host twin (tests/test-gaudi-moe-slot-twin.cpp)
+// compiles this same source with the TPC intrinsics swapped under
+// GAUDI_H1441_HOST_TWIN (the shared h1441 shim); the TPC build takes the
+// sync_gaudi2.h branch.
+#if defined(GAUDI_H1441_HOST_TWIN)
+#include "../tests/h1441-host-twin-shim.h"
+#else
 #include "sync_gaudi2.h"
+#endif
 
 void main(tensor table, tensor idx, tensor dst, tensor mailbox, tensor dep_idx, tensor word)
 {

@@ -649,6 +649,242 @@ TEST(GaudiPassFold, ContentDependentMulMatIdRefusesStoreAndReplay) {
     }
 }
 
+// h1450 route C: a MUL_MAT_ID node that takes the static-slot TPC path is
+// content-independent (the fused kernel reads the ids on the device), so with
+// GGML_GAUDI_MOE_SLOT_TPC on a qualifying graph folds, stores and replays; with
+// the knob off the same graph still refuses with moe-ids, and every non-
+// qualifying shape stays content-dependent. A pass that read the per-token cast
+// cache is still not stored.
+#if !defined(_WIN32)
+namespace {
+
+using ggml::gaudi::gaudi_tensor_extra;
+
+// A synthetic qualifying MUL_MAT_ID node: F8_E4M3 [K, N, n_as] expert weight
+// with the MME expert plane and its row_mult installed on its extra (the two
+// allocations every F8 tensor carries; no TPC plane), F32 activation [K,
+// b_rows, 1], I32 ids [n_used, 1], dense F32 dst [N, n_used, 1] and the
+// fixture's contiguous per-channel-expert weight scale [N, n_as].
+struct slot_fixture {
+    tensor_pool                     & g;
+    ggml_tensor *                     moe = nullptr;
+    ggml_tensor *                     w   = nullptr;
+    ggml_tensor *                     b   = nullptr;
+    ggml_tensor *                     ids = nullptr;
+    ggml_tensor *                     sa  = nullptr;
+    ggml::gaudi::gaudi_tensor_extra   ex{};
+
+    // gate/up: K = 2048, N = 512, b_rows = 1; down: K = 512, N = 2048,
+    // b_rows = 8. n_used = 8, n_as = 256.
+    slot_fixture(tensor_pool & pool, int64_t K = 2048, int64_t N = 512, int64_t b_rows = 1)
+        : g(pool) {
+        constexpr int64_t n_as   = 256;
+        constexpr int64_t n_used = 8;
+        w          = g.make(GGML_OP_NONE, GGML_TYPE_F8_E4M3, 1);
+        w->ne[0]   = K;
+        w->ne[1]   = N;
+        w->ne[2]   = n_as;
+        w->ne[3]   = 1;
+        w->nb[0]   = 1;
+        w->nb[1]   = (size_t) K;
+        w->nb[2]   = (size_t) K * (size_t) N;
+        w->nb[3]   = w->nb[2] * (size_t) n_as;
+        ex.has_fp8plane         = true;
+        ex.fp8plane.src         = (uint64_t) w->data;
+        ex.fp8plane.allocs      = { ggml::gaudi::repack_alloc{ 0, 0x1000, 0, false, nullptr },
+                                    ggml::gaudi::repack_alloc{ 0, 0x2000, 0, false, nullptr } };
+        ex.fp8_plane_n          = (uint32_t) N;
+        ex.fp8_plane_k          = (uint32_t) K;
+        ex.fp8_plane_n_as       = (uint32_t) n_as;
+        w->extra                = &ex;
+
+        b        = g.make(GGML_OP_NONE, GGML_TYPE_F32, 2);
+        b->ne[0] = K;
+        b->ne[1] = b_rows;
+        b->ne[2] = 1;
+        b->ne[3] = 1;
+        b->nb[0] = 4;
+        b->nb[1] = (size_t) K * 4;
+        b->nb[2] = b->nb[1] * (size_t) b_rows;
+        b->nb[3] = b->nb[2];
+
+        ids        = g.make(GGML_OP_NONE, GGML_TYPE_I32, 3);
+        ids->ne[0] = n_used;
+        ids->ne[1] = 1;
+        ids->ne[2] = 1;
+        ids->ne[3] = 1;
+        ids->nb[0] = 4;
+        ids->nb[1] = (size_t) n_used * 4;
+        ids->nb[2] = ids->nb[1];
+        ids->nb[3] = ids->nb[1];
+
+        sa        = g.make(GGML_OP_NONE, GGML_TYPE_F32, 4);
+        sa->ne[0] = N;
+        sa->ne[1] = n_as;
+        sa->ne[2] = 1;
+        sa->ne[3] = 1;
+        sa->nb[0] = 4;
+        sa->nb[1] = (size_t) N * 4;
+        sa->nb[2] = sa->nb[1] * (size_t) n_as;
+        sa->nb[3] = sa->nb[2];
+
+        moe        = g.make(GGML_OP_MUL_MAT_ID, GGML_TYPE_F32, 5);
+        moe->ne[0] = N;
+        moe->ne[1] = n_used;
+        moe->ne[2] = 1;
+        moe->ne[3] = 1;
+        moe->nb[0] = 4;
+        moe->nb[1] = (size_t) N * 4;
+        moe->nb[2] = moe->nb[1] * (size_t) n_used;
+        moe->nb[3] = moe->nb[2];
+        moe->src[0] = w;
+        moe->src[1] = b;
+        moe->src[2] = ids;
+        moe->src[3] = sa;
+        moe->src[4] = nullptr;
+    }
+};
+
+}  // namespace
+
+TEST(GaudiPassFold, SlotTpcMulMatIdFoldsStoresAndReplays) {
+    using namespace ggml::gaudi;
+
+    // The knob is default OFF (set_nonzero form).
+    env_writer::unsetenv("GGML_GAUDI_MOE_SLOT_TPC");
+    EXPECT_FALSE(backend_knobs::instance().moe_slot_tpc());
+    env_writer::setenv("GGML_GAUDI_MOE_SLOT_TPC", "0", 1);
+    EXPECT_FALSE(backend_knobs::instance().moe_slot_tpc());
+    env_writer::setenv("GGML_GAUDI_MOE_SLOT_TPC", "", 1);
+    EXPECT_FALSE(backend_knobs::instance().moe_slot_tpc());
+
+    tensor_pool  g(16);
+    slot_fixture f(g);
+    ggml_tensor * mat = g.make(GGML_OP_MUL_MAT, GGML_TYPE_F32, 9);
+    std::vector<ggml_tensor *> nodes = { mat, f.moe, mat };
+
+    // Knob off: the same graph still refuses with moe-ids.
+    env_writer::unsetenv("GGML_GAUDI_MOE_SLOT_TPC");
+    EXPECT_TRUE(gaudi_pass_graph_content_dependent(nodes.data(), (int) nodes.size()));
+    EXPECT_EQ(gaudi_pass_store_refusal(false, true, false, false, true, false),
+              (int) pass_cache_refused_moe_ids);
+    EXPECT_FALSE(moe_slot_tpc_node(f.moe));
+
+    // Knob on: the qualifying node is content-independent, so the graph folds,
+    // stores (refusal 0) and is replayable — the key does not depend on the
+    // ids values, so the pass stored for one routing is found for the next.
+    env_writer::setenv("GGML_GAUDI_MOE_SLOT_TPC", "1", 1);
+    EXPECT_TRUE(backend_knobs::instance().moe_slot_tpc());
+    EXPECT_TRUE(moe_slot_tpc_node(f.moe));
+    EXPECT_FALSE(gaudi_pass_graph_content_dependent(nodes.data(), (int) nodes.size()));
+    EXPECT_EQ(gaudi_pass_store_refusal(false, true, false, false, false, false), 0);
+
+    std::vector<uint64_t> w1, w2;
+    const int32_t ids_a[8] = { 1, 2, 3, 4, 5, 6, 7, 8 };
+    const int32_t ids_b[8] = { 200, 199, 198, 197, 196, 195, 194, 193 };
+    std::memcpy(f.ids->data, ids_a, sizeof(ids_a));
+    const uint64_t h1 = gaudi_pass_words_fast(nodes.data(), (int) nodes.size(), w1);
+    std::memcpy(f.ids->data, ids_b, sizeof(ids_b));
+    const uint64_t h2 = gaudi_pass_words_fast(nodes.data(), (int) nodes.size(), w2);
+    EXPECT_EQ(h1, h2) << "the stored pass key must not depend on the routing";
+    EXPECT_EQ(w1, w2);
+
+    // A pass whose build read the per-token cast cache is still not stored,
+    // even with every node of the graph content-independent.
+    EXPECT_EQ(gaudi_pass_store_refusal(false, true, false, false, false, true),
+              (int) pass_cache_refused_token_cache);
+
+    // The down projection's form (b_rows = 8) qualifies too.
+    {
+        tensor_pool   gd(16);
+        slot_fixture  fd(gd, /*K=*/512, /*N=*/2048, /*b_rows=*/8);
+        std::vector<ggml_tensor *> dn = { fd.moe };
+        EXPECT_TRUE(moe_slot_tpc_node(fd.moe));
+        EXPECT_FALSE(gaudi_pass_graph_content_dependent(dn.data(), (int) dn.size()));
+    }
+
+    // Every condition of the shared predicate is load-bearing: changing one
+    // makes the node content-dependent again (moe-ids refusal).
+    auto expect_refused = [&](const char * what) {
+        EXPECT_FALSE(moe_slot_tpc_node(f.moe)) << what;
+        EXPECT_TRUE(gaudi_pass_graph_content_dependent(nodes.data(), (int) nodes.size())) << what;
+        (void) what;
+    };
+    // 1. not F8_E4M3
+    {
+        const ggml_type saved = f.w->type;
+        f.w->type             = GGML_TYPE_BF16;
+        expect_refused("non-F8 weight");
+        f.w->type = saved;
+    }
+    // 2. prefill (n_tok > 1)
+    {
+        f.b->ne[2] = 2;
+        f.ids->ne[1] = 2;
+        f.moe->ne[2] = 2;
+        expect_refused("prefill n_tok = 2");
+        f.b->ne[2] = 1;
+        f.ids->ne[1] = 1;
+        f.moe->ne[2] = 1;
+    }
+    // 3. N not a multiple of 256
+    {
+        const int64_t saved_n = f.w->ne[1];
+        f.w->ne[1]            = 300;
+        expect_refused("N % 256 != 0");
+        f.w->ne[1] = saved_n;
+    }
+    // 4. the staged (non-contiguous) per-channel-expert weight scale
+    {
+        const size_t saved_nb0 = f.sa->nb[0];
+        f.sa->nb[0]            = 8;
+        expect_refused("sa_stage (nb0 != 4)");
+        f.sa->nb[0] = saved_nb0;
+    }
+    // 5. the MME expert plane absent (no plane at all)
+    {
+        const bool saved = f.ex.has_fp8plane;
+        f.ex.has_fp8plane = false;
+        expect_refused("plane absent");
+        f.ex.has_fp8plane = saved;
+    }
+    // 5b. the MME plane present but its row_mult vector absent
+    {
+        const std::vector<ggml::gaudi::repack_alloc> saved = f.ex.fp8plane.allocs;
+        f.ex.fp8plane.allocs.resize(1);
+        expect_refused("row_mult absent");
+        f.ex.fp8plane.allocs = saved;
+    }
+    // 6. a per-expert input scale cannot be expressed by the kernel's x_scale
+    {
+        ggml_tensor * sb     = g.make(GGML_OP_NONE, GGML_TYPE_F32, 10);
+        sb->ne[0]            = f.w->ne[2];  // [n_as]
+        sb->ne[1]            = 1;
+        sb->ne[2]            = 1;
+        sb->ne[3]            = 1;
+        sb->nb[0]            = 4;
+        sb->nb[1]            = sb->nb[0] * (size_t) sb->ne[0];
+        sb->nb[2]            = sb->nb[1];
+        sb->nb[3]            = sb->nb[1];
+        f.moe->src[4]        = sb;
+        expect_refused("per-expert scale_b");
+        f.moe->src[4] = nullptr;
+    }
+    // 7. the knob off again
+    env_writer::setenv("GGML_GAUDI_MOE_SLOT_TPC", "0", 1);
+    expect_refused("knob off");
+
+    // The predicate is back to true with the knob on and no mutation left.
+    env_writer::setenv("GGML_GAUDI_MOE_SLOT_TPC", "1", 1);
+    EXPECT_TRUE(moe_slot_tpc_node(f.moe));
+    EXPECT_FALSE(gaudi_pass_graph_content_dependent(nodes.data(), (int) nodes.size()));
+    env_writer::unsetenv("GGML_GAUDI_MOE_SLOT_TPC");
+    EXPECT_TRUE(gaudi_pass_graph_content_dependent(nodes.data(), (int) nodes.size()));
+    (void) gaudi_tensor_extra{};
+}
+
+#endif  // !_WIN32
+
 // GGML_GAUDI_PASS_KEY_FAST is default ON since h1385: unset, empty and every
 // value except exactly "0" are ON; exactly "0" is OFF.
 #if !defined(_WIN32)

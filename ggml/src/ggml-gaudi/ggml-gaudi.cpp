@@ -634,6 +634,12 @@ struct ggml_backend_gaudi_buffer_impl {
             // h1409: the h1404 TPC GEMV N-fastest plane is a SECOND image of
             // the same size, built only with GGML_GAUDI_FP8_TPC_PLANE=1
             // (default OFF: n_tok == 1 runs the MME fp8 claim).
+            // h1450 route C: GGML_GAUDI_MOE_SLOT_TPC builds NO plane here. The
+            // slot path's fused kernel reads the existing MME expert plane
+            // (allocs[0], [n_as][N][K] K-contiguous per row) and its row_mult
+            // (allocs[1]) directly, so with the knob on device memory is the
+            // same as with it off; only GGML_GAUDI_FP8_TPC_PLANE adds the
+            // second N-fastest image.
             // h1407: a contiguous 3-D [K, N, n_expert] expert weight gets the
             // same planes per expert (plane_spec_of accepts it); an m_v
             // view is refused here (its strided layout is not what set_tensor

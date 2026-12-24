@@ -42,6 +42,7 @@
 
 #include "ggml.h"
 #include "gaudi-launch.h"  // h1406: pass_cache_refused_* codes
+#include "gaudi-moe-slot-gate.h"  // h1450 route C: the shared slot-path predicate
 
 #include <cstddef>
 #include <cstdint>
@@ -267,10 +268,25 @@ inline uint64_t gaudi_pass_words_fast(const ggml_tensor * const * nodes, int n_n
 // ADD_ID is in the predicate too since h1407: the dispatch reads ids on the
 // host (candidate A grouping) to build its gather table, so its launch list
 // also depends on the ids values.
+//
+// h1450 route C: a MUL_MAT_ID node that takes the static-slot TPC path
+// (moe_slot_tpc_node in gaudi-moe-slot-gate.h — the SAME predicate the
+// dispatch calls) has a launch list that does not depend on the ids values:
+// the fused device-routed kernel reads the ids at their tensor address, the
+// three launches are fixed by shape, and the ids contents never reach the
+// host. Such a node is therefore not content-dependent and its graph folds,
+// stores and replays like a dense graph. Every other MUL_MAT_ID (knob off,
+// prefill, another shape or scale form, no MME plane or row_mult) and every
+// ADD_ID keeps the content-dependent rule.
 // ---------------------------------------------------------------------------
 inline bool gaudi_pass_node_content_dependent(const ggml_tensor * node) {
-    return node != nullptr && (node->op == GGML_OP_MUL_MAT_ID || node->op == GGML_OP_ADD_ID) &&
-           gaudi_pass_node_fast(node);
+    if (node == nullptr || !gaudi_pass_node_fast(node)) {
+        return false;
+    }
+    if (node->op == GGML_OP_MUL_MAT_ID) {
+        return !moe_slot_tpc_node(node);
+    }
+    return node->op == GGML_OP_ADD_ID;
 }
 
 inline bool gaudi_pass_graph_content_dependent(const ggml_tensor * const * nodes, int n_nodes) {

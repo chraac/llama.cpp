@@ -17,10 +17,12 @@
 
 #pragma once
 
+#include <array>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 
 #if !defined(__cplusplus)
 #error "h1441-host-twin-shim.h is a C++ host shim (the twin test compiles the kernel sources as C++)"
@@ -124,6 +126,11 @@ struct h1441_host_tensor {
     float * data;
     int     dims[5];
     int     strides[5];
+    // h1450 route C: the element size the launcher descriptor carries
+    // (`element_size` in gaudi_tensor_view). 4 = f32/i32 (the original shim
+    // form; `strides` are in f32/i32 elements); 1 = fp8 byte tensors (strides
+    // in bytes). gen_addr() scales the element offset by this.
+    int     elem_size = 4;
 };
 
 typedef const h1441_host_tensor * tensor;
@@ -171,7 +178,7 @@ static inline long h1441_host_base(int5 c, tensor t) {
 }
 
 static inline float * gen_addr(int5 c, tensor t) {
-    return t->data + h1441_host_base(c, t);
+    return (float *) ((uint8_t *) t->data + h1441_host_base(c, t) * (long) t->elem_size);
 }
 
 static inline bool h1441_host_lane_inside(int5 c, tensor t, int lane) {
@@ -293,6 +300,74 @@ static inline float64 v_f32_abs_b(float64 a) {
     float64 r;
     for (int l = 0; l < 64; l++) {
         r.v[l] = std::fabs(a.v[l]);
+    }
+    return r;
+}
+
+// h1450 route C: the per-column amax / dynamic-quant intrinsics. IEEE maxNum
+// (a NaN operand is ignored, both NaN -> NaN; the kernel's accumulator starts
+// at 0, so an all-NaN range yields 0 as the fp8_amax_f32 sim twin pins).
+static inline float64 v_f32_max_b(float64 a, float64 b) {
+    float64 r;
+    for (int l = 0; l < 64; l++) {
+        r.v[l] = std::fmax(a.v[l], b.v[l]);
+    }
+    return r;
+}
+
+// Cross-lane maximum broadcast to all 64 lanes (the TPC reduce_max result is
+// broadcast; the kernels store/use lane 0 only).
+static inline float64 v_f32_reduce_max(float64 a) {
+    float m = a.v[0];
+    for (int l = 1; l < 64; l++) {
+        m = std::fmax(m, a.v[l]);
+    }
+    float64 r(m);
+    return r;
+}
+
+// Cross-lane sum broadcast to all 64 lanes (the h1450 K-contiguous MoE body's
+// v_f32_reduce_add). The TPC reduce_add expands to a butterfly over the 64
+// lanes (tpclib gaudi2.ll v_f32_reduce_add / the compiled disassembly: swap
+// the 16-lane groups, add, swap the 32-lane halves, add, then the 8/4/2/1
+// exchange steps, each followed by an add), so the model uses the same pairing
+// order: XOR 16, 32, 8, 4, 2, 1. Every lane ends with the same tree sum.
+static inline float64 v_f32_reduce_add(float64 a) {
+    float cur[64];
+    float nxt[64];
+    for (int l = 0; l < 64; l++) {
+        cur[l] = a.v[l];
+    }
+    static const int kPair[6] = { 16, 32, 8, 4, 2, 1 };
+    for (int step = 0; step < 6; step++) {
+        const int bit = kPair[step];
+        for (int l = 0; l < 64; l++) {
+            nxt[l] = cur[l] + cur[l ^ bit];
+        }
+        for (int l = 0; l < 64; l++) {
+            cur[l] = nxt[l];
+        }
+    }
+    return float64(cur[0]);
+}
+
+// Lane-wise select a == b ? c : d (the shipped quantizer's scale == 0 guard).
+static inline float64 v_f32_sel_eq_f32_b(float64 a, float64 b, float64 c, float64 d) {
+    float64 r;
+    for (int l = 0; l < 64; l++) {
+        r.v[l] = (a.v[l] == b.v[l]) ? c.v[l] : d.v[l];
+    }
+    return r;
+}
+
+// Lane-wise reciprocal. The TPC intrinsic is approximate; the host twin feeds
+// only scales whose reciprocal is exact (powers of two) or values away from
+// the fp8 rounding midpoints, as the fp8_kernels sim twin does for this op.
+static inline float64 v_reciprocal_f32(float64 a) {
+    float64 r;
+    for (int l = 0; l < 64; l++) {
+        const float x = a.v[l];
+        r.v[l]        = x == 0.0f ? 0.0f : 1.0f / x;
     }
     return r;
 }
@@ -472,6 +547,110 @@ static inline uint64 v_u32_ld_g(const float * p) {
     std::memcpy(&bits, p, 4);
     return uint64(bits);
 }
+// scalar i32 global load (the TPC s_i32_ld_g intrinsic, get_rows_f32_gaudi2.c):
+// reads one 4-byte word from the global address gen_addr returns.
+static inline int s_i32_ld_g(const float * p) {
+    int32_t r;
+    std::memcpy(&r, p, 4);
+    return r;
+}
+// the same load through a `void *` global pointer (sync_gaudi2.h's retired
+// sync_wait, compiled on the host by the dense GEMV twin include)
+static inline int s_i32_ld_g(const void * p) {
+    int32_t r;
+    std::memcpy(&r, p, 4);
+    return r;
+}
+
+// ---------------------------------------------------------------------------
+// h1450 route C: the FP8 GEMV intrinsics (gemv_f8_e4m3_lanes_gaudi2.c and the
+// slot-indexed MoE body). A `minifloat256` is 256 fp8_143 code bytes; a
+// `float256` is four 64-lane f32 vectors (v1..v4 = result fields j = 0..3).
+// ---------------------------------------------------------------------------
+struct minifloat256 {
+    uint8_t v[256];
+};
+struct float256 {
+    float64 v1;
+    float64 v2;
+    float64 v3;
+    float64 v4;
+};
+
+// Gaudi2 fp8_143 decode table (identical to gaudi-fp8.h decode_fp8_143).
+static inline const std::array<float, 256> & h1441_host_fp8_table() {
+    static const std::array<float, 256> table = [] {
+        std::array<float, 256> t = {};
+        for (int code = 0; code < 256; code++) {
+            const int sign = code >> 7;
+            const int e    = (code >> 3) & 0xF;
+            const int m    = code & 0x7;
+            float     x;
+            if (e == 15) {
+                x = m != 0 ? std::numeric_limits<float>::quiet_NaN() : std::numeric_limits<float>::infinity();
+            } else if (e == 0) {
+                x = std::ldexp(static_cast<float>(m) / 8.0f, 1 - 7);
+            } else {
+                x = std::ldexp(1.0f + static_cast<float>(m) / 8.0f, e - 7);
+            }
+            t[(size_t) code] = sign ? -x : x;
+        }
+        return t;
+    }();
+    return table;
+}
+static inline float h1441_host_decode_fp8_143(uint8_t code) {
+    return h1441_host_fp8_table()[(size_t) code];
+}
+
+// 256-lane fp8 tensor load along dim0 (the `_b` form). Element size is the
+// descriptor's elem_size (1 for fp8); lanes past any declared dim read 0.
+static inline minifloat256 v_f8_ld_tnsr_b(int5 c, tensor t) {
+    minifloat256   r;
+    const long     base = h1441_host_base(c, t) * (long) t->elem_size;
+    const long     step = (long) t->strides[0] * (long) t->elem_size;
+    const uint8_t * d   = (const uint8_t *) t->data;
+    bool           axes_ok = true;
+    for (int ax = 1; ax < 5; ax++) {
+        if (t->dims[ax] > 0 && (c.v[ax] < 0 || c.v[ax] >= t->dims[ax])) {
+            axes_ok = false;
+        }
+    }
+    const int n0 = t->dims[0];
+    for (int l = 0; l < 256; l++) {
+        const int r0 = c.v[0] + l;
+        r.v[l]       = (axes_ok && r0 >= 0 && r0 < n0) ? d[base + (long) l * step] : (uint8_t) 0;
+    }
+    return r;
+}
+
+// one-byte global load broadcast to all 256 lanes (ld_probe-measured form).
+static inline minifloat256 v_f8_ld_g(const float * p) {
+    const uint8_t b = *(const uint8_t *) p;
+    minifloat256  r;
+    for (int i = 0; i < 256; i++) {
+        r.v[i] = b;
+    }
+    return r;
+}
+
+// mac.f8_143 acc_fp32: input lane p = 4*i + j lands in result field j, lane i
+// (the h1404 probe-pinned 4-way operand map). The fp8 product is exact in f32
+// (4-bit significands), so the accumulate is one rounding per step.
+static inline float256 v_f8_mac_acc32_b(minifloat256 w, minifloat256 x, float256 acc, int p0, int p1, int p2) {
+    (void) p0;
+    (void) p1;
+    (void) p2;
+    float256            r    = acc;
+    float *             lane = r.v1.v;  // the four float64 fields are contiguous
+    const std::array<float, 256> & lut = h1441_host_fp8_table();
+    for (int p = 0; p < 256; p++) {
+        const int i = p >> 2;
+        const int j = p & 3;
+        lane[j * 64 + i] += lut[w.v[p]] * lut[x.v[p]];
+    }
+    return r;
+}
 static inline void v_u32_st_tnsr(int5 c, tensor t, uint64 v) {
     const long base = h1441_host_base(c, t);
     for (int l = 0; l < 64; l++) {
@@ -497,4 +676,104 @@ static inline void v_u32_st_tnsr_partial(int5 c, tensor t, uint64 v, int last, i
 static inline void sync_publish_behalf(tensor value_t, tensor word) {
     (void) value_t;
     (void) word;
+}
+
+// ---------------------------------------------------------------------------
+// h1450 route C: the FP8 quantizer intrinsics (fp8_quant_dyn_cols_f32). The
+// convert is the TPC f32 -> fp8_143 step: round-to-nearest-even, saturate
+// finite overflow and +/-inf to +/-0x77 (240), NaN -> 0x7F, and the scale
+// multiply's -0 normalised to code 0x00 (the fp8_kernels sim twin's rules).
+// ---------------------------------------------------------------------------
+#ifndef SW_LINEAR
+#    define SW_LINEAR (0x0 << 1)
+#endif
+#ifndef SW_CLIP_FP
+#    define SW_CLIP_FP (0x1 << 4)
+#endif
+#ifndef SW_FP8_BIAS7
+#    define SW_FP8_BIAS7 (0x1 << 8)
+#endif
+
+static inline uint8_t h1441_host_encode_fp8_143(float x) {
+    uint32_t       bits;
+    std::memcpy(&bits, &x, 4);
+    const uint8_t  sign     = (uint8_t) ((bits >> 24) & 0x80u);
+    const uint32_t mag_bits = bits & 0x7FFFFFFFu;
+    if (mag_bits > 0x7F800000u) {
+        return 0x7Fu;
+    }
+    if (mag_bits == 0x7F800000u) {
+        return (uint8_t) (sign | 0x77u);
+    }
+    const int e_unbiased = (int) ((mag_bits >> 23) & 0xFFu) - 127;
+    if (e_unbiased < -6) {
+        float        a;
+        const uint32_t ab = bits & 0x7FFFFFFFu;
+        std::memcpy(&a, &ab, 4);
+        const float scaled = std::ldexp(a, 9);
+        int         q      = (int) scaled;
+        const float frac   = scaled - (float) q;
+        if (frac > 0.5f || (frac == 0.5f && (q & 1))) {
+            ++q;
+        }
+        if (q > 8) {
+            q = 8;
+        }
+        return (uint8_t) (sign | (uint8_t) q);
+    }
+    if (e_unbiased > 7) {
+        return (uint8_t) (sign | 0x77u);
+    }
+    int          e      = e_unbiased + 7;
+    float        a;
+    const uint32_t ab   = bits & 0x7FFFFFFFu;
+    std::memcpy(&a, &ab, 4);
+    const float  scaled = std::ldexp(a, 3 - e_unbiased);
+    int          q      = (int) scaled;
+    const float  frac   = scaled - (float) q;
+    if (frac > 0.5f || (frac == 0.5f && (q & 1))) {
+        ++q;
+    }
+    int m = q - 8;
+    if (m == 8) {
+        ++e;
+        m = 0;
+    }
+    if (e > 14) {
+        return (uint8_t) (sign | 0x77u);
+    }
+    return (uint8_t) (sign | (uint8_t) ((e << 3) | m));
+}
+
+static inline minifloat256 convert_float256_to_minifloat256(float256 v, int switches) {
+    (void) switches;
+    minifloat256 r;
+    const float * lane = v.v1.v;  // the four float64 fields are contiguous
+    for (int i = 0; i < 256; i++) {
+        const float x = lane[i];
+        r.v[i]        = (x == 0.0f) ? (uint8_t) 0x00 : h1441_host_encode_fp8_143(x);
+    }
+    return r;
+}
+
+static inline void v_f8_st_tnsr(int5 c, tensor t, minifloat256 f) {
+    const long     base = h1441_host_base(c, t) * (long) t->elem_size;
+    const long     step = (long) t->strides[0] * (long) t->elem_size;
+    uint8_t *      d    = (uint8_t *) t->data;
+    bool           axes_ok = true;
+    for (int ax = 1; ax < 5; ax++) {
+        if (t->dims[ax] > 0 && (c.v[ax] < 0 || c.v[ax] >= t->dims[ax])) {
+            axes_ok = false;
+        }
+    }
+    if (!axes_ok) {
+        return;
+    }
+    const int n0 = t->dims[0];
+    for (int l = 0; l < 256; l++) {
+        const int r0 = c.v[0] + l;
+        if (r0 >= 0 && r0 < n0) {
+            d[base + (long) l * step] = f.v[l];
+        }
+    }
 }

@@ -296,6 +296,16 @@ class backend_knobs {
     // from the h1441 hyper-connection combine weight claim.
     bool claim_scale_decode() const { return claim_scale_decode_; }
 
+    // h1450 route C: GGML_GAUDI_MOE_SLOT_TPC — the static-slot device-routed
+    // TPC MoE path for F8 MUL_MAT_ID at n_tok == 1 (one fused launch per op,
+    // no host read of the ids; the pass becomes cacheable). The fused kernel
+    // reads the existing MME expert plane directly; no second TPC plane is
+    // built. Default OFF: set_nonzero (unset / empty / "0" off; any other
+    // non-empty value on), the cast cache's form.
+    // Read once here; the dispatch and the pass-cache fold go through
+    // gaudi-moe-slot-gate.h, never the environment.
+    bool moe_slot_tpc() const { return moe_slot_tpc_; }
+
     // Test-only: re-read every value from the environment. No production
     // caller invokes it.
     void reset() { load(); }
@@ -405,6 +415,8 @@ class backend_knobs {
         sigmoid_exact_    = not_zero("GGML_GAUDI_SIGMOID_EXACT");
         // h1443: default ON, "0" off (see the getter).
         claim_scale_decode_ = not_zero("GGML_GAUDI_CLAIM_SCALE_DECODE");
+        // h1450 route C: default OFF, set_nonzero (see the getter).
+        moe_slot_tpc_       = set_nonzero("GGML_GAUDI_MOE_SLOT_TPC");
     }
 
     // set and non-empty (compose forwards an unset knob as "")
@@ -427,6 +439,13 @@ class backend_knobs {
 
     // set, non-empty, and not exactly "0"
     static bool strict_on(const char * n) {
+        const char * v = knob_getenv(n);
+        return v != nullptr && v[0] != '\0' && std::strcmp(v, "0") != 0;
+    }
+
+    // set, non-empty, and not exactly "0" (unset and empty are OFF) — the
+    // h1421 cast-cache form; ops_knobs keeps its own copy of the same parse.
+    static bool set_nonzero(const char * n) {
         const char * v = knob_getenv(n);
         return v != nullptr && v[0] != '\0' && std::strcmp(v, "0") != 0;
     }
@@ -486,6 +505,7 @@ class backend_knobs {
     bool        claim_cont_        = true;
     bool        sigmoid_exact_    = true;
     bool        claim_scale_decode_ = true;
+    bool        moe_slot_tpc_     = false;
 };
 
 // h1377: the wait-loop timeout clock throttle interval. A power of two keeps
