@@ -1804,9 +1804,9 @@ TEST(knobs, h1443_claim_concat_decode_knob_default_on_and_independent) {
 // h1443: the narrow CONCAT form predicate (gaudi-h1443-claims.h) against the
 // Qwen4 decode graph forms and their refusals. Admitted: the 10 indexer packed
 // rows ({128,1} | {128,1} -> {256,1}). Refused: the 31 conv-state / PLE
-// prepends (the transposed source's non-unit dim0 stride is not walkable on
-// the device; card run 2026-12-23) with one stable refusal, and everything
-// else stays on the CPU.
+// prepends (the device copy is exact; the h1448 gate measured -2.16 % tg128
+// for claiming them) with one stable refusal, and everything else stays on
+// the CPU.
 TEST(knobs, h1443_concat_decode_form_predicates_model_shapes_and_refusals) {
     struct ggml_init_params ip = {
         /*.mem_size   =*/ ggml_tensor_overhead() * 128 + ggml_graph_overhead(),
@@ -1820,12 +1820,10 @@ TEST(knobs, h1443_concat_decode_form_predicates_model_shapes_and_refusals) {
     const char * conv_refused = "conv-state form: transposed source not walkable on the device";
 
     // --- (A) the conv-state / PLE forms are REFUSED outright -----------------
-    // The card run of 2026-12-23 (test-gaudi-concat-decode, tree 2e7eaaf407)
-    // showed the body writes past dst for these forms: the transposed source
-    // has ne[0] == 1 with nb[0] = the packed row stride (a non-unit dim0
-    // stride the tensor unit does not walk; h54, gaudi-ops.cpp CONCAT case).
-    // Every conv-state shape gets the one stable refusal, before any other
-    // form check.
+    // The device copy is exact: the 2026-12-23 card run's tail mismatch was
+    // the test's own check, and the h1448 gate measured -2.16 % tg128 for
+    // claiming these forms, so they stay on the CPU. Every conv-state shape
+    // gets the one stable refusal, before any other form check.
 
     // --- (A) the delta conv-state form: build_conv_state_at:1729 ------------
     // state = conv_state_at {3, 8192, 1} dense; x = linear_attn_qkv_mixed

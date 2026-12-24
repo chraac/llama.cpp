@@ -42,17 +42,20 @@
 //
 // REFUSED: the 31 conv-state / PLE prepends (form (A): dense state
 // {3|9, 8192, 1} + ggml_transpose(x) {1, 8192, 1}, qwen4exp.cpp
-// build_conv_state_at:1729 / :1812). The card run of 2026-12-23
-// (test-gaudi-concat-decode, tree 2e7eaaf407) showed the device body cannot
-// copy that form: it wrote past the destination (8181 of 8192 guard elements
-// after dst overwritten), because the transposed operand has ne[0] == 1 with
-// nb[0] = the packed row stride (a non-unit dim0 stride). That is the
-// limitation documented since h54 in the CONCAT dispatch (gaudi-ops.cpp
-// `case GGML_OP_CONCAT`: "the tensor unit does not walk a non-unit dim0
-// stride ... not claimable and stays on the CPU") — the existing claims only
-// admit nb[0] == 4 on both sources. The host twin did not model it. The
-// conv-state branch therefore refuses outright before any other form check,
-// with one stable reason string.
+// build_conv_state_at:1729 / :1812). The device copy of this form is exact.
+// The 2026-12-23 card run (test-gaudi-concat-decode, tree 2e7eaaf407)
+// reported dst exact for both shapes; its failure was the test's own tail
+// check (a shifted slice for the 12288-wide row, a read past the host vector
+// for the 8192-wide row), which was misread as a device overwrite. The
+// transposed operand's non-unit dim0 stride is not walked: ne[0] == 1 has no
+// second element, and gaudi_tensor_view_strided pins strides[0] = 0 in that
+// case (h1293). The h1448 lane (h1448-concat-convstate, 3b6025ffd1) admitted
+// the form behind GGML_GAUDI_CLAIM_CONCAT_CONV_STATE; its gate (2026-12-24,
+// aligned F8, 8 rounds) measured tg128 10.4413 with the claim against 10.6713
+// without (-2.16 %, 95 % CI -2.98..-1.33 %), so it stays on the CPU by
+// default and the lane is not merged. The conv-state branch refuses outright
+// before any other form check, with one stable reason string kept verbatim
+// from h1443 for log compatibility (the string is not the accurate reason).
 //
 // Also refused: prefill (ne[1] > 1), any dim other than 0, non-f32 (the I32
 // sel_idx concat of build_qsa_mask:1166), the F32 `live` concat
@@ -164,9 +167,9 @@ inline const char * concat_decode_claim_refusal(const ggml_tensor * op) {
     }
 
     // (A) the conv-state / PLE prepend (state {3|9, 8192, 1} + transposed
-    // single-token row {1, 8192, 1}). REFUSED outright: the transposed source
-    // has a non-unit dim0 stride, which the TPC tensor unit does not walk
-    // (h54; card run 2026-12-23 wrote 8181 of 8192 guard elements past dst).
+    // single-token row {1, 8192, 1}). REFUSED outright: see the header — the
+    // device copy is exact (the 2026-12-23 tail mismatch was the test's own
+    // check) and the h1448 gate measured -2.16 % tg128 for claiming it.
     if (a->ne[1] == k_concat_decode_channels && b->ne[1] == k_concat_decode_channels) {
         return k_concat_decode_conv_state_refusal;
     }

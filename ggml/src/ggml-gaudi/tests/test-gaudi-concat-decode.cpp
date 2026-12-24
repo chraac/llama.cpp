@@ -28,11 +28,10 @@
 //       ggml_concat(state, ggml_transpose(x), 0) with a dense state
 //       {3|9, 8192, 1} and the transposed token view {1, 8192, 1}; delta's x
 //       is the {8192, 1} view of the packed 12288-wide qkvz row, PLE's is
-//       dense {8192, 1}. dst {4|10, 8192, 1}. REFUSED: the card run of
-//       2026-12-23 (tree 2e7eaaf407) showed the body writes past the
-//       destination here (8181 of 8192 guard elements overwritten) because
-//       the transposed source has a non-unit dim0 stride the tensor unit does
-//       not walk (h54; gaudi-ops.cpp CONCAT dispatch). Not exercised for
+//       dense {8192, 1}. dst {4|10, 8192, 1}. REFUSED: the device copy is
+//       exact (the 2026-12-23 card run's failure was this test's own tail
+//       check); the h1448 lane claimed the form behind a knob and its gate
+//       measured -2.16 % tg128, so it is not claimed. Not exercised for
 //       compute; no exactness run for this form.
 //   (B) indexer packed row — build_qsa_sel:1025:
 //       ggml_concat(k_raw, pzero, 0) with both {128, 1} f32 dense; dst {256, 1}.
@@ -337,8 +336,9 @@ TEST(GaudiConcatDecode, ExactAndDeterministic) {
 
     EXPECT_TRUE(run_indexer_case(backend, buft, 0x1443C3u)) << "indexer packed row 128|128";
     // The conv-state/PLE form (A) is refused by the predicate and is NOT run
-    // here: the card run of 2026-12-23 showed the body writes past dst on
-    // that form (8181 of 8192 guard elements overwritten).
+    // here: the device copy is exact (the 2026-12-23 tail mismatch was this
+    // test's own check), and the h1448 gate measured -2.16 % tg128 for
+    // claiming the form.
 
     // Kernel-load proof: the dispatch's body is the shipped copy kernel, and
     // the SSM_CONV body was never loaded (the narrow claim did not drag it in).
