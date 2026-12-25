@@ -3672,25 +3672,6 @@ bool add_bcast_enabled() {
     return ops_knobs::instance().add_bcast();
 }
 
-// GEMV dispatch names: gemv_f32 is one output row per work item; the block
-// variants (H4 Phase 2 / K1) give each work item R rows so R accumulator
-// chains cover the latency-bound single-stream load path. String literals on
-// purpose — the mock keeps the pointer in its records.
-static const char * gemv_kernel_name(uint32_t rows) {
-    switch (rows) {
-        case 2:
-            return "ggml_gemv_f32_r2";
-        case 4:
-            return "ggml_gemv_f32_r4";
-        case 8:
-            return "ggml_gemv_f32_r8";
-        case 16:
-            return "ggml_gemv_f32_r16";
-        default:
-            return "ggml_gemv_f32";
-    }
-}
-
 // h597 — the card half of the MME MUL_MAT seam is inline in gaudi-mme-desc.h
 // (mme_submit_fp16_abt): it is shared with the card bring-up rung, whose CMake
 // target links the transport but not this TU. The claim below is the ggml side
@@ -5211,9 +5192,8 @@ static bool gaudi_compute_mul_mat(ggml::gaudi::launcher &             l,
     // across chunks), and no KxN strip route (its guards read the node's
     // weight tensor directly; experts are bucket-sized, rarely >= 256 cols).
     // The rest of the dense quantized / F16 / BF16 / F32 routes are unchanged.
-    // GEMV: one work item per output row (gemv_f32), or R rows
-    // per work item in the block form (H4 Phase 2 / K1) —
-    // GGML_GAUDI_TPC_ROWS picks R (default 1). The launcher's
+    // GEMV: one work item per output row (gemv_f32), or R rows per work item
+    // through the shape-gated rows-per-item bodies (Step 1). The launcher's
     // tid slicing is opaque work-item counts, so partitioning
     // needs no change. Tensor order matches the kernel
     // signature: (activation, weight, output).
@@ -6624,17 +6604,9 @@ static bool gaudi_compute_mul_mat(ggml::gaudi::launcher &             l,
 
     // Step 1: the f32 body knob (old gemv_f32 default; row bodies forceable)
     // keeps the token-column loop: the new f32 row bodies read N from output
-    // dim0 and loop columns start[1]..end[1]. The legacy GGML_GAUDI_TPC_ROWS
-    // override still selects the block family when explicitly > 1 at decode.
-    uint32_t rows = 1;
-    const char * f32_body = nullptr;
-    if (n_tok == 1 && ops_knobs::instance().tpc_rows() > 1) {
-        rows     = ops_knobs::instance().tpc_rows();
-        f32_body = gemv_kernel_name(rows);
-    } else {
-        f32_body = ops_knobs::instance().f32_gemv_kernel(k, n);
-        rows     = ops_knobs::instance().f32_gemv_rows(k, n);
-    }
+    // dim0 and loop columns start[1]..end[1].
+    const char * f32_body = ops_knobs::instance().f32_gemv_kernel(k, n);
+    uint32_t     rows     = ops_knobs::instance().f32_gemv_rows(k, n);
 
     d.kernel_name    = f32_body;
     d.index_space[0] = (n + rows - 1) / rows;

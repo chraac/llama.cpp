@@ -123,7 +123,6 @@ arena (see *Memory*).
 | `GGML_GAUDI_IQ4_XS` | `0`: stop claiming IQ4_XS `MUL_MAT` (**claimed by default** since h25). MXFP4's pair — Q4_0's nibble plane verbatim plus a **signed** f32 `d*(ls-32)` scale plane — with `kvalues_iq4nl` gathered through the same 256-byte replicated LUT path. No min term, so it uses the plain quantizer |
 | `GGML_GAUDI_Q5K_KERNEL` | selects a Q5_K prefill **tile variant** by name (`ggml_gemv_q5_k_lanes_tok4` is the shipped 4x4, `ggml_gemv_q5_k_lanes` the untiled kernel, `ggml_gemv_q5_k_tok{T}_uj{U}` the 4x2/2x4/4x8 sweep). Only consulted at `n_tok >= 4` |
 | `GGML_GAUDI_IQX_KERNEL` | the same seam for IQ4_XS (`ggml_gemv_iq4_xs_lanes_tok4` shipped, `..._lanes` untiled, `ggml_gemv_iq4_xs_tok2_uj4` the alternate tile) |
-| `GGML_GAUDI_TPC_ROWS` | rows per work item for the f32 GEMV, 2/4/8/16 (default 1 — measured slower, catalogue K1) |
 | `GGML_GAUDI_GEMV_LANES` | `1`: lanes=rows f32 GEMV (K5 prototype; opt-in, measured parity) |
 | `GGML_GAUDI_Q8_TRACE` | `1`: step-by-step log of the quantized GEMV path (repack, quantize, launch) plus the backend lifecycle (init, buffer allocs, tensor set/get) |
 | `GGML_GAUDI_LAUNCH_TIMING` | `1`: per-launch cost buckets (build / stage / submit / wait) to `stderr` |

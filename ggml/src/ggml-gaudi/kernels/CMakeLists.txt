@@ -159,11 +159,6 @@ foreach(k gemv_q4_0_blk128bias_xr_r256_c0x2 gemv_q4_0_blk128shuf_xp_r768_c0x2 ge
        # h1413: the const-x timing control twin of gemv_iq4_xs_lanes (card-only,
        # loaded by name through GGML_GAUDI_IQX_KERNEL; no glue blob, no sim test).
        OR k STREQUAL "gemv_iq4_xs_lanes_constxprobe"
-       # Step 1: the rows-per-item f32 / f16 / f16a decode GEMV bodies (own
-       # ELFs, selected by GGML_GAUDI_{F32,F16,F16A}_GEMV_BODY; tests/ home).
-       OR k MATCHES "^gemv_f32_r(2|4|6)$"
-       OR k MATCHES "^gemv_f16_r2$"
-       OR k MATCHES "^gemv_f16a_r(2|6)$"
        # h1422 Job 2: the unrolled cast bodies (own ELFs, GGML_GAUDI_CAST_BODY).
        OR k MATCHES "^cast_(f16_to_f32_u4|f32_to_bf16_u2)$")
         set(k_src_dir ${CMAKE_CURRENT_SOURCE_DIR}/tests)
@@ -2227,8 +2222,9 @@ if (TPC_OBJDUMP)
                   "gemv_q4_0_bias_splp:0"
                   # h388/campaign E: the measured allowances, read from the
                   # build_rev 27c28b6d7 dump (2026-11-17 00:54) as
-                  # st_l_v + ld_l_v: r8 = 16 + 9 = 25, r16 = 2 + 2 = 4, the
-                  # rest 0. gemv_f32_tok4 is deliberately NOT here: it already
+                  # st_l_v + ld_l_v. The old block r8/r16 rows (25 and 4) were
+                  # retired with the legacy f32 rows override; these rows are 0.
+                  # gemv_f32_tok4 is deliberately NOT here: it already
                   # carries its own allowance-0 gate in the h73 block above, so
                   # a second key would redeclare the same .vlm-ok output.
                   # h401: the registered 4-row fused GDN body (h392 form), a
@@ -2237,8 +2233,8 @@ if (TPC_OBJDUMP)
                   # the first spill (a VLM spill is sim-invisible).
                   "gated_delta_net_f32_fused:0"
                   "gated_delta_net_f32:0" "gemv_f32_tok2:0"
-                  "gemv_f32_r2:0" "gemv_f32_r4:0" "gemv_f32_r8:25" "gemv_f32_r16:4"
-                  "gemv_f32_r6:0" "gemv_f16_r2:0" "gemv_f16a_r2:0" "gemv_f16a_r6:0"
+                  "gemv_f32_r2:0" "gemv_f32_r4:0" "gemv_f32_r6:0"
+                  "gemv_f16_r2:0" "gemv_f16a_r2:0" "gemv_f16a_r6:0"
                   # h889/L8: the fused rms_norm×weight body is the shipped
                   # rms_norm body plus one per-channel multiply; it compiles to
                   # 16 VRF / 0 VLM / 0 spill SLM. Allowance 0 fires on a spill.
@@ -2319,44 +2315,6 @@ foreach(k add_f32 add_f32_tail mul_f32 scale_f32 rms_norm_f32 rms_norm_f32_strid
     list(APPEND GLUE_OBJECTS ${CMAKE_CURRENT_BINARY_DIR}/${k}_gaudi2_x86.o)
     if (TPC_OBJDUMP)
         list(APPEND GLUE_ASM ${CMAKE_CURRENT_BINARY_DIR}/${k}_gaudi2.tpcasm)
-    endif()
-endforeach()
-
-# H4 Phase 2 (K1): block GEMV — one source compiled once per R (compile-time
-# R fully unrolls the accumulator chains). R2/R4 are now the own-ELF
-# rows-per-item bodies in tests/ (list A/B); only R8/R16 remain from the block
-# source here. Output names gemv_f32_r${r}_gaudi2.o resolve by naming rule.
-foreach(r 8 16)
-    add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/gemv_f32_r${r}_gaudi2.o
-        COMMAND ${TPC_CLANG_SPILL} -Wall -march=gaudi2 -O2 -DGEMV_BLOCK_R=${r}
-                -c ${CMAKE_CURRENT_SOURCE_DIR}/gemv_block_f32_gaudi2.c -o ./gemv_f32_r${r}_gaudi2.o
-        WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
-        DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/gemv_block_f32_gaudi2.c
-        VERBATIM)
-    if (TPC_OBJDUMP)
-        add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/gemv_f32_r${r}_gaudi2.tpcasm
-            COMMAND ${TPC_OBJDUMP} --triple tpc -d -j .text --no-show-raw-insn --no-leading-addr
-                    --mcpu=gaudi2 ./gemv_f32_r${r}_gaudi2.o > ${CMAKE_CURRENT_BINARY_DIR}/gemv_f32_r${r}_gaudi2.tpcasm
-            WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
-            DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/gemv_f32_r${r}_gaudi2.o
-            VERBATIM)
-        set(BLOCK_R_ASM ${CMAKE_CURRENT_BINARY_DIR}/gemv_f32_r${r}_gaudi2.tpcasm)
-    else()
-        set(BLOCK_R_ASM)
-    endif()
-    add_custom_target(gemv_f32_r${r}-elf DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/gemv_f32_r${r}_gaudi2.o ${BLOCK_R_ASM})
-
-    add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/gemv_f32_r${r}_gaudi2_x86.o
-        COMMAND objcopy -I binary -O elf64-x86-64 -B i386:x86-64
-                --add-section .note.GNU-stack=/dev/null
-                --set-section-flags .note.GNU-stack=noload,readonly
-                ./gemv_f32_r${r}_gaudi2.o ./gemv_f32_r${r}_gaudi2_x86.o
-        WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
-        DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/gemv_f32_r${r}_gaudi2.o
-        VERBATIM)
-    list(APPEND GLUE_OBJECTS ${CMAKE_CURRENT_BINARY_DIR}/gemv_f32_r${r}_gaudi2_x86.o)
-    if (TPC_OBJDUMP)
-        list(APPEND GLUE_ASM ${CMAKE_CURRENT_BINARY_DIR}/gemv_f32_r${r}_gaudi2.tpcasm)
     endif()
 endforeach()
 

@@ -1,5 +1,5 @@
 // gemv_f16a_r2_gaudi2.c — gemv_f16a at TWO output rows per work item,
-// branch-free on a full item (compile-only candidate, tests/ home).
+// branch-free on a full item (shipped rows-per-item body).
 //
 // dst[row] = sum_k x[k] * w[k, row]
 //   x : {K, 1} f16 activation

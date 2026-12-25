@@ -45,8 +45,6 @@ PROBE_BODY(gemv_f16,     "ggml_gemv_f16",      PF_GEMV, PB_HALFW|PB_F16, PR_NONE
 PROBE_BODY(gemv_f16a,    "ggml_gemv_f16a",     PF_GEMV, PB_WIDE|PB_F16,  PR_NONE, 0, 0)
 PROBE_BODY(gemv_f32_r2,  "ggml_gemv_f32_r2",   PF_GEMV, 0,               PR_NONE, 0, 2)
 PROBE_BODY(gemv_f32_r4,  "ggml_gemv_f32_r4",   PF_GEMV, 0,               PR_NONE, 0, 4)
-PROBE_BODY(gemv_f32_r8,  "ggml_gemv_f32_r8",   PF_GEMV, 0,               PR_NONE, 0, 8)
-PROBE_BODY(gemv_f32_r16, "ggml_gemv_f32_r16",  PF_GEMV, 0,               PR_NONE, 0, 16)
 
 /* ---- spmu q4_K family: the GAUDI_SPMU_Q4X_BODY aliases ---- */
 PROBE_BODY(q4_0,    "ggml_gemv_q4_0_lanes", PF_SPMU_Q4X, 0,                  PR_NONE, 0, 0)

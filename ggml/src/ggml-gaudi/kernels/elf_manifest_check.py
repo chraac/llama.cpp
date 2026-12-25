@@ -218,13 +218,18 @@ def check_cmake(c, rows, cm_path):
         c.ok(place, "%d names" % len(actual))
 
     place = "P2c block_r loop (CMakeLists.txt)"
-    b = find_one(c, place, blocks,
-                 lambda b: "gemv_f32_r${r}_gaudi2.o" in b[2], "block-R")
-    if b:
-        expected = {r["NAME"] for r in rows if r["GLUE_LOOP"] == "block_r"}
-        actual = {"gemv_f32_r" + r for r in b[1]}
-        c.set_diff(place, expected, actual)
-        c.ok(place, "%d names" % len(actual))
+    expected = {r["NAME"] for r in rows if r["GLUE_LOOP"] == "block_r"}
+    hits = [b for b in blocks if "gemv_f32_r${r}_gaudi2.o" in b[2]]
+    if not expected and not hits:
+        # the legacy r8/r16 block bodies were retired with the f32 rows override
+        c.ok(place, "0 names (retired)")
+    else:
+        b = find_one(c, place, blocks,
+                     lambda b: "gemv_f32_r${r}_gaudi2.o" in b[2], "block-R")
+        if b:
+            actual = {"gemv_f32_r" + r for r in b[1]}
+            c.set_diff(place, expected, actual)
+            c.ok(place, "%d names" % len(actual))
 
     # place 10: the sim-target foreach
     place = "P10 sim-target foreach (CMakeLists.txt)"

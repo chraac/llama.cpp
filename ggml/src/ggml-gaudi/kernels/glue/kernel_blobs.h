@@ -20,15 +20,11 @@ extern unsigned char _binary___gemv_f32_gaudi2_o_end[];
 // GGML_GAUDI_WIDE_ACT=0 A/B arm)
 extern unsigned char _binary___gemv_f16_gaudi2_o_start[];
 extern unsigned char _binary___gemv_f16_gaudi2_o_end[];
-// H4 Phase 2 (K1): block GEMV variants (one source, -DGEMV_BLOCK_R)
+// rows-per-item f32 decode GEMV bodies (own ELFs)
 extern unsigned char _binary___gemv_f32_r2_gaudi2_o_start[];
 extern unsigned char _binary___gemv_f32_r2_gaudi2_o_end[];
 extern unsigned char _binary___gemv_f32_r4_gaudi2_o_start[];
 extern unsigned char _binary___gemv_f32_r4_gaudi2_o_end[];
-extern unsigned char _binary___gemv_f32_r8_gaudi2_o_start[];
-extern unsigned char _binary___gemv_f32_r8_gaudi2_o_end[];
-extern unsigned char _binary___gemv_f32_r16_gaudi2_o_start[];
-extern unsigned char _binary___gemv_f32_r16_gaudi2_o_end[];
 // Q2: Q8_1 activation quantizer
 extern unsigned char _binary___quantize_q8_1_gaudi2_o_start[];
 extern unsigned char _binary___quantize_q8_1_gaudi2_o_end[];

@@ -266,7 +266,6 @@ class ops_knobs {
     // always runs the cast + BF16 wide-activation r2/r6 path.
     bool             wide_act() const { return wide_act_; }
     const char *     f32_kernel() const { return f32_kernel_; }
-    uint32_t         tpc_rows() const { return tpc_rows_; }
 
     // Test-only: re-read every value from the environment.
     // No production caller invokes it.
@@ -596,11 +595,6 @@ class ops_knobs {
         // GGML_GAUDI_WIDE_ACT is F16-only now (BF16 always takes the wide path).
         wide_act_ = not_zero("GGML_GAUDI_WIDE_ACT");
         f32_kernel_ = str("GGML_GAUDI_F32_KERNEL");
-        {
-            const char * v = str("GGML_GAUDI_TPC_ROWS");
-            const uint32_t r = (v != nullptr && v[0] != '\0') ? (uint32_t) std::strtoul(v, nullptr, 0) : 0u;
-            tpc_rows_ = (r == 2 || r == 4 || r == 8 || r == 16) ? r : 1u;
-        }
     }
 
     // h1397: the GGML_GAUDI_Q4_KXN_STRIP_ROWS value (see the header comment).
@@ -758,7 +752,6 @@ class ops_knobs {
     bool             f16_gemm_             = false;
     bool             wide_act_             = true;
     const char *     f32_kernel_           = nullptr;
-    uint32_t         tpc_rows_             = 1u;
 };
 
 }  // namespace ggml::gaudi
