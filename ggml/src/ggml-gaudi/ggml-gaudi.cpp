@@ -1582,11 +1582,7 @@ struct ggml_backend_gaudi_context {
         // SOB dependencies.
         ctx->launcher->set_pipeline(ctx->pipeline_);
         // the loop's skip test, in one place (h1353's next-node scan uses it too)
-        const auto skipped = [](const ggml_tensor * t) {
-            return ggml_is_empty(t) || t->op == GGML_OP_RESHAPE || t->op == GGML_OP_TRANSPOSE ||
-                   t->op == GGML_OP_VIEW || t->op == GGML_OP_PERMUTE || t->op == GGML_OP_NONE ||
-                   (t->flags & GGML_TENSOR_FLAG_COMPUTE) == 0;
-        };
+        const auto skipped = [](const ggml_tensor * t) { return ggml::gaudi::gaudi_graph_node_skipped(t); };
         for (int i = 0; i < cgraph->n_nodes; i++) {
             ggml_tensor * node = cgraph->nodes[i];
 
@@ -1607,6 +1603,23 @@ struct ggml_backend_gaudi_context {
                     }
                 }
                 ctx->dispatch.next_node = next;
+            }
+
+            // h1452: the op-count cut's tail-merge lookahead. The launcher
+            // decides the cut per launch and cannot see how many launches
+            // remain in the burst; the graph loop sees the node list and hands
+            // it the count from this node through the burst end (bounded to
+            // the cut's small-graph window; no allocation, no env read). The
+            // knob and cut are constructor-read, so the scan only runs when the
+            // launcher asks for it (tail merge on and cut enabled).
+            if (ctx->launcher->cut_tail_lookahead_wanted() && cgraph->n_nodes <= (int) ggml::gaudi::kOpCutSmallGraphMax) {
+                const ggml::gaudi::burst_lookahead_env tail_env =
+                    ggml::gaudi::gaudi_burst_lookahead_env(*ctx->launcher);
+                const ggml::gaudi::burst_lookahead tail =
+                    ggml::gaudi::gaudi_cut_tail_lookahead(cgraph->nodes, cgraph->n_nodes, i, tail_env);
+                ctx->launcher->set_cut_tail_lookahead(tail.launches_left, tail.certain);
+            } else {
+                ctx->launcher->set_cut_tail_lookahead(0, false);
             }
 
             if (trace) {

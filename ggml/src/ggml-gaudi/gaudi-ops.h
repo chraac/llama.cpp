@@ -629,6 +629,40 @@ uint64_t gaudi_scalar_f32(ggml::gaudi::gaudi_dispatch_state & state, int fd, flo
 // dispatch state, so the recreate driver can exercise release_fd_arena without a
 // model.
 uint64_t gaudi_arena_touch(ggml::gaudi::gaudi_arena & ar, int fd);
+
+// h1452: the graph loop's skip predicate, shared by ggml-gaudi.cpp and the
+// op-count cut's tail-merge lookahead so both agree on which nodes launch.
+inline bool gaudi_graph_node_skipped(const struct ggml_tensor * t) {
+    return t == nullptr || ggml_is_empty(t) || t->op == GGML_OP_RESHAPE || t->op == GGML_OP_TRANSPOSE ||
+           t->op == GGML_OP_VIEW || t->op == GGML_OP_PERMUTE || t->op == GGML_OP_NONE ||
+           (t->flags & GGML_TENSOR_FLAG_COMPUTE) == 0;
+}
+
+// h1452: what the tail-merge node classifier needs to know about the current
+// dispatch state. Filled from the launcher/state by gaudi_burst_lookahead_env
+// in production; burst_lookahead tests construct it directly.
+struct burst_lookahead_env {
+    bool holds_armed        = false;  // any one-node / delta-tower hold armed
+    bool real_device        = false;  // launcher is a real device
+    bool fd_ok              = false;  // launcher has a device fd
+    bool mme_in_pass_ready  = false;  // the MME claim will flush before its launches
+    bool moe_batch_active   = false;  // a host-grouped MoE op owns the pass
+};
+
+// h1452: the production environment for the tail-merge lookahead.
+burst_lookahead_env gaudi_burst_lookahead_env(ggml::gaudi::launcher & l);
+
+// h1452: classify one graph node for the op-count cut's tail-merge lookahead.
+// Conservative: a node is plain_one only when its dispatch certainly issues
+// exactly one launch and arms no hold; it is boundary only when it certainly
+// flushes the open pass before its own launches (the merged MME seam claim).
+burst_node_kind gaudi_burst_node_kind(const struct ggml_tensor * node, const burst_lookahead_env & env);
+
+// h1452: the lookahead from node i over the graph's node list (no allocation;
+// returns an uncertain count for graphs above kOpCutSmallGraphMax, where the
+// decode op-count cut never fires).
+burst_lookahead gaudi_cut_tail_lookahead(const struct ggml_tensor * const * nodes, int n_nodes, int i,
+                                         const burst_lookahead_env & env);
 }  // namespace ggml::gaudi
 
 // h1392: the Q4_0 multi-token KxN on-the-fly strip claim (GGML_GAUDI_Q4_KXN,

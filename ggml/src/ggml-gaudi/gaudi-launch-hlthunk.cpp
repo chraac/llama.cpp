@@ -402,6 +402,25 @@ class hlthunk_launcher final : public launcher {
         if (const char * v = ggml::gaudi::knob_getenv("GGML_GAUDI_BATCH"); v != nullptr && v[0] != '\0') {
             batch_ = strcmp(v, "0") != 0;
         }
+        // h1358/h1385: the decode-only op-count cut (GGML_GAUDI_BATCH_CUT_OPS).
+        // Read once, here, in the constructor; the per-launch test reads the
+        // member and no environment. Default ON since h1385 at 7; exactly "0"
+        // opts out (batch_cut_ops_ = 0); an explicit value in 1..batch_max_ops
+        // overrides the threshold; unset, empty or any other value keeps 7.
+        if (const char * v = ggml::gaudi::knob_getenv("GGML_GAUDI_BATCH_CUT_OPS"); v != nullptr && v[0] != '\0') {
+            if (v[0] == '0' && v[1] == '\0') {
+                batch_cut_ops_ = 0;
+            } else {
+                const unsigned long n = strtoul(v, nullptr, 0);
+                if (n >= 1 && n <= batch_max_ops) {
+                    batch_cut_ops_ = (uint32_t) n;
+                }
+            }
+        }
+        // h1452: the op-count cut's tail merge (GGML_GAUDI_BATCH_CUT_TAIL_MERGE,
+        // default ON, exactly "0" off). Constructor-read through backend_knobs;
+        // the per-launch path reads the member and no environment.
+        batch_cut_tail_merge_ = ggml::gaudi::backend_knobs::instance().batch_cut_tail_merge();
         // h1312: fold each partition's wait chunk into its op chunk, so a pass
         // submits one CB per partition instead of two. Default ON (2026-12-06);
         // with the knob unset or empty the chunk list is the merged one, and
@@ -1214,6 +1233,21 @@ class hlthunk_launcher final : public launcher {
         // the device is idle. Reset costs one cold pass; the resident CBs are
         // rebuilt as they recur, which is exactly the pre-S13-B behaviour.
         const bool arena_full = batch_ && img_arena_ && arena_used_ + arena_op_bytes(parts) > arena_bytes_;
+        // h1452: consume the graph loop's tail-merge lookahead for this launch.
+        // The hint counts the launches from the current node through the burst
+        // end; clearing it here makes a second launch of the same node
+        // uncertain, so only a plain one-launch node can merge its tail.
+        const uint32_t tail_left    = cut_tail_launches_;
+        const bool     tail_certain = cut_tail_certain_;
+        cut_tail_launches_          = 0;
+        cut_tail_certain_           = false;
+        const bool cut_would_fire   = op_cut_fires(batch_, batch_cut_ops_ != 0, moe_batch_, d.n_tok, batch_ops_,
+                                                   batch_cut_ops_, decode_small_graph(), cut_exempt_graph_,
+                                                   cut_tail_merged_);
+        if (cut_would_fire && cut_tail_merge_skip(batch_cut_tail_merge_, false, tail_left, tail_certain)) {
+            cut_tail_merged_ = true;
+        }
+        const bool op_cut = cut_would_fire && !cut_tail_merged_;
         if (batch_ &&
             (batch_ops_ >= batch_max_ops ||
              batch_chunks_.size() >= (moe_batch_ ? 448u : batch_max_chunks_) ||
@@ -1229,8 +1263,11 @@ class hlthunk_launcher final : public launcher {
              // large one both keep their pass uncut.
              // h1410: a batched MoE op owns its pass sizing (explicit chunk-
              // boundary flushes), so the decode op-count cut must not split it.
-             (batch_cut_ops_ != 0 && !moe_batch_ && d.n_tok == 1 && batch_ops_ >= batch_cut_ops_ &&
-              decode_small_graph())) &&
+             // h1452: a graph with a merged route-C MoE op is exempt
+             // (cut_exempt_graph_, reset at graph_begin() and set by the merged
+             // dispatch), and a decided tail merge keeps the cut off for the
+             // rest of the burst (op_cut, op_cut_fires + cut_tail_merge_skip).
+             op_cut) &&
             batch_flush() != 0) {
             return -1;  // soft cap: flushing mid-graph is still correct
         }
@@ -2833,6 +2870,25 @@ class hlthunk_launcher final : public launcher {
         }
         return arena_reset() ? 0 : -1;
     }
+    // h1452: route C's lazy reservation (GGML_GAUDI_MOE_SLOT_MERGE). The plan
+    // helper decides: fits -> no-op (the open pass survives); short with an
+    // open pass -> flush it first, then reset; short with no open pass -> reset
+    // only. With the merge OFF the caller has already flushed, so batch_ops_
+    // is 0 and this makes the same reset decision as ensure_batch_arena().
+    int ensure_batch_arena_lazy(uint64_t bytes) override {
+        if (!batch_ || !img_arena_ || bytes == 0) {
+            return 0;
+        }
+        const arena_reserve_action plan =
+            arena_reserve_plan((uint64_t) arena_used_, (uint64_t) arena_bytes_, bytes, batch_ops_ != 0);
+        if (plan == arena_reserve_action::none) {
+            return 0;
+        }
+        if (plan == arena_reserve_action::flush_reset && batch_flush() != 0) {
+            return -1;
+        }
+        return arena_reset() ? 0 : -1;
+    }
 
     // h1337 Item 1: the merged-program transport for the claim's MME dispatch.
     // `mme_in_pass_ready` is the cheap eligibility probe the claim asks BEFORE
@@ -3228,11 +3284,33 @@ class hlthunk_launcher final : public launcher {
     // which keeps the shipped constant.
     void graph_begin(int32_t n_nodes) override {
         graph_nodes_ = n_nodes > 0 ? (uint32_t) n_nodes : 0;
+        // h1452: the op-count cut's graph/lookahead state starts clean for
+        // every graph: a merged route-C MoE op sets the exemption during the
+        // graph's build, and the lookahead hint / burst skip are per graph.
+        cut_exempt_graph_    = false;
+        cut_tail_launches_   = 0;
+        cut_tail_certain_    = false;
+        cut_tail_merged_     = false;
         // h955: the copy bytes paid since the previous graph's entry, i.e. the
         // copies in the gap the previous graph opened (the 6.0 ms/token of h902).
         // Silent unless a copy ran and GGML_GAUDI_LAUNCH_TIMING is on.
         timing::get().dump_copy_delta("gap");
     }
+
+    // h1452: the op-count cut's tail-merge lookahead (see gaudi-launch.h). The
+    // graph loop sets the hint before each node's dispatch; launch() consumes
+    // it. cut_tail_lookahead_wanted() gates the loop's scan: it is false when
+    // the tail-merge knob is off, the cut is disabled (0), or batch mode is
+    // off, so the shipped path pays nothing.
+    void set_cut_tail_lookahead(uint32_t launches_left, bool certain) override {
+        cut_tail_launches_ = launches_left;
+        cut_tail_certain_  = certain;
+    }
+    bool cut_tail_lookahead_wanted() const override {
+        return batch_ && batch_cut_tail_merge_ && batch_cut_ops_ != 0 && !cut_exempt_graph_;
+    }
+    void exempt_graph_from_op_cut() override { cut_exempt_graph_ = true; }
+    bool cut_exempt_graph() const override { return cut_exempt_graph_; }
 
     // h1188: re-issue one recorded GGML_OP_FILL. The build wrote it through the
     // buffer interface (memset_tensor / set_tensor), so reproduce THAT byte
@@ -4471,6 +4549,19 @@ class hlthunk_launcher final : public launcher {
     // graph (decode_small_graph(); see the cut site).
     static constexpr uint32_t batch_cut_ops_default      = 7;
     uint32_t                  batch_cut_ops_             = batch_cut_ops_default;
+    // h1452: GGML_GAUDI_BATCH_CUT_TAIL_MERGE (default ON, "0" off), copied from
+    // backend_knobs in the constructor. With it ON the op-count cut is skipped
+    // when the burst has at most two launches left (cut_tail_merge_skip).
+    bool                      batch_cut_tail_merge_       = true;
+    // h1452: the op-count cut's per-graph exemption, reset at graph_begin() and
+    // set by a merged route-C MoE dispatch (exempt_graph_from_op_cut()).
+    bool                      cut_exempt_graph_           = false;
+    // h1452: the graph loop's per-node tail-merge lookahead (consumed by the
+    // next launch()) and the burst's one-time skip decision (cleared at a pass
+    // flush and at graph_begin()).
+    uint32_t                  cut_tail_launches_          = 0;
+    bool                      cut_tail_certain_           = false;
+    bool                      cut_tail_merged_            = false;
     // per-op scratch slices (see scratch()); 32 covers a whole layer's GEMVs
     static constexpr uint64_t batch_scratch_slices     = 32;
     static constexpr uint32_t batch_max_slots          = 24;
@@ -5594,21 +5685,10 @@ class hlthunk_launcher final : public launcher {
                 batch_max_chunks_ = (uint32_t) n;
             }
         }
-        // h1358/h1385: the decode-only op-count cut. Read once, here, in the
-        // constructor; the per-launch test reads the member and no
-        // environment. Default ON since h1385 at 7; exactly "0" opts out
-        // (batch_cut_ops_ = 0); an explicit value in 1..batch_max_ops
-        // overrides the threshold; unset, empty or any other value keeps 7.
-        if (const char * v = ggml::gaudi::knob_getenv("GGML_GAUDI_BATCH_CUT_OPS"); v != nullptr && v[0] != '\0') {
-            if (v[0] == '0' && v[1] == '\0') {
-                batch_cut_ops_ = 0;
-            } else {
-                const unsigned long n = strtoul(v, nullptr, 0);
-                if (n >= 1 && n <= batch_max_ops) {
-                    batch_cut_ops_ = (uint32_t) n;
-                }
-            }
-        }
+        // h1358/h1385: the decode-only op-count cut is read once in the
+        // launcher constructor (GGML_GAUDI_BATCH_CUT_OPS), as is the h1452 tail
+        // merge knob; nothing on the per-pass or per-launch path reads the
+        // environment (see the ctor).
         // S13-B: no ring. Words are indexed by (op in pass, partition) and the
         // pass sequence is the "done" value, so a word left at `seq - 1` by an
         // earlier pass cannot satisfy this pass's wait — the same words are
@@ -8600,6 +8680,12 @@ class hlthunk_launcher final : public launcher {
     // one CS for the whole pass, then one wait; the ring slot is zeroed for
     // reuse after the wait, when the device is idle
     int batch_flush() {
+        // h1452: a pass boundary ends the burst's tail-merge suppression and
+        // drops any unconsumed lookahead hint; the graph-scoped exemption is
+        // deliberately NOT reset here (a merged MoE graph may span passes).
+        cut_tail_merged_   = false;
+        cut_tail_launches_ = 0;
+        cut_tail_certain_  = false;
         // L10: consume an armed store before anything can fail, so a refused
         // flush never leaves a plan armed for a later graph. The store itself is
         // decided at the end, and only for a flush that succeeded.

@@ -95,11 +95,25 @@ struct recording_launcher : ggml::gaudi::launcher {
     int  drain_calls   = 0;
     int  flush_calls   = 0;
     int  scratch_calls = 0;
+    int  ensure_calls  = 0;
+    int  lazy_calls    = 0;
+    int  ensure_rc     = 0;
+    int  lazy_rc       = 0;
+    int  exempt_calls  = 0;
     int  fd            = 7;
     bool real          = true;
+    // h1452: route-C dispatch bookkeeping. `events` records the pass/arena
+    // calls in order ("flush", "ensure", "lazy", "launch") and `kernels` the
+    // launched kernel names.
+    uint64_t                 arena_op_bytes = 0;
+    std::vector<std::string> events;
+    std::vector<std::string> kernels;
+    void exempt_graph_from_op_cut() override { exempt_calls++; }
 
-    int launch(const ggml::gaudi::gaudi_launch_desc &) override {
+    int launch(const ggml::gaudi::gaudi_launch_desc & d) override {
         launch_calls++;
+        events.emplace_back("launch");
+        kernels.emplace_back(d.kernel_name != nullptr ? d.kernel_name : "");
         return 0;
     }
     int synchronize() override {
@@ -112,6 +126,7 @@ struct recording_launcher : ggml::gaudi::launcher {
     }
     int flush_pass() override {
         flush_calls++;
+        events.emplace_back("flush");
         return 0;
     }
     int device_fd() const override { return fd; }
@@ -122,11 +137,23 @@ struct recording_launcher : ggml::gaudi::launcher {
     }
     uint64_t scratch_slot(uint32_t, size_t) override {
         scratch_calls++;
-        return 0;
+        // route C requires nonzero scratch slots; distinct VAs per handout.
+        return 0x900000ull + (uint64_t) scratch_calls * 0x1000ull;
+    }
+    uint64_t batch_arena_op_bytes(uint32_t) const override { return arena_op_bytes; }
+    int ensure_batch_arena(uint64_t) override {
+        ensure_calls++;
+        events.emplace_back("ensure");
+        return ensure_rc;
+    }
+    int ensure_batch_arena_lazy(uint64_t) override {
+        lazy_calls++;
+        events.emplace_back("lazy");
+        return lazy_rc;
     }
     bool quiet() const {
         return launch_calls == 0 && sync_calls == 0 && drain_calls == 0 && flush_calls == 0 &&
-               scratch_calls == 0;
+               scratch_calls == 0 && ensure_calls == 0 && lazy_calls == 0;
     }
 };
 
@@ -213,6 +240,63 @@ struct f8_node {
     }
     f8_node(const f8_node &)            = delete;
     f8_node & operator=(const f8_node &) = delete;
+};
+
+// h1452: a qualifying route-C MUL_MAT_ID node (the gate/up shape by default:
+// K = 2048, N = 512, b_rows = 1, n_used = 8, n_as = 256) whose F8_E4M3 weight
+// carries the MME expert plane and its row_mult vector — the same metadata the
+// slot predicate (gaudi-moe-slot-gate.h) reads. The data pointers are synthetic
+// device addresses; the recording launcher never dereferences them.
+struct slot_node {
+    ggml_context *                  ctx = nullptr;
+    ggml_tensor *                   w   = nullptr;
+    ggml_tensor *                   b   = nullptr;
+    ggml_tensor *                   ids = nullptr;
+    ggml_tensor *                   sa  = nullptr;
+    ggml_tensor *                   dst = nullptr;
+    ggml::gaudi::gaudi_tensor_extra ex{};
+
+    slot_node(int64_t k = 2048, int64_t n = 512, int64_t b_rows = 1, int64_t n_as = 256, int64_t n_used = 8) {
+        ggml_init_params ip = {
+            /*.mem_size =*/ ggml_tensor_overhead() * 24 + ggml_graph_overhead(),
+            /*.mem_buffer =*/ nullptr,
+            /*.no_alloc =*/ true,
+        };
+        ctx = ggml_init(ip);
+        w   = ggml_new_tensor_3d(ctx, GGML_TYPE_F8_E4M3, k, n, n_as);
+        b   = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, b_rows);
+        ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_used, 1);
+        sa  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n, n_as);
+        dst = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n, n_used);
+        w->data   = (void *) (uintptr_t) 0x100000;
+        b->data   = (void *) (uintptr_t) 0x200000;
+        ids->data = (void *) (uintptr_t) 0x300000;
+        sa->data  = (void *) (uintptr_t) 0x400000;
+        dst->data = (void *) (uintptr_t) 0x500000;
+        ex.has_fp8plane    = true;
+        ex.fp8plane.src    = (uint64_t) (uintptr_t) w->data;
+        ex.fp8plane.allocs = { ggml::gaudi::repack_alloc{ 0, 0x1000, 0, false, nullptr },
+                               ggml::gaudi::repack_alloc{ 0, 0x2000, 0, false, nullptr } };
+        ex.fp8_plane_n     = (uint32_t) n;
+        ex.fp8_plane_k     = (uint32_t) k;
+        ex.fp8_plane_n_as  = (uint32_t) n_as;
+        w->extra           = &ex;
+        dst->op            = GGML_OP_MUL_MAT_ID;
+        for (int i = 0; i < GGML_MAX_SRC; ++i) {
+            dst->src[i] = nullptr;
+        }
+        dst->src[0] = w;
+        dst->src[1] = b;
+        dst->src[2] = ids;
+        dst->src[3] = sa;
+    }
+    ~slot_node() {
+        if (ctx != nullptr) {
+            ggml_free(ctx);
+        }
+    }
+    slot_node(const slot_node &)            = delete;
+    slot_node & operator=(const slot_node &) = delete;
 };
 
 }  // namespace
@@ -894,4 +978,218 @@ TEST(GaudiFp8, TpcPlaneMapping) {
             }
         }
     }
+}
+
+// h1452: route C's pass boundary under GGML_GAUDI_MOE_SLOT_MERGE. OFF (`=0`,
+// the same-binary old arm) is today's path: flush_pass before, the up-front
+// ensure_batch_arena() reservation, three launches, flush_pass after. ON (the
+// default since the h1452 merge-tail lane) skips both flushes, reserves the
+// arena lazily, and exempts the graph from the decode op-count cut. Driven
+// through the production dispatch entry (ggml_gaudi_compute_forward) on the
+// recording launcher, the same harness the FP8 claim tests use.
+TEST(GaudiFp8, H1452SlotMergeFlushAndReserve) {
+    const char * names[] = { "GGML_GAUDI_MOE_SLOT_TPC", "GGML_GAUDI_MOE_SLOT_MERGE",
+                             "GGML_GAUDI_BATCH_CUT_TAIL_MERGE", "GGML_GAUDI_MUL_MAT_ID", "GGML_GAUDI_FP8" };
+    std::string  saved[5];
+    bool         had[5] = {};
+    for (int i = 0; i < 5; ++i) {
+        if (const char * v = std::getenv(names[i])) {
+            had[i]   = true;
+            saved[i] = v;
+        }
+    }
+    auto restore_env = [&] {
+        for (int i = 0; i < 5; ++i) {
+            if (had[i]) {
+                env_writer::setenv(names[i], saved[i].c_str(), 1);
+            } else {
+                env_writer::unsetenv(names[i]);
+            }
+        }
+    };
+    env_writer::setenv("GGML_GAUDI_MOE_SLOT_TPC", "1", 1);
+    env_writer::setenv("GGML_GAUDI_MUL_MAT_ID", "1", 1);
+    env_writer::setenv("GGML_GAUDI_FP8", "1", 1);
+
+    const uint64_t op_bytes = 24ull * 0x2000ull + 8ull * 0x2000ull + (64ull << 10);
+    auto           run      = [&](recording_launcher & l, slot_node & node, bool merge) {
+        env_writer::setenv("GGML_GAUDI_MOE_SLOT_MERGE", merge ? "1" : "0", 1);
+        env_writer::setenv("GGML_GAUDI_BATCH_CUT_TAIL_MERGE", merge ? "1" : "0", 1);
+        ggml::gaudi::gaudi_arena         arena;
+        ggml::gaudi::gaudi_dispatch_state state;
+        state.arena = &arena;
+        l.events.clear();
+        l.kernels.clear();
+        l.exempt_calls = 0;
+        return ggml_gaudi_compute_forward(l, node.dst, state);
+    };
+
+    // OFF: today's path, byte-for-byte: flush, ensure, three launches, flush;
+    // the merged-MoE graph exemption is never set.
+    {
+        slot_node          node;
+        recording_launcher l;
+        l.arena_op_bytes = op_bytes;
+        EXPECT_TRUE(run(l, node, /*merge=*/false));
+        EXPECT_EQ(l.launch_calls, 3);
+        EXPECT_EQ(l.flush_calls, 2);
+        EXPECT_EQ(l.ensure_calls, 1);
+        EXPECT_EQ(l.lazy_calls, 0);
+        EXPECT_EQ(l.exempt_calls, 0) << "no exemption with the merge off";
+        const std::vector<std::string> want = { "flush", "ensure", "launch", "launch", "launch", "flush" };
+        EXPECT_EQ(l.events, want);
+        const std::vector<std::string> kernels = { "ggml_fp8_amax_f32", "ggml_fp8_quant_dyn_f32",
+                                                   "ggml_moe_f8_slot_gemv_kc" };
+        EXPECT_EQ(l.kernels, kernels);
+    }
+    // ON: no flush before or after; the lazy reservation replaces the up-front
+    // one and the merged-MoE graph is exempted from the op-count cut.
+    {
+        slot_node          node;
+        recording_launcher l;
+        l.arena_op_bytes = op_bytes;
+        EXPECT_TRUE(run(l, node, /*merge=*/true));
+        EXPECT_EQ(l.launch_calls, 3);
+        EXPECT_EQ(l.flush_calls, 0);
+        EXPECT_EQ(l.ensure_calls, 0);
+        EXPECT_EQ(l.lazy_calls, 1);
+        EXPECT_EQ(l.exempt_calls, 1) << "the merged dispatch exempts its graph";
+        const std::vector<std::string> want = { "lazy", "launch", "launch", "launch" };
+        EXPECT_EQ(l.events, want);
+    }
+    // A refused lazy reservation fails the op before any launch.
+    {
+        slot_node          node;
+        recording_launcher l;
+        l.arena_op_bytes = op_bytes;
+        l.lazy_rc        = -1;
+        EXPECT_FALSE(run(l, node, /*merge=*/true));
+        EXPECT_EQ(l.launch_calls, 0);
+        EXPECT_EQ(l.lazy_calls, 1);
+        EXPECT_EQ(l.flush_calls, 0);
+    }
+
+    restore_env();
+}
+
+// h1452: the op-count cut's tail-merge lookahead classifier, driven with the
+// F8-shaped sequence: two plain single-launch nodes then a >= 48 MiB seam-claim
+// MUL_MAT (which flushes the pass before its own launches). The two nodes yield
+// a certain count of 2 from the first plain node (skip the cut), and a longer
+// burst yields more than 2 (keep the cut). Disables the in-pass claim readiness
+// or arming a hold makes the count uncertain.
+namespace {
+struct plain_node {
+    ggml_context * ctx = nullptr;
+    ggml_tensor *  t   = nullptr;
+    plain_node(ggml_op op, int64_t n = 8) {
+        ggml_init_params ip = { ggml_tensor_overhead() * 24 + ggml_graph_overhead(), nullptr, true };
+        ctx                 = ggml_init(ip);
+        t                   = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, n);
+        t->op               = op;
+        t->flags |= GGML_TENSOR_FLAG_COMPUTE;
+        t->data = (void *) (uintptr_t) 0x600000;
+    }
+    ~plain_node() {
+        if (ctx != nullptr) {
+            ggml_free(ctx);
+        }
+    }
+    plain_node(const plain_node &)            = delete;
+    plain_node & operator=(const plain_node &) = delete;
+};
+
+struct seam_node {
+    ggml_context * ctx = nullptr;
+    ggml_tensor *  w   = nullptr;
+    ggml_tensor *  x   = nullptr;
+    ggml_tensor *  dst = nullptr;
+    seam_node(uint32_t n = 12288, uint32_t k = 2048) {
+        ggml_init_params ip = { ggml_tensor_overhead() * 24 + ggml_graph_overhead(), nullptr, true };
+        ctx                 = ggml_init(ip);
+        w                   = ggml_new_tensor_2d(ctx, GGML_TYPE_BF16, (int64_t) k, (int64_t) n);
+        x                   = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, (int64_t) k, 1);
+        dst                 = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, (int64_t) n, 1);
+        w->data             = (void *) (uintptr_t) 0x100000;
+        x->data             = (void *) (uintptr_t) 0x200000;
+        dst->data           = (void *) (uintptr_t) 0x300000;
+        w->buffer           = dev_buffer();
+        dst->op             = GGML_OP_MUL_MAT;
+        dst->flags |= GGML_TENSOR_FLAG_COMPUTE;
+        dst->src[0] = w;
+        dst->src[1] = x;
+    }
+    ~seam_node() {
+        if (ctx != nullptr) {
+            ggml_free(ctx);
+        }
+    }
+    seam_node(const seam_node &)            = delete;
+    seam_node & operator=(const seam_node &) = delete;
+};
+}  // namespace
+
+TEST(GaudiFp8, H1452CutTailLookaheadF8Shape) {
+    const char * names[] = { "GGML_GAUDI_MME_MUL_MAT", "GGML_GAUDI_MME_IN_PASS", "GGML_GAUDI_MME_DT",
+                             "GGML_GAUDI_Q4_KXN", "GGML_GAUDI_FP8" };
+    std::string  saved[5];
+    bool         had[5] = {};
+    for (int i = 0; i < 5; ++i) {
+        if (const char * v = std::getenv(names[i])) {
+            had[i]   = true;
+            saved[i] = v;
+        }
+    }
+    auto restore_env = [&] {
+        for (int i = 0; i < 5; ++i) {
+            if (had[i]) {
+                env_writer::setenv(names[i], saved[i].c_str(), 1);
+            } else {
+                env_writer::unsetenv(names[i]);
+            }
+        }
+    };
+    env_writer::setenv("GGML_GAUDI_MME_MUL_MAT", "1", 1);
+    env_writer::setenv("GGML_GAUDI_MME_IN_PASS", "1", 1);
+    env_writer::unsetenv("GGML_GAUDI_MME_DT");
+    env_writer::unsetenv("GGML_GAUDI_Q4_KXN");
+    env_writer::unsetenv("GGML_GAUDI_FP8");
+
+    plain_node a0(GGML_OP_ADD), a1(GGML_OP_ADD), a2(GGML_OP_ADD), a3(GGML_OP_GET_ROWS);
+    seam_node  seam(12288, 2048);
+
+    ggml::gaudi::burst_lookahead_env env;
+    env.holds_armed       = false;
+    env.real_device       = true;
+    env.fd_ok             = true;
+    env.mme_in_pass_ready = true;
+    env.moe_batch_active  = false;
+
+    EXPECT_EQ(ggml::gaudi::gaudi_burst_node_kind(a0.t, env), ggml::gaudi::burst_node_kind::plain_one);
+    EXPECT_EQ(ggml::gaudi::gaudi_burst_node_kind(seam.dst, env), ggml::gaudi::burst_node_kind::boundary);
+
+    const ggml_tensor * f8[] = { a0.t, a1.t, seam.dst };
+    auto                r    = ggml::gaudi::gaudi_cut_tail_lookahead(f8, 3, 0, env);
+    EXPECT_EQ(r.launches_left, 2u) << "two plain launches then a seam-claim node yields 2";
+    EXPECT_TRUE(r.certain);
+    EXPECT_TRUE(ggml::gaudi::cut_tail_merge_skip(true, false, r.launches_left, r.certain)) << "<= 2 -> skip the cut";
+    r = ggml::gaudi::gaudi_cut_tail_lookahead(f8, 3, 1, env);
+    EXPECT_EQ(r.launches_left, 1u);
+    EXPECT_TRUE(r.certain);
+
+    const ggml_tensor * longer[] = { a0.t, a1.t, a2.t, a3.t, seam.dst };
+    r = ggml::gaudi::gaudi_cut_tail_lookahead(longer, 5, 0, env);
+    EXPECT_EQ(r.launches_left, 4u) << "a longer burst yields more";
+    EXPECT_TRUE(r.certain);
+    EXPECT_FALSE(ggml::gaudi::cut_tail_merge_skip(true, false, r.launches_left, r.certain)) << "> 2 -> keep the cut";
+
+    env.mme_in_pass_ready = false;
+    r = ggml::gaudi::gaudi_cut_tail_lookahead(f8, 3, 0, env);
+    EXPECT_FALSE(r.certain) << "without the in-pass claim the seam node is not a boundary";
+    env.mme_in_pass_ready = true;
+    env.holds_armed       = true;
+    r = ggml::gaudi::gaudi_cut_tail_lookahead(f8, 3, 0, env);
+    EXPECT_FALSE(r.certain) << "an armed hold makes the lookahead uncertain";
+
+    restore_env();
 }

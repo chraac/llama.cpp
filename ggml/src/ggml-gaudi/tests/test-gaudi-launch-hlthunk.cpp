@@ -288,6 +288,109 @@ TEST(GaudiLaunchBuild, BatchArenaReservationDefaultsAreInert) {
     EXPECT_EQ(l.batch_arena_op_bytes(24), 0u);
     EXPECT_EQ(l.ensure_batch_arena(0), 0);
     EXPECT_EQ(l.ensure_batch_arena(1ull << 30), 0) << "an absent arena never refuses";
+    EXPECT_EQ(l.ensure_batch_arena_lazy(0), 0);
+    EXPECT_EQ(l.ensure_batch_arena_lazy(1ull << 30), 0) << "an absent arena never refuses the lazy form";
+}
+
+// h1452: the pure decision behind route C's lazy arena reservation. Three
+// cases: the reservation fits (no-op, even with an open pass); it is short
+// with an open pass (flush the pass, then reset); it is short with no open
+// pass (reset only).
+TEST(GaudiLaunchBuild, ArenaReservePlanFitsFlushesOrResets) {
+    const uint64_t cap  = 48ull << 20;
+    const uint64_t need = 3ull * (24ull * 0x2000ull + 8ull * 0x2000ull + (64ull << 10));
+    EXPECT_EQ(arena_reserve_plan(0, cap, need, /*pass_open=*/false), arena_reserve_action::none)
+        << "fits an empty arena";
+    EXPECT_EQ(arena_reserve_plan(0, cap, need, /*pass_open=*/true), arena_reserve_action::none)
+        << "fits with an open pass: the pass survives";
+    EXPECT_EQ(arena_reserve_plan(cap - need, cap, need, /*pass_open=*/true), arena_reserve_action::none)
+        << "exact fit is a no-op";
+    EXPECT_EQ(arena_reserve_plan(cap - need + 1, cap, need, /*pass_open=*/true),
+              arena_reserve_action::flush_reset)
+        << "short with an open pass: flush then reset";
+    EXPECT_EQ(arena_reserve_plan(cap - need + 1, cap, need, /*pass_open=*/false),
+              arena_reserve_action::reset)
+        << "short with no open pass: reset only";
+    EXPECT_EQ(arena_reserve_plan(0, cap, cap + 1, /*pass_open=*/false), arena_reserve_action::reset)
+        << "a need past the whole arena is short";
+    EXPECT_EQ(arena_reserve_plan(cap, cap, 0xFFFFFFFFFFFFFFFFull, /*pass_open=*/true),
+              arena_reserve_action::flush_reset)
+        << "used + need must not wrap into a false fit";
+}
+
+// h1452: the tail-merge decision (true = skip the cut). At most 2 launches left
+// (including the arriving one) with a certain count and the knob on skips the
+// cut; 3 or more, an uncertain count, the knob off, or a skip already taken in
+// this burst keeps the cut.
+TEST(GaudiLaunchBuild, CutTailMergeDecision) {
+    EXPECT_TRUE(cut_tail_merge_skip(/*knob_on=*/true, /*tail_already_merged=*/false, /*left=*/1, /*certain=*/true))
+        << "1 launch left -> skip the cut";
+    EXPECT_TRUE(cut_tail_merge_skip(true, false, 2, true)) << "2 launches left -> skip the cut";
+    EXPECT_FALSE(cut_tail_merge_skip(true, false, 3, true)) << "3 launches left -> keep the cut";
+    EXPECT_FALSE(cut_tail_merge_skip(true, false, 9, true));
+    EXPECT_FALSE(cut_tail_merge_skip(true, false, 2, false)) << "uncertain keeps the cut";
+    EXPECT_FALSE(cut_tail_merge_skip(true, false, 1, false));
+    EXPECT_FALSE(cut_tail_merge_skip(false, false, 2, true)) << "knob off keeps the cut";
+    EXPECT_FALSE(cut_tail_merge_skip(true, true, 2, true)) << "decision taken at most once per burst";
+    EXPECT_FALSE(cut_tail_merge_skip(true, false, 0, true)) << "zero is not a tail";
+}
+
+// h1452: the pure burst lookahead. The F8-shaped case (two plain launches then a
+// seam-claim boundary) yields 2 from the first plain node and 1 from the
+// second; a longer burst yields more; an unknown node makes it uncertain; skip
+// nodes cost nothing; the graph end closes the burst.
+TEST(GaudiLaunchBuild, BurstLaunchLookaheadTwoPlainThenSeamClaim) {
+    using k = burst_node_kind;
+    const k f8[] = { k::plain_one, k::plain_one, k::boundary };
+    auto    a    = burst_launch_lookahead(f8, 3, 0);
+    EXPECT_EQ(a.launches_left, 2u);
+    EXPECT_TRUE(a.certain);
+    a = burst_launch_lookahead(f8, 3, 1);
+    EXPECT_EQ(a.launches_left, 1u);
+    EXPECT_TRUE(a.certain);
+    a = burst_launch_lookahead(f8, 3, 2);
+    EXPECT_EQ(a.launches_left, 0u);
+    EXPECT_FALSE(a.certain) << "a boundary is not a countable launch here";
+
+    const k longer[] = { k::plain_one, k::plain_one, k::plain_one, k::plain_one, k::boundary };
+    a = burst_launch_lookahead(longer, 5, 0);
+    EXPECT_EQ(a.launches_left, 4u) << "a longer burst yields more than 2";
+    EXPECT_TRUE(a.certain);
+
+    const k unk[] = { k::plain_one, k::plain_one, k::unknown };
+    a = burst_launch_lookahead(unk, 3, 0);
+    EXPECT_FALSE(a.certain) << "an unknown future node makes the count uncertain";
+    a = burst_launch_lookahead(unk, 3, 0);
+    EXPECT_FALSE(cut_tail_merge_skip(true, false, a.launches_left, a.certain)) << "uncertain -> keep cut";
+
+    const k skips[] = { k::plain_one, k::skip, k::plain_one, k::boundary };
+    a = burst_launch_lookahead(skips, 4, 0);
+    EXPECT_EQ(a.launches_left, 2u);
+    EXPECT_TRUE(a.certain);
+
+    const k to_end[] = { k::plain_one, k::plain_one };
+    a = burst_launch_lookahead(to_end, 2, 0);
+    EXPECT_EQ(a.launches_left, 2u);
+    EXPECT_TRUE(a.certain);
+
+    a = burst_launch_lookahead(unk, 3, 2);
+    EXPECT_FALSE(a.certain) << "an unknown current node is not a countable tail";
+}
+
+// h1452: the op-count cut condition: the old clause plus the merged-MoE graph
+// exemption and the burst's tail-merge suppression.
+TEST(GaudiLaunchBuild, OpCutFiresHonoursExemptionAndTailMerge) {
+    EXPECT_TRUE(op_cut_fires(true, true, false, 1, 7, 7, true, /*exempt=*/false, /*tail_merged=*/false));
+    EXPECT_FALSE(op_cut_fires(true, true, false, 1, 7, 7, true, /*exempt=*/true, /*tail_merged=*/false))
+        << "a merged-MoE graph is exempt from the op-count cut";
+    EXPECT_FALSE(op_cut_fires(true, true, false, 1, 7, 7, true, /*exempt=*/false, /*tail_merged=*/true))
+        << "a merged tail keeps the cut off for the rest of the burst";
+    EXPECT_FALSE(op_cut_fires(true, true, false, 1, 6, 7, true, false, false)) << "below the cut";
+    EXPECT_FALSE(op_cut_fires(false, true, false, 1, 7, 7, true, false, false)) << "batch off";
+    EXPECT_FALSE(op_cut_fires(true, false, false, 1, 7, 7, true, false, false)) << "cut disabled";
+    EXPECT_FALSE(op_cut_fires(true, true, true, 1, 7, 7, true, false, false)) << "batched MoE op owns its pass";
+    EXPECT_FALSE(op_cut_fires(true, true, false, 2, 7, 7, true, false, false)) << "prefill";
+    EXPECT_FALSE(op_cut_fires(true, true, false, 1, 7, 7, false, false, false)) << "large graph";
 }
 
 // The kernel .text upload is the one LIN_DMA a launch path is not allowed to
@@ -2679,6 +2782,41 @@ TEST_F(HlthunkLauncherTest, BatchArenaReservationBytesMatchTheAutoFlushGuard) {
         EXPECT_EQ(l->ensure_batch_arena(1ull << 30), 0) << "no image arena = never refuses";
     }
     env_writer::unsetenv("GGML_GAUDI_IMG_ARENA");
+    env_writer::setenv("GGML_GAUDI_BATCH", "0", 1);
+}
+
+// h1452: the merged-MoE graph exemption flag's life cycle on the real launcher:
+// reset at graph_begin(), set by exempt_graph_from_op_cut() (the merged route-C
+// dispatch), and the tail-merge lookahead is requested only when the cut is
+// enabled and the constructor-read tail knob is ON.
+TEST_F(HlthunkLauncherTest, CutExemptFlagLifecycleAndTailKnob) {
+    env_writer::setenv("GGML_GAUDI_BATCH", "1", 1);
+    env_writer::unsetenv("GGML_GAUDI_BATCH_CUT_OPS");
+    env_writer::unsetenv("GGML_GAUDI_BATCH_CUT_TAIL_MERGE");
+    {
+        std::unique_ptr<launcher> l{ create_launcher(launch_mode::HLTHUNK) };
+        ASSERT_NE(l, nullptr);
+        EXPECT_FALSE(l->cut_exempt_graph());
+        EXPECT_TRUE(l->cut_tail_lookahead_wanted()) << "batch + cut 7 + tail merge default ON";
+        l->exempt_graph_from_op_cut();
+        EXPECT_TRUE(l->cut_exempt_graph()) << "set by the merged route-C dispatch hook";
+        l->graph_begin(4);
+        EXPECT_FALSE(l->cut_exempt_graph()) << "graph_begin resets the exemption";
+    }
+    env_writer::setenv("GGML_GAUDI_BATCH_CUT_TAIL_MERGE", "0", 1);
+    {
+        std::unique_ptr<launcher> l{ create_launcher(launch_mode::HLTHUNK) };
+        ASSERT_NE(l, nullptr);
+        EXPECT_FALSE(l->cut_tail_lookahead_wanted()) << "GGML_GAUDI_BATCH_CUT_TAIL_MERGE=0";
+    }
+    env_writer::unsetenv("GGML_GAUDI_BATCH_CUT_TAIL_MERGE");
+    env_writer::setenv("GGML_GAUDI_BATCH_CUT_OPS", "0", 1);
+    {
+        std::unique_ptr<launcher> l{ create_launcher(launch_mode::HLTHUNK) };
+        ASSERT_NE(l, nullptr);
+        EXPECT_FALSE(l->cut_tail_lookahead_wanted()) << "cut disabled";
+    }
+    env_writer::unsetenv("GGML_GAUDI_BATCH_CUT_OPS");
     env_writer::setenv("GGML_GAUDI_BATCH", "0", 1);
 }
 

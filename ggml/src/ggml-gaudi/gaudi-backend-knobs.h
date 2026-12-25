@@ -306,6 +306,27 @@ class backend_knobs {
     // gaudi-moe-slot-gate.h, never the environment.
     bool moe_slot_tpc() const { return moe_slot_tpc_; }
 
+    // h1452: GGML_GAUDI_MOE_SLOT_MERGE — let a route-C MoE op join the
+    // surrounding pass instead of flushing the pass before and after itself.
+    // Default ON (not_zero form, h1452 lane): unset, empty and any value but
+    // exactly "0" are ON; the literal "0" is the same-binary OFF arm and keeps
+    // the entry/exit flush_pass() pair and up-front ensure_batch_arena()
+    // reservation. ON skips both flushes and reserves the arena lazily (fits ->
+    // no-op; short -> flush the open pass and reset). The merge relies on the
+    // launcher's range dependencies, i.e. GGML_GAUDI_BATCH_WAR ON (the default),
+    // for the shared scratch slots. Read once here; the dispatch never reads the
+    // environment.
+    bool moe_slot_merge() const { return moe_slot_merge_; }
+
+    // h1452: GGML_GAUDI_BATCH_CUT_TAIL_MERGE — when the decode op-count cut is
+    // about to fire and the burst has at most 2 launches left (including the
+    // arriving one), skip the cut and let the tail join the previous pass.
+    // Default ON (not_zero form): unset, empty and any value but exactly "0" are
+    // ON; exactly "0" is the same-binary OFF arm (today's cut, byte for byte).
+    // Read once here; the launcher copies it at construction and neither the
+    // pass nor the launch path reads the environment.
+    bool batch_cut_tail_merge() const { return batch_cut_tail_merge_; }
+
     // Test-only: re-read every value from the environment. No production
     // caller invokes it.
     void reset() { load(); }
@@ -417,6 +438,10 @@ class backend_knobs {
         claim_scale_decode_ = not_zero("GGML_GAUDI_CLAIM_SCALE_DECODE");
         // h1450 route C: default ON, "0" off (see the getter).
         moe_slot_tpc_       = not_zero("GGML_GAUDI_MOE_SLOT_TPC");
+        // h1452: default ON, "0" off (see the getter).
+        moe_slot_merge_     = not_zero("GGML_GAUDI_MOE_SLOT_MERGE");
+        // h1452: default ON, "0" off (see the getter).
+        batch_cut_tail_merge_ = not_zero("GGML_GAUDI_BATCH_CUT_TAIL_MERGE");
     }
 
     // set and non-empty (compose forwards an unset knob as "")
@@ -506,6 +531,8 @@ class backend_knobs {
     bool        sigmoid_exact_    = true;
     bool        claim_scale_decode_ = true;
     bool        moe_slot_tpc_     = true;
+    bool        moe_slot_merge_   = true;
+    bool        batch_cut_tail_merge_ = true;
 };
 
 // h1377: the wait-loop timeout clock throttle interval. A power of two keeps

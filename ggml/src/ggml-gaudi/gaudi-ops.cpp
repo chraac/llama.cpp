@@ -4074,6 +4074,152 @@ static bool mme_mul_mat_claim(ggml::gaudi::launcher & l,
     return true;
 }
 
+// ---------------------------------------------------------------------------
+// h1452: the decode op-count cut's tail-merge lookahead (GGML_GAUDI_BATCH_CUT_TAIL_MERGE).
+//
+// The launcher decides the cut per launch; it cannot see how many launches
+// remain in the burst (the launches between forced pass boundaries). The graph
+// loop sees the node list and supplies the count through the launcher's
+// set_cut_tail_lookahead(). The classifier below is deliberately conservative:
+//   * plain_one: ops whose dispatch issues exactly one launch and arms no hold
+//     (holds are checked at the lookahead entry and by each op's conditions);
+//   * boundary: the merged MME seam claim, whose dispatch calls flush_pass()
+//     before its own cast launch (mirrors mme_mul_mat_claim's early guards);
+//   * unknown: everything else (multi-launch MUL_MATs, MUL_MAT_ID, RMS_NORM,
+//     the GDN tower's q/k SCALE, ...), which keeps the cut.
+// No allocation and no environment read (knobs are constructor-read).
+// ---------------------------------------------------------------------------
+namespace ggml::gaudi {
+
+namespace {
+
+bool burst_plain_single_launch(const ggml_tensor * dst) {
+    if (dst == nullptr) {
+        return false;
+    }
+    switch (dst->op) {
+        case GGML_OP_ADD:
+        case GGML_OP_MUL:
+        case GGML_OP_GET_ROWS:
+        case GGML_OP_CONT:
+        case GGML_OP_CPY:
+        case GGML_OP_UNARY:
+        case GGML_OP_GLU:
+            return true;
+        case GGML_OP_SCALE:
+            // The GDN tower's q_conv / k_conv SCALE arms the block hold and
+            // issues no launch here (gdn_blk_try_hold); every other SCALE is
+            // one desc_scale launch when no hold is armed.
+            if (gdn_block_on() && dst->name[0] != '\0' &&
+                (strstr(dst->name, "q_conv") != nullptr || strstr(dst->name, "k_conv") != nullptr)) {
+                return false;
+            }
+            return true;
+        default:
+            return false;
+    }
+}
+
+// True iff mme_mul_mat_claim will reach its pre-flush (merged && !moe_batched)
+// for this node. Mirrors the early guards of mme_mul_mat_claim above; any
+// mismatch (refusal, a preceding claim, an explicit seam dtype) returns false
+// so the node is classified unknown, never a boundary.
+bool mme_seam_will_preflush(const ggml_tensor * dst, const burst_lookahead_env & env) {
+    if (dst == nullptr || dst->op != GGML_OP_MUL_MAT) {
+        return false;
+    }
+    const ops_knobs & ok = ops_knobs::instance();
+    if (!ok.mme_mul_mat() || !env.real_device || !env.fd_ok || env.moe_batch_active) {
+        return false;
+    }
+    const ggml_tensor * w = dst->src[0];
+    const ggml_tensor * x = dst->src[1];
+    if (w == nullptr || x == nullptr) {
+        return false;
+    }
+    const uint32_t n     = (uint32_t) w->ne[1];
+    const uint32_t k     = (uint32_t) w->ne[0];
+    const uint32_t n_tok = (uint32_t) x->ne[1];
+    if (n == 0 || k == 0 || n_tok == 0) {
+        return false;
+    }
+    // Only the f16/bf16 seam reaches this claim: Q4_0 / F8 weights can be taken
+    // by the kxn-strip / fp8 claims first, so they stay unknown.
+    if (w->type != GGML_TYPE_F16 && w->type != GGML_TYPE_BF16) {
+        return false;
+    }
+    const bool dt_bf16 = ggml::gaudi::mme_seam_is_bf16(mme_seam_dt(), w->type);
+    if ((w->type == GGML_TYPE_BF16) != dt_bf16) {
+        return false;
+    }
+    if (dst->type != GGML_TYPE_F32 || !ggml_is_contiguous(dst)) {
+        return false;
+    }
+    if (x->type != GGML_TYPE_F32 || !ggml_is_contiguous(x) || !ggml_is_contiguous(w)) {
+        return false;
+    }
+    if (!mme::mme_weight_worth_it(n, k, n_tok)) {
+        return false;
+    }
+    if (!mme::fits_one_activation({ n_tok, n, k },
+                                  dt_bf16 ? mme::desc_dtype::bf16 : mme::desc_dtype::fp16,
+                                  /*w_transposed=*/true)) {
+        return false;
+    }
+    if (w->buffer == nullptr || ggml_backend_buffer_is_host(w->buffer)) {
+        return false;
+    }
+    if (!ok.mme_in_pass() || !env.mme_in_pass_ready) {
+        return false;
+    }
+    // The activation scratch allocation sits between these guards and the
+    // pre-flush; a refusal there fails the op before any launch, so the cut is
+    // moot. Everything else that could refuse does so before the flush.
+    return true;
+}
+
+}  // namespace
+
+burst_lookahead_env gaudi_burst_lookahead_env(ggml::gaudi::launcher & l) {
+    burst_lookahead_env env;
+    env.holds_armed       = gaudi_holds_armed();
+    env.real_device       = l.real_device();
+    env.fd_ok             = l.device_fd() >= 0;
+    env.mme_in_pass_ready = gaudi_launcher_mme_in_pass_ready(l);
+    env.moe_batch_active  = gaudi_launcher_moe_batch_active(l);
+    return env;
+}
+
+burst_node_kind gaudi_burst_node_kind(const ggml_tensor * node, const burst_lookahead_env & env) {
+    if (node == nullptr || gaudi_graph_node_skipped(node)) {
+        return burst_node_kind::skip;
+    }
+    if (env.holds_armed) {
+        return burst_node_kind::unknown;
+    }
+    if (node->op == GGML_OP_MUL_MAT) {
+        return mme_seam_will_preflush(node, env) ? burst_node_kind::boundary : burst_node_kind::unknown;
+    }
+    return burst_plain_single_launch(node) ? burst_node_kind::plain_one : burst_node_kind::unknown;
+}
+
+burst_lookahead gaudi_cut_tail_lookahead(const ggml_tensor * const * nodes, int n_nodes, int i,
+                                         const burst_lookahead_env & env) {
+    if (nodes == nullptr || n_nodes <= 0 || (uint32_t) n_nodes > kOpCutSmallGraphMax || i < 0 || i >= n_nodes) {
+        return {};
+    }
+    if (env.holds_armed) {
+        return {};
+    }
+    burst_node_kind kinds[kOpCutSmallGraphMax];
+    for (int k = 0; k < n_nodes; ++k) {
+        kinds[k] = gaudi_burst_node_kind(nodes[k], env);
+    }
+    return burst_launch_lookahead(kinds, n_nodes, i);
+}
+
+}  // namespace ggml::gaudi
+
 // h1392: read the decode blk128 weight planes already materialised on the
 // tensor — the same q/d pair the decode GEMV reads, built by the load hook's
 // TPC copy builder (f16_plane_materialise, COPY on) or by
@@ -6891,19 +7037,29 @@ static int moe_slot_tpc_dispatch(ggml::gaudi::launcher & l, ggml_tensor * dst) {
     moe_tm.moe_ops++;
     scoped_timing moe_op_meas(moe_tm.moe_op);
 
-    // -- per-op pass boundary (today's entry/exit syncs' pass effect) --------
-    // The shipped op flushes its own pass with an entry and an exit sync
-    // because the host reads ids and zeroes skipped slots afterwards. Here the
-    // host waits for nothing: flush_pass closes the previous pass, the arena
-    // append of all of this pass's launches is reserved up front, and the exit
-    // flush closes this op's pass (the next flush retires it before submit).
-    if (l.flush_pass() != 0) {
+    // -- pass boundary / arena reservation ------------------------------------
+    // h1452: GGML_GAUDI_MOE_SLOT_MERGE (default ON; exactly "0" is the
+    // same-binary OFF arm). OFF keeps the shipped entry and exit flush_pass()
+    // pair and the up-front ensure_batch_arena() reservation byte-for-byte. ON
+    // drops both flushes so the op joins the surrounding pass: the reservation
+    // is then lazy (it fits -> no-op; short -> the launcher flushes the open
+    // pass and resets the arena), ordering relies on the launcher's
+    // range-dependency scan, i.e. on GGML_GAUDI_BATCH_WAR being ON (the
+    // default) for the shared activation scratch slots, and the graph is
+    // exempt from the decode op-count cut so the merged MoE pass stays whole
+    // (the chunk cap and the other soft caps still apply). The host waits for
+    // nothing on this route.
+    const bool merge = backend_knobs::instance().moe_slot_merge();
+    if (merge) {
+        l.exempt_graph_from_op_cut();
+    }
+    if (!merge && l.flush_pass() != 0) {
         GGML_LOG_ERROR("ggml-gaudi: moe-id slot: pass flush before failed\n");
         return -1;
     }
     {
         const uint64_t need = (uint64_t) l.batch_arena_op_bytes(fp8::kClaimParts) * (dyn ? 3u : 2u);
-        if (need != 0 && l.ensure_batch_arena(need) != 0) {
+        if (need != 0 && (merge ? l.ensure_batch_arena_lazy(need) : l.ensure_batch_arena(need)) != 0) {
             GGML_LOG_ERROR("ggml-gaudi: moe-id slot: arena reservation failed (need %llu B)\n",
                            (unsigned long long) need);
             return -1;
@@ -7011,7 +7167,7 @@ static int moe_slot_tpc_dispatch(ggml::gaudi::launcher & l, ggml_tensor * dst) {
             return -1;
         }
     }
-    if (l.flush_pass() != 0) {
+    if (!merge && l.flush_pass() != 0) {
         GGML_LOG_ERROR("ggml-gaudi: moe-id slot: pass flush after failed\n");
         return -1;
     }
@@ -7478,6 +7634,12 @@ static bool gaudi_compute_mul_mat_id(ggml::gaudi::launcher &             l,
     // scheduler program per record by the launcher's scal builder); the op's
     // launches all ride it and the pass is closed once at the exit (or at a
     // group boundary when the record/chunk caps require a mid-op flush).
+    // h1452: a host-grouped MoE op starts its own pass; close any open pass
+    // first so it cannot inherit a merged route-C pass (a no-op today: the
+    // entry synchronize above already flushed the pass).
+    if (l.flush_pass() != 0) {
+        return false;
+    }
     const bool moe_batch = gaudi_launcher_moe_batch_begin(l);
     auto       fits_claim16 = [&](uint32_t c) -> bool {
         return as->type == GGML_TYPE_F16 && l.real_device() && ok.mme_mul_mat() && as_mme_weight_ok &&

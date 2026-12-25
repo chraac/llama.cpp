@@ -332,6 +332,105 @@ enum pass_cache_refusal {
     pass_cache_refused_token_cache = 6,  // h1446: the build read the per-token cast cache
 };
 
+// h1452: the decision behind route C's lazy arena reservation
+// (ensure_batch_arena_lazy). Pure and device-free so the host test can pin the
+// three cases without a nearly-full real arena:
+//   - the reservation fits (used + need <= cap)          -> none (no-op)
+//   - it does not fit and a pass is open (pass_open)     -> flush_reset
+//   - it does not fit and no pass is open                -> reset
+// Overflow-safe: a need past the remaining room is simply a miss.
+enum class arena_reserve_action : uint8_t {
+    none,        // fits: nothing to do
+    reset,       // short, no open pass: reset the arena
+    flush_reset, // short, open pass: flush the pass, then reset the arena
+};
+
+inline arena_reserve_action arena_reserve_plan(uint64_t used, uint64_t cap, uint64_t need, bool pass_open) {
+    if (used <= cap && need <= cap - used) {
+        return arena_reserve_action::none;
+    }
+    return pass_open ? arena_reserve_action::flush_reset : arena_reserve_action::reset;
+}
+
+// h1452: the decode op-count cut read the graph's shape from graph_begin(); a
+// graph above this node count is never cut. Kept here so the graph loop's
+// tail-merge lookahead and the launcher's cut guard share one constant.
+inline constexpr uint32_t kOpCutSmallGraphMax = 64;
+
+// h1452: tail-merge lookahead. The launcher decides the op-count cut per
+// launch and cannot see how many launches remain in the burst (the launches
+// between forced pass boundaries); the graph loop supplies the count from the
+// node list. Classification of one node, pure and testable:
+//   skip      - an empty/view node the graph loop does not dispatch
+//   plain_one - exactly one launch, no forced flush, no hold
+//   boundary  - certainly flushes the open pass before its own launches
+//   unknown   - anything the classifier cannot count exactly
+enum class burst_node_kind : uint8_t {
+    skip,
+    plain_one,
+    boundary,
+    unknown,
+};
+
+struct burst_lookahead {
+    uint32_t launches_left = 0;  // launches from node i through the burst end (inclusive)
+    bool     certain       = false;
+};
+
+// Pure lookahead over a node-kind array. The current node must be a plain
+// one-launch node; the scan counts the following plain nodes until the first
+// boundary (whose launches start the next burst) or the graph end. A skipped
+// node costs nothing; any unknown node makes the count uncertain. Conservative:
+// an uncertain count never merges. The F8-shaped tail `plain, plain, boundary`
+// yields {2, true}.
+inline burst_lookahead burst_launch_lookahead(const burst_node_kind * kinds, int n, int i) {
+    if (kinds == nullptr || i < 0 || i >= n) {
+        return {};
+    }
+    int j = i;
+    while (j < n && kinds[j] == burst_node_kind::skip) {
+        ++j;
+    }
+    if (j >= n || kinds[j] != burst_node_kind::plain_one) {
+        return {};  // a boundary flushes first; anything else cannot be counted
+    }
+    uint32_t count = 1;
+    for (int k = j + 1; k < n; ++k) {
+        switch (kinds[k]) {
+            case burst_node_kind::skip:
+                continue;
+            case burst_node_kind::plain_one:
+                ++count;
+                break;
+            case burst_node_kind::boundary:
+                return { count, true };
+            case burst_node_kind::unknown:
+                return { 0, false };
+        }
+    }
+    return { count, true };
+}
+
+// h1452: the tail-merge decision (pure). Skip the cut only when the knob is on,
+// no skip was already taken in this burst, the count is certain, and at most
+// two launches remain including the arriving one. Otherwise keep the cut.
+inline bool cut_tail_merge_skip(bool knob_on, bool tail_already_merged, uint32_t launches_left, bool certain) {
+    if (!knob_on || tail_already_merged || !certain) {
+        return false;
+    }
+    return launches_left >= 1u && launches_left <= 2u;
+}
+
+// h1452: the op-count cut condition (pure). The old clause plus two gates:
+// a graph carrying a merged route-C MoE op is exempt, and once a burst's tail
+// merge was decided the cut stays off until the pass closes (the decision is
+// taken at most once per burst).
+inline bool op_cut_fires(bool batch, bool cut_enabled, bool moe_batch, uint32_t n_tok, uint32_t batch_ops,
+                         uint32_t cut_ops, bool decode_small, bool graph_exempt, bool tail_merged) {
+    return batch && cut_enabled && !moe_batch && n_tok == 1 && batch_ops >= cut_ops && decode_small &&
+           !graph_exempt && !tail_merged;
+}
+
 class launcher {
   public:
     virtual ~launcher() = default;
@@ -382,6 +481,17 @@ class launcher {
         return 0;
     }
     virtual int ensure_batch_arena(uint64_t bytes) {
+        (void) bytes;
+        return 0;
+    }
+    // h1452: route C's lazy arena reservation (GGML_GAUDI_MOE_SLOT_MERGE). The
+    // same guarantee as ensure_batch_arena() when the reservation fits or the
+    // arena is at a clean pass boundary, but an open pass is flushed before the
+    // reset instead of refusing: a reservation that fits is a no-op and the
+    // open pass survives. arena_reserve_plan() above is the pure decision.
+    // Defaults are inert so a launcher with no batch arena (the mock, stubs)
+    // is unchanged.
+    virtual int ensure_batch_arena_lazy(uint64_t bytes) {
         (void) bytes;
         return 0;
     }
@@ -536,6 +646,28 @@ class launcher {
     // pass_cache_graph_begin, which is gated on the replay cache), so the
     // default body is a no-op and the shipped path is bit-identical.
     virtual void graph_begin(int32_t n_nodes) { (void) n_nodes; }
+
+    // h1452: the graph loop supplies the op-count cut's tail-merge lookahead
+    // per node (see burst_launch_lookahead above). `launches_left` counts the
+    // launches from the current node through the end of the burst, inclusive;
+    // `certain` is false when the count is not exact. The launcher consumes the
+    // hint at the next launch(); the defaults are inert so a launcher without
+    // the cut (the mock, stubs, the recording test launcher) is unchanged.
+    virtual void set_cut_tail_lookahead(uint32_t launches_left, bool certain) {
+        (void) launches_left;
+        (void) certain;
+    }
+    // True when the launcher wants the lookahead computed (its cut and tail
+    // merge are both on). Default false.
+    virtual bool cut_tail_lookahead_wanted() const { return false; }
+
+    // h1452: a merged route-C MoE op reports that this graph must not take the
+    // decode op-count cut (the merged 26-launch MoE pass would otherwise be
+    // split 7+7+...). Reset at graph_begin(). Default inert.
+    virtual void exempt_graph_from_op_cut() {}
+    // Test hook: the current graph's exemption flag (false by default).
+    virtual bool cut_exempt_graph() const { return false; }
+
     virtual int  pass_cache_replay(uint64_t key, const std::vector<uint64_t> & words) {
         (void) key;
         (void) words;

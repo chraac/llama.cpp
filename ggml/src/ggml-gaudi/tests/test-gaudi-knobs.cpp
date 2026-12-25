@@ -2328,3 +2328,153 @@ TEST(knobs, h1450_moe_slot_tpc_predicate_shared_and_no_host_ids) {
     EXPECT_EQ(bknobs_code.find("knob_getenv(\"GGML_GAUDI_MOE_SLOT_TPC\")"), std::string::npos)
         << "backend_knobs reads its knobs through its own parse helpers";
 }
+
+// h1452: GGML_GAUDI_MOE_SLOT_MERGE is default ON (the not_zero form): unset,
+// empty and any value but exactly "0" are ON; exactly "0" is the same-binary
+// OFF arm. Read once in backend_knobs.
+TEST(knobs, h1452_moe_slot_merge_knob_default_on_not_zero) {
+    using ggml::gaudi::backend_knobs;
+    const char *      name  = "GGML_GAUDI_MOE_SLOT_MERGE";
+    const char *      orig  = std::getenv(name);
+    const std::string saved = orig != nullptr ? orig : "";
+
+    env_writer::unsetenv(name);
+    EXPECT_TRUE(backend_knobs::instance().moe_slot_merge()) << "unset defaults ON";
+    env_writer::setenv(name, "", 1);
+    EXPECT_TRUE(backend_knobs::instance().moe_slot_merge()) << "empty is ON";
+    env_writer::setenv(name, "0", 1);
+    EXPECT_FALSE(backend_knobs::instance().moe_slot_merge()) << "exactly \"0\" is OFF";
+    for (const char * v : { "1", "on", "yes" }) {
+        env_writer::setenv(name, v, 1);
+        EXPECT_TRUE(backend_knobs::instance().moe_slot_merge()) << "\"" << v << "\"";
+    }
+    env_writer::unsetenv(name);
+    EXPECT_TRUE(backend_knobs::instance().moe_slot_merge()) << "restored unset";
+    if (orig != nullptr) {
+        env_writer::setenv(name, saved.c_str(), 1);
+    }
+}
+
+// h1452: the route-C merge knob is read once in backend_knobs and never from
+// the environment on the dispatch path: the literal appears in
+// backend_knobs.h alone, the slot dispatch calls the constructor-read getter,
+// and no source names the knob through a raw getenv.
+TEST(knobs, h1452_moe_slot_merge_knob_wiring_census) {
+    const std::string bknobs = read_file(std::string(GAUDI_SOURCE_DIR) + "/gaudi-backend-knobs.h");
+    ASSERT_FALSE(bknobs.empty());
+    const std::string bknobs_code = strip_cc_comments(bknobs);
+    EXPECT_NE(bknobs_code.find("not_zero(\"GGML_GAUDI_MOE_SLOT_MERGE\")"), std::string::npos)
+        << "the knob is read once in backend_knobs with the not_zero form (default ON)";
+    EXPECT_EQ(bknobs_code.find("knob_getenv(\"GGML_GAUDI_MOE_SLOT_MERGE\")"), std::string::npos)
+        << "backend_knobs reads its knobs through its own parse helpers";
+    EXPECT_NE(bknobs_code.find("moe_slot_merge() const"), std::string::npos);
+
+    for (const char * file : { "gaudi-ops.cpp", "gaudi-launch-hlthunk.cpp", "gaudi-launch.h",
+                               "ggml-gaudi.cpp", "gaudi-pass-fold.h", "gaudi-moe-slot-gate.h" }) {
+        const std::string text = read_file(std::string(GAUDI_SOURCE_DIR) + "/" + file);
+        ASSERT_FALSE(text.empty()) << file;
+        const std::string code = strip_cc_comments(text);
+        EXPECT_EQ(code.find("GGML_GAUDI_MOE_SLOT_MERGE"), std::string::npos)
+            << file << " must not name the knob literal (backend_knobs owns the one read)";
+    }
+
+    const std::string ops = read_file(std::string(GAUDI_SOURCE_DIR) + "/gaudi-ops.cpp");
+    ASSERT_FALSE(ops.empty());
+    const size_t d0 = ops.find("static int moe_slot_tpc_dispatch(");
+    ASSERT_NE(d0, std::string::npos);
+    const size_t      d1            = ops.find("static bool gaudi_compute_mul_mat_id(", d0);
+    ASSERT_NE(d1, std::string::npos);
+    const std::string slot_dispatch = strip_cc_comments(ops.substr(d0, d1 - d0));
+    EXPECT_NE(slot_dispatch.find("backend_knobs::instance().moe_slot_merge()"), std::string::npos)
+        << "the dispatch reads the knob through the constructor-read getter";
+    EXPECT_EQ(slot_dispatch.find("getenv"), std::string::npos)
+        << "no environment read on the route-C dispatch path";
+    EXPECT_EQ(slot_dispatch.find("GGML_GAUDI_"), std::string::npos)
+        << "the knob literal stays in backend_knobs";
+    EXPECT_NE(slot_dispatch.find("ensure_batch_arena_lazy("), std::string::npos)
+        << "the merge arm uses the lazy arena reservation";
+    EXPECT_NE(slot_dispatch.find("exempt_graph_from_op_cut()"), std::string::npos)
+        << "a merged route-C MoE dispatch exempts its graph from the op-count cut";
+}
+
+// h1452: GGML_GAUDI_BATCH_CUT_TAIL_MERGE is default ON (the not_zero form):
+// unset, empty and any value but exactly "0" are ON; exactly "0" is the
+// same-binary OFF arm (today's cut). Read once in backend_knobs.
+TEST(knobs, h1452_batch_cut_tail_merge_knob_default_on_not_zero) {
+    using ggml::gaudi::backend_knobs;
+    const char *      name  = "GGML_GAUDI_BATCH_CUT_TAIL_MERGE";
+    const char *      orig  = std::getenv(name);
+    const std::string saved = orig != nullptr ? orig : "";
+
+    env_writer::unsetenv(name);
+    EXPECT_TRUE(backend_knobs::instance().batch_cut_tail_merge()) << "unset defaults ON";
+    env_writer::setenv(name, "", 1);
+    EXPECT_TRUE(backend_knobs::instance().batch_cut_tail_merge()) << "empty is ON";
+    env_writer::setenv(name, "0", 1);
+    EXPECT_FALSE(backend_knobs::instance().batch_cut_tail_merge()) << "exactly \"0\" is OFF";
+    for (const char * v : { "1", "on", "yes" }) {
+        env_writer::setenv(name, v, 1);
+        EXPECT_TRUE(backend_knobs::instance().batch_cut_tail_merge()) << "\"" << v << "\"";
+    }
+    env_writer::unsetenv(name);
+    EXPECT_TRUE(backend_knobs::instance().batch_cut_tail_merge()) << "restored unset";
+    if (orig != nullptr) {
+        env_writer::setenv(name, saved.c_str(), 1);
+    }
+}
+
+// h1452: the tail-merge knob is read once in backend_knobs, copied once in the
+// launcher constructor, and never read from the environment on the launch path.
+// The cut condition carries the graph exemption (cut_exempt_graph_) and the
+// pure tail-merge decision; the graph loop supplies the lookahead.
+TEST(knobs, h1452_batch_cut_tail_merge_knob_wiring_census) {
+    const std::string bknobs = read_file(std::string(GAUDI_SOURCE_DIR) + "/gaudi-backend-knobs.h");
+    ASSERT_FALSE(bknobs.empty());
+    const std::string bknobs_code = strip_cc_comments(bknobs);
+    EXPECT_NE(bknobs_code.find("not_zero(\"GGML_GAUDI_BATCH_CUT_TAIL_MERGE\")"), std::string::npos)
+        << "the knob is read once in backend_knobs with the not_zero form (default ON)";
+    EXPECT_NE(bknobs_code.find("batch_cut_tail_merge() const"), std::string::npos);
+
+    for (const char * file : { "gaudi-ops.cpp", "gaudi-ops.h", "gaudi-launch-hlthunk.cpp", "gaudi-launch.h",
+                               "ggml-gaudi.cpp", "gaudi-pass-fold.h" }) {
+        const std::string text = read_file(std::string(GAUDI_SOURCE_DIR) + "/" + file);
+        ASSERT_FALSE(text.empty()) << file;
+        const std::string code = strip_cc_comments(text);
+        EXPECT_EQ(code.find("GGML_GAUDI_BATCH_CUT_TAIL_MERGE"), std::string::npos)
+            << file << " must not name the knob literal (backend_knobs owns the one read)";
+    }
+
+    const std::string hl = read_file(std::string(GAUDI_SOURCE_DIR) + "/gaudi-launch-hlthunk.cpp");
+    ASSERT_FALSE(hl.empty());
+    const std::string hl_code = strip_cc_comments(hl);
+    EXPECT_NE(hl_code.find("batch_cut_tail_merge_ = ggml::gaudi::backend_knobs::instance().batch_cut_tail_merge()"),
+              std::string::npos)
+        << "the launcher copies the knob once in its constructor";
+    const size_t l0 = hl_code.find("int launch(const gaudi_launch_desc");
+    ASSERT_NE(l0, std::string::npos);
+    const size_t      l1          = hl_code.find("int synchronize() override", l0);
+    ASSERT_NE(l1, std::string::npos);
+    const std::string launch_body = hl_code.substr(l0, l1 - l0);
+    EXPECT_EQ(launch_body.find("getenv"), std::string::npos)
+        << "no environment read on the launch path";
+    EXPECT_NE(launch_body.find("op_cut_fires("), std::string::npos)
+        << "the op-count cut uses the pure decision helper";
+    EXPECT_NE(launch_body.find("cut_exempt_graph_"), std::string::npos)
+        << "the cut condition carries the merged-MoE graph exemption";
+    EXPECT_NE(launch_body.find("cut_tail_merge_skip("), std::string::npos)
+        << "the cut condition uses the pure tail-merge decision helper";
+
+    const std::string gguf = read_file(std::string(GAUDI_SOURCE_DIR) + "/ggml-gaudi.cpp");
+    ASSERT_FALSE(gguf.empty());
+    const std::string gguf_code = strip_cc_comments(gguf);
+    EXPECT_NE(gguf_code.find("gaudi_cut_tail_lookahead("), std::string::npos)
+        << "the node loop supplies the tail-merge lookahead";
+    EXPECT_NE(gguf_code.find("set_cut_tail_lookahead("), std::string::npos);
+
+    const std::string launch_h = read_file(std::string(GAUDI_SOURCE_DIR) + "/gaudi-launch.h");
+    ASSERT_FALSE(launch_h.empty());
+    const std::string launch_h_code = strip_cc_comments(launch_h);
+    EXPECT_NE(launch_h_code.find("cut_tail_merge_skip("), std::string::npos);
+    EXPECT_NE(launch_h_code.find("burst_launch_lookahead("), std::string::npos);
+    EXPECT_NE(launch_h_code.find("op_cut_fires("), std::string::npos);
+}
