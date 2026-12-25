@@ -228,9 +228,7 @@ bool bind_seam_operands(seam_plan * plan, const seam_operands & ops, std::string
 // passes the default at about 44.5 MB. The threshold is the smallest measured
 // win (m = 4096, k = 6144), which keeps a margin over both crossovers. Above
 // one token the TPC has no f16 GEMM, so those stay engaged at any weight size.
-// h1454 PROBE (temporary, revert after the measurement): 64 MiB, so the
-// 48 MiB-exact 2048x12288 qkvz shape leaves the MME and only the LM head stays.
-constexpr size_t mme_min_weight_bytes = (size_t) 64 << 20;
+constexpr size_t mme_min_weight_bytes = (size_t) 48 << 20;
 
 constexpr bool mme_weight_worth_it(uint32_t n, uint32_t k, uint32_t n_tok) {
     return n_tok > 1 || (size_t) n * k * 2u >= mme_min_weight_bytes;
