@@ -43,6 +43,7 @@
 #include "ggml.h"
 #include "gaudi-launch.h"  // h1406: pass_cache_refused_* codes
 #include "gaudi-moe-slot-gate.h"  // h1450 route C: the shared slot-path predicate
+#include "gaudi-router-chain.h"   // h1451 Stage B: absorbed router-chain nodes
 
 #include <cstddef>
 #include <cstdint>
@@ -83,9 +84,16 @@ inline bool gaudi_pass_node(const ggml_tensor * node) {
 // The exact pre-h1369 fold. Appends to `words` (and `classes` when non-null):
 // the caller passes a fresh vector. `nodes` is the backend graph's node array,
 // `n_nodes` its length (the graph loop skips null entries).
+//
+// h1451 Stage B: `router_plan` is the same per-graph plan the dispatch uses
+// (gaudi-router-chain.h). Its absorbed SUM_ROWS / CLAMP nodes are left out of
+// the folded node selection exactly as the dispatch skips their launches; the
+// DIV node that launches the fused kernel stays in. A null plan is the shipped
+// (no-fusion) fold.
 inline uint64_t gaudi_pass_words(const ggml_tensor * const * nodes, int n_nodes, std::vector<uint64_t> & words,
-                                 std::vector<uint8_t> * classes = nullptr,
-                                 uint64_t *            struct_key = nullptr) {
+                                 std::vector<uint8_t> *           classes    = nullptr,
+                                 uint64_t *                       struct_key = nullptr,
+                                 const router_chain_plan *        router_plan = nullptr) {
     uint64_t h  = pass_fold_offset;  // FNV-1a, the launcher's own fold
     uint64_t hs = pass_fold_offset;  // the same fold with the volatile classes zeroed
     auto     eat = [&](uint64_t v, uint8_t cls) {
@@ -101,7 +109,7 @@ inline uint64_t gaudi_pass_words(const ggml_tensor * const * nodes, int n_nodes,
     };
     for (int i = 0; i < n_nodes; i++) {
         const ggml_tensor * n = nodes[i];
-        if (n == nullptr || !gaudi_pass_node(n)) {
+        if (n == nullptr || !gaudi_pass_node(n) || (router_plan != nullptr && router_plan->absorbed(n))) {
             continue;
         }
         eat((uint64_t) (uint32_t) n->op, PC_OP);
@@ -149,14 +157,15 @@ inline bool gaudi_pass_node_fast(const ggml_tensor * node) {
 // Exact word count of the fast fold's output: one terminator, then per selected
 // node its op/dst/type + dst ne/nb + op_params + one VA word per source slot,
 // plus type + ne/nb for each non-null source.
-inline size_t gaudi_pass_word_count(const ggml_tensor * const * nodes, int n_nodes) {
+inline size_t gaudi_pass_word_count(const ggml_tensor * const * nodes, int n_nodes,
+                                    const router_chain_plan * router_plan = nullptr) {
     constexpr size_t op_param_words = sizeof(((const ggml_tensor *) nullptr)->op_params) / sizeof(int32_t);
     constexpr size_t node_base      = 3 + 2 * GGML_MAX_DIMS + op_param_words + GGML_MAX_SRC;
     constexpr size_t src_extra      = 1 + 2 * GGML_MAX_DIMS;  // type + ne/nb past the VA word
     size_t           total          = 1;                       // terminator
     for (int i = 0; i < n_nodes; i++) {
         const ggml_tensor * n = nodes[i];
-        if (n == nullptr || !gaudi_pass_node_fast(n)) {
+        if (n == nullptr || !gaudi_pass_node_fast(n) || (router_plan != nullptr && router_plan->absorbed(n))) {
             continue;
         }
         total += node_base;
@@ -176,8 +185,8 @@ inline size_t gaudi_pass_word_count(const ggml_tensor * const * nodes, int n_nod
 template <bool Diag>
 inline uint64_t gaudi_pass_words_impl(const ggml_tensor * const * nodes, int n_nodes,
                                       std::vector<uint64_t> & words, std::vector<uint8_t> * classes,
-                                      uint64_t * struct_key) {
-    const size_t total = gaudi_pass_word_count(nodes, n_nodes);
+                                      uint64_t * struct_key, const router_chain_plan * router_plan) {
+    const size_t total = gaudi_pass_word_count(nodes, n_nodes, router_plan);
     words.resize(total);
     if constexpr (Diag) {
         if (classes != nullptr) {
@@ -209,7 +218,7 @@ inline uint64_t gaudi_pass_words_impl(const ggml_tensor * const * nodes, int n_n
     };
     for (int i = 0; i < n_nodes; i++) {
         const ggml_tensor * n = nodes[i];
-        if (n == nullptr || !gaudi_pass_node_fast(n)) {
+        if (n == nullptr || !gaudi_pass_node_fast(n) || (router_plan != nullptr && router_plan->absorbed(n))) {
             continue;
         }
         put((uint64_t) (uint32_t) n->op, PC_OP);
@@ -246,11 +255,11 @@ inline uint64_t gaudi_pass_words_impl(const ggml_tensor * const * nodes, int n_n
 
 inline uint64_t gaudi_pass_words_fast(const ggml_tensor * const * nodes, int n_nodes,
                                       std::vector<uint64_t> & words, std::vector<uint8_t> * classes = nullptr,
-                                      uint64_t * struct_key = nullptr) {
+                                      uint64_t * struct_key = nullptr, const router_chain_plan * router_plan = nullptr) {
     if (classes == nullptr && struct_key == nullptr) {
-        return gaudi_pass_words_impl<false>(nodes, n_nodes, words, nullptr, nullptr);
+        return gaudi_pass_words_impl<false>(nodes, n_nodes, words, nullptr, nullptr, router_plan);
     }
-    return gaudi_pass_words_impl<true>(nodes, n_nodes, words, classes, struct_key);
+    return gaudi_pass_words_impl<true>(nodes, n_nodes, words, classes, struct_key, router_plan);
 }
 
 // ---------------------------------------------------------------------------
@@ -279,8 +288,8 @@ inline uint64_t gaudi_pass_words_fast(const ggml_tensor * const * nodes, int n_n
 // prefill, another shape or scale form, no MME plane or row_mult) and every
 // ADD_ID keeps the content-dependent rule.
 // ---------------------------------------------------------------------------
-inline bool gaudi_pass_node_content_dependent(const ggml_tensor * node) {
-    if (node == nullptr || !gaudi_pass_node_fast(node)) {
+inline bool gaudi_pass_node_content_dependent(const ggml_tensor * node, const router_chain_plan * router_plan = nullptr) {
+    if (node == nullptr || !gaudi_pass_node_fast(node) || (router_plan != nullptr && router_plan->absorbed(node))) {
         return false;
     }
     if (node->op == GGML_OP_MUL_MAT_ID) {
@@ -289,12 +298,16 @@ inline bool gaudi_pass_node_content_dependent(const ggml_tensor * node) {
     return node->op == GGML_OP_ADD_ID;
 }
 
-inline bool gaudi_pass_graph_content_dependent(const ggml_tensor * const * nodes, int n_nodes) {
+// The node selection here is the fold's (absorbed router-chain nodes are left
+// out, as the dispatch skips their launches); none of them is MUL_MAT_ID /
+// ADD_ID, so the result is unchanged, but the selection stays consistent.
+inline bool gaudi_pass_graph_content_dependent(const ggml_tensor * const * nodes, int n_nodes,
+                                               const router_chain_plan * router_plan = nullptr) {
     if (nodes == nullptr) {
         return false;
     }
     for (int i = 0; i < n_nodes; i++) {
-        if (gaudi_pass_node_content_dependent(nodes[i])) {
+        if (gaudi_pass_node_content_dependent(nodes[i], router_plan)) {
             return true;
         }
     }

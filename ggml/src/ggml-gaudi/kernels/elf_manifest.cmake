@@ -427,6 +427,19 @@ set(ELF_MANIFEST_ROWS
     # 2 in / 1 out; glue + sim twin tests/mul_f32_scalar_bcast_test.cpp;
     # h1440 fix: bit-exact multiply (f32_exact_ops.h) in u32 bits.
     "mul_f32_scalar_bcast|1|1|generic|mul_f32_scalar_bcast|108|ggml_mul_f32_scalar_bcast|instantiate_flat_f32|i,true|1"
+    # h1451 Stage A: the three bit-exact router bodies (CLAMP, DIV, SUM_ROWS).
+    # Own ELFs, raw-u32 bit arithmetic; dispatched only with
+    # GGML_GAUDI_ROUTER_NORM_EXACT (gaudi-router-claim.h). Host twins:
+    # tests/test-gaudi-router-exact-twin.cpp (card-free).
+    "clamp_f32_exact|1|0|-||-1||||0"
+    "div_f32_exact|1|0|-||-1||||0"
+    # h1451 Stage B: the fused SUM_ROWS -> CLAMP -> DIV router body, its own
+    # ELF (raw-u32 bit arithmetic, scalar binary64 sum + 64-lane exact divide);
+    # dispatched only with GGML_GAUDI_ROUTER_NORM_EXACT +
+    # GGML_GAUDI_ROUTER_NORM_FUSED. Host twin:
+    # tests/test-gaudi-router-fused-twin.cpp (card-free).
+    "router_norm_f32_exact|1|0|-||-1||||1"
+    "sum_rows_f32_exact|1|0|-||-1||||0"
     "pad_probe|1|0|-||-1||||1"
     "quantize_q8_1|1|1|generic|quantize_q8_1|6|ggml_quantize_q8_1_gaudi2|instantiate_quantize_q8_1||1"
     # h1245: glued so the sim runs it as the chain test's control arm (the

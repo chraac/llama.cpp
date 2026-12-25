@@ -40,6 +40,8 @@
 #include "gaudi-h1443-claims.h"  // h1443: MoE dim0-broadcast MUL and narrow decode-only CONCAT form predicates
 #include "gaudi-sigmoid-exact-gate.h"  // h1440: the exact-SIGMOID claim's decode-form gate
 #include "gaudi-scale-decode-gate.h"  // h1443: the exact-SCALE decode claim's shape gate
+#include "gaudi-router-claim.h"  // h1451: the MoE router chain's decode form predicates
+#include "gaudi-router-chain.h"  // h1451 Stage B: the fused router chain plan
 #include "gaudi-host-cpu-timer.h"
 #include "gaudi-hlthunk-shim.h"
 #include "gaudi-hlthunk-session.h"
@@ -1494,6 +1496,15 @@ struct ggml_backend_gaudi_context {
         // gone and L10 is back on the 27B.
         const bool            pass_cache    = ctx->launcher->pass_cache_on();
         const bool            pass_key_fast = ctx->pass_key_fast_;
+        // h1451 Stage B: the per-graph fused router-chain plan. Built once here
+        // and shared by the pass-cache fold and the node loop, so the folded
+        // node selection (absorbed SUM_ROWS / CLAMP nodes left out) and the
+        // dispatch (the DIV node launches ggml_router_norm_f32_exact) always
+        // agree. Empty unless both router knobs are on and the device is
+        // usable; the default path scans nothing and allocates nothing.
+        const ggml::gaudi::router_chain_plan router_plan = ggml::gaudi::build_router_chain_plan(
+            cgraph->nodes, cgraph->n_nodes,
+            ggml::gaudi::router_norm_fused_armed() && ctx->launcher->device_fd() >= 0);
         // h1369: the fast fold reuses one per-context scratch vector (no
         // per-pass allocation); the reference arm keeps a fresh vector per
         // call so the same-binary A/B compares the whole change.
@@ -1509,7 +1520,7 @@ struct ggml_backend_gaudi_context {
         if (pass_cache) {
             ctx->launcher->pass_cache_graph_begin();
             graph_content_dependent =
-                ggml::gaudi::gaudi_pass_graph_content_dependent(cgraph->nodes, cgraph->n_nodes);
+                ggml::gaudi::gaudi_pass_graph_content_dependent(cgraph->nodes, cgraph->n_nodes, &router_plan);
             if (!graph_content_dependent) {
                 // h878 item 0: the key-diff census rides on the same record and
                 // never decides a replay. Off unless GGML_GAUDI_PC_DIFF is set.
@@ -1519,12 +1530,15 @@ struct ggml_backend_gaudi_context {
                 auto                 fold_one = [&]() {
                     if (pass_key_fast) {
                         return pc_diff ? ggml::gaudi::gaudi_pass_words_fast(cgraph->nodes, cgraph->n_nodes, pass_words,
-                                                                            &pass_classes, &pass_struct_key)
-                                       : ggml::gaudi::gaudi_pass_words_fast(cgraph->nodes, cgraph->n_nodes, pass_words);
+                                                                            &pass_classes, &pass_struct_key,
+                                                                            &router_plan)
+                                       : ggml::gaudi::gaudi_pass_words_fast(cgraph->nodes, cgraph->n_nodes, pass_words,
+                                                                            nullptr, nullptr, &router_plan);
                     }
                     return pc_diff ? ggml::gaudi::gaudi_pass_words(cgraph->nodes, cgraph->n_nodes, pass_words,
-                                                                   &pass_classes, &pass_struct_key)
-                                   : ggml::gaudi::gaudi_pass_words(cgraph->nodes, cgraph->n_nodes, pass_words);
+                                                                   &pass_classes, &pass_struct_key, &router_plan)
+                                   : ggml::gaudi::gaudi_pass_words(cgraph->nodes, cgraph->n_nodes, pass_words,
+                                                                   nullptr, nullptr, &router_plan);
                 };
                 if (fold_time_on()) {
                     const auto t0 = std::chrono::steady_clock::now();
@@ -1586,23 +1600,38 @@ struct ggml_backend_gaudi_context {
         for (int i = 0; i < cgraph->n_nodes; i++) {
             ggml_tensor * node = cgraph->nodes[i];
 
-            if (skipped(node)) {
+            // h1451 Stage B: an absorbed router-chain upstream node (SUM_ROWS
+            // or CLAMP) is skipped exactly like a metadata node: the chain's
+            // DIV node launches the fused kernel instead. The plan is the same
+            // one the pass fold used, so folded selection and dispatch agree.
+            if (skipped(node) || router_plan.absorbed(node)) {
                 continue;
             }
 
             // h1353: the next node this loop will dispatch (nullptr at the
             // end). The fused quantizer + GEMV route asks whether the bias hold
             // would really pair this GEMV with a following ADD; nothing else
-            // reads it.
+            // reads it. h1451: absorbed chain nodes are not dispatched, so the
+            // lookahead skips them too.
             {
                 const ggml_tensor * next = nullptr;
                 for (int j = i + 1; j < cgraph->n_nodes; j++) {
-                    if (!skipped(cgraph->nodes[j])) {
+                    if (!skipped(cgraph->nodes[j]) && !router_plan.absorbed(cgraph->nodes[j])) {
                         next = cgraph->nodes[j];
                         break;
                     }
                 }
                 ctx->dispatch.next_node = next;
+            }
+
+            // h1451 Stage B: on a chain's DIV node hand the dispatcher the
+            // fused-chain context (SUM_ROWS source + CLAMP node); every other
+            // node sees no chain context (isolated DIV keeps its own kernel).
+            ctx->dispatch.router_chain_weights = nullptr;
+            ctx->dispatch.router_chain_clamp   = nullptr;
+            if (const ggml::gaudi::router_chain_entry * rc = router_plan.fused_div(node)) {
+                ctx->dispatch.router_chain_weights = rc->weights;
+                ctx->dispatch.router_chain_clamp   = rc->clamp;
             }
 
             // h1452: the op-count cut's tail-merge lookahead. The launcher
@@ -3432,6 +3461,22 @@ struct ggml_backend_gaudi_device_impl {
             }
             if (kb.claim_trace()) {
                 GGML_LOG_INFO("ggml-gaudi: DSV4_HC_POST CLAIMED (%s)\n", op->name);
+            }
+            return true;
+        }
+
+        // h1451 Stage A: the Qwen4-35B-A3B MoE router's SUM_ROWS / CLAMP / DIV
+        // chain. GGML_GAUDI_ROUTER_NORM_EXACT, default ON (`=0` off), off
+        // below the knob; the shared form predicate (gaudi-router-claim.h)
+        // admits only the exact decode shapes/params of the 40 C72 islands and
+        // refuses prefill, other shapes, other clamp bounds and non-f32.
+        if (op->op == GGML_OP_SUM_ROWS || op->op == GGML_OP_CLAMP || op->op == GGML_OP_DIV) {
+            if (!kb.router_norm_exact() || gaudi_hlthunk_is_stub() ||
+                ggml::gaudi::router_norm_claim_refusal(op) != nullptr) {
+                return false;
+            }
+            if (kb.claim_trace()) {
+                GGML_LOG_INFO("ggml-gaudi: router norm CLAIMED (%s)\n", op->name);
             }
             return true;
         }

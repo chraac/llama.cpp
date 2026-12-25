@@ -296,6 +296,25 @@ class backend_knobs {
     // from the h1441 hyper-connection combine weight claim.
     bool claim_scale_decode() const { return claim_scale_decode_; }
 
+    // h1451 Stage A: GGML_GAUDI_ROUTER_NORM_EXACT — claim the decode router's
+    // SUM_ROWS / CLAMP / DIV chain with the three bit-exact bodies
+    // (kernels/sum_rows_f32_exact_gaudi2.c, clamp_f32_exact_gaudi2.c,
+    // div_f32_exact_gaudi2.c; forms in gaudi-router-claim.h). Default ON,
+    // `=0` off (not_zero form): unset, empty and any value but exactly "0" are
+    // ON; the literal "0" is the same-binary opt-out. Prefill and every other
+    // shape stay on the CPU.
+    bool router_norm_exact() const { return router_norm_exact_; }
+
+    // h1451 Stage B: GGML_GAUDI_ROUTER_NORM_FUSED — switch a recognised
+    // SUM_ROWS -> CLAMP -> DIV router chain to the single fused launch
+    // (kernels/router_norm_f32_exact_gaudi2.c) instead of the three exact
+    // kernels. Default ON, `=0` off (not_zero form), and honoured ONLY when
+    // GGML_GAUDI_ROUTER_NORM_EXACT is also on (router_norm_fused_armed() in
+    // gaudi-router-chain.h combines the two). Unset, empty and any value but
+    // exactly "0" are ON; the literal "0" is the opt-out. Prefill and every
+    // non-chain op are unchanged.
+    bool router_norm_fused() const { return router_norm_fused_; }
+
     // h1450 route C: GGML_GAUDI_MOE_SLOT_TPC — the static-slot device-routed
     // TPC MoE path for F8 MUL_MAT_ID at n_tok == 1 (one fused launch per op,
     // no host read of the ids; the pass becomes cacheable). The fused kernel
@@ -438,6 +457,11 @@ class backend_knobs {
         claim_scale_decode_ = not_zero("GGML_GAUDI_CLAIM_SCALE_DECODE");
         // h1450 route C: default ON, "0" off (see the getter).
         moe_slot_tpc_       = not_zero("GGML_GAUDI_MOE_SLOT_TPC");
+        // h1451 Stage A: default ON, "0" off (see the getter).
+        router_norm_exact_  = not_zero("GGML_GAUDI_ROUTER_NORM_EXACT");
+        // h1451 Stage B: default ON, "0" off, needs the Stage A knob.
+        router_norm_fused_  = not_zero("GGML_GAUDI_ROUTER_NORM_FUSED");
+
         // h1452: default ON, "0" off (see the getter).
         moe_slot_merge_     = not_zero("GGML_GAUDI_MOE_SLOT_MERGE");
         // h1452: default ON, "0" off (see the getter).
@@ -531,6 +555,9 @@ class backend_knobs {
     bool        sigmoid_exact_    = true;
     bool        claim_scale_decode_ = true;
     bool        moe_slot_tpc_     = true;
+    bool        router_norm_exact_ = true;
+    bool        router_norm_fused_ = true;
+
     bool        moe_slot_merge_   = true;
     bool        batch_cut_tail_merge_ = true;
 };

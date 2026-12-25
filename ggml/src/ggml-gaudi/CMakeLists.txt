@@ -448,6 +448,47 @@ if (GGML_GAUDI_TESTS)
         target_link_libraries(test-gaudi-h1441-twin PRIVATE GTest::gtest_main)
         add_test(NAME test-gaudi-h1441-twin COMMAND test-gaudi-h1441-twin)
 
+        # h1451 Stage A: host twins for the three exact router bodies
+        # (clamp/div/sum_rows_f32_exact_gaudi2.c), compiled from the kernel
+        # sources under the h1441 scalar shim with -ffp-contract=off and
+        # swept bitwise against the transcribed ggml-cpu references.
+        # Host-only: no card, no backend, no ggml. H1451_FULL_SWEEP=1 runs the
+        # exhaustive 2^32 CLAMP and DIV sweeps; the default is a quick smoke.
+        add_executable(test-gaudi-router-exact-twin tests/test-gaudi-router-exact-twin.cpp)
+        target_include_directories(test-gaudi-router-exact-twin PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
+        target_compile_options(test-gaudi-router-exact-twin PRIVATE -ffp-contract=off)
+        target_link_libraries(test-gaudi-router-exact-twin PRIVATE GTest::gtest_main Threads::Threads)
+        add_test(NAME test-gaudi-router-exact-twin COMMAND test-gaudi-router-exact-twin)
+
+        # h1451 Stage B: host twin for the fused router body
+        # (kernels/router_norm_f32_exact_gaudi2.c), compiled from the kernel
+        # source under the h1441 scalar shim with -ffp-contract=off and
+        # compared bitwise against the composition of the three CPU contracts
+        # (sequential binary64 sum -> clamp -> divide). Host-only: no card, no
+        # backend, no ggml. H1451_FULL_SWEEP=1 widens the adversarial sweeps.
+        add_executable(test-gaudi-router-fused-twin tests/test-gaudi-router-fused-twin.cpp)
+        target_include_directories(test-gaudi-router-fused-twin PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
+        target_compile_options(test-gaudi-router-fused-twin PRIVATE -ffp-contract=off)
+        target_link_libraries(test-gaudi-router-fused-twin PRIVATE GTest::gtest_main Threads::Threads)
+        add_test(NAME test-gaudi-router-fused-twin COMMAND test-gaudi-router-fused-twin)
+
+        # h1451 Stage B: chain-recognition tests on synthetic ggml graphs,
+        # through the SHIPPED backend on the CI stub + mock launcher
+        # (GGML_GAUDI_FAKE; same harness as test-gaudi-cont-claim): the chain
+        # is one fused launch with SUM_ROWS / CLAMP skipped, a second consumer
+        # on an intermediate falls back to the three exact kernels, isolated
+        # ops keep their own kernels, and the pass fold's node selection agrees
+        # with the dispatch. Skips when neither a card nor the stub module is
+        # present.
+        add_executable(test-gaudi-router-chain tests/test-gaudi-router-chain.cpp)
+        target_include_directories(test-gaudi-router-chain PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}
+            ${CMAKE_CURRENT_SOURCE_DIR}/..)
+        target_link_libraries(test-gaudi-router-chain PRIVATE GTest::gtest_main ggml)
+        target_link_options(test-gaudi-router-chain PRIVATE "LINKER:--no-as-needed")
+        add_dependencies(test-gaudi-router-chain ggml-gaudi-stub)
+        add_test(NAME test-gaudi-router-chain COMMAND test-gaudi-router-chain)
+
         # h1443: host twin for the MoE dim0-broadcast MUL body. Reuses the h1441
         # host shim (tests/h1441-host-twin-shim.h); host-only, no card.
         add_executable(test-gaudi-h1443-twin tests/test-gaudi-h1443-twin.cpp)

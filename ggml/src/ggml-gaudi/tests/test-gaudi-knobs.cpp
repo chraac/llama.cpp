@@ -22,6 +22,8 @@
 #include "gaudi-h1443-claims.h"  // h1443: MoE dim0-broadcast MUL and narrow decode-only CONCAT form predicates
 #include "gaudi-sigmoid-exact-gate.h"  // h1440: the exact-SIGMOID claim's decode-form gate
 #include "gaudi-scale-decode-gate.h"  // h1443: the exact-SCALE decode claim's shape gate
+#include "gaudi-router-claim.h"  // h1451: the MoE router chain's decode form predicates
+#include "gaudi-router-chain.h"  // h1451 Stage B: the fused router chain plan + armed helper
 #include "gaudi-ops.h"
 #include "gaudi-qids.h"  // h1381: real TPC launch queue ids in the idle-queue tests
 
@@ -2329,6 +2331,32 @@ TEST(knobs, h1450_moe_slot_tpc_predicate_shared_and_no_host_ids) {
         << "backend_knobs reads its knobs through its own parse helpers";
 }
 
+// h1451 Stage A: GGML_GAUDI_ROUTER_NORM_EXACT is default ON (the not_zero
+// form): unset, empty and any value but exactly "0" are ON; exactly "0" is the
+// same-binary OFF arm. Read once in backend_knobs.
+TEST(knobs, h1451_router_norm_exact_knob_default_on_not_zero) {
+    using ggml::gaudi::backend_knobs;
+    const char *      name  = "GGML_GAUDI_ROUTER_NORM_EXACT";
+    const char *      orig  = std::getenv(name);
+    const std::string saved = orig != nullptr ? orig : "";
+
+    env_writer::unsetenv(name);
+    EXPECT_TRUE(backend_knobs::instance().router_norm_exact()) << "unset defaults ON";
+    env_writer::setenv(name, "", 1);
+    EXPECT_TRUE(backend_knobs::instance().router_norm_exact()) << "empty is ON";
+    env_writer::setenv(name, "0", 1);
+    EXPECT_FALSE(backend_knobs::instance().router_norm_exact()) << "exactly \"0\" is OFF";
+    for (const char * v : { "1", "on", "yes" }) {
+        env_writer::setenv(name, v, 1);
+        EXPECT_TRUE(backend_knobs::instance().router_norm_exact()) << "\"" << v << "\"";
+    }
+    env_writer::unsetenv(name);
+    EXPECT_TRUE(backend_knobs::instance().router_norm_exact()) << "restored unset";
+    if (orig != nullptr) {
+        env_writer::setenv(name, saved.c_str(), 1);
+    }
+}
+
 // h1452: GGML_GAUDI_MOE_SLOT_MERGE is default ON (the not_zero form): unset,
 // empty and any value but exactly "0" are ON; exactly "0" is the same-binary
 // OFF arm. Read once in backend_knobs.
@@ -2353,6 +2381,274 @@ TEST(knobs, h1452_moe_slot_merge_knob_default_on_not_zero) {
     if (orig != nullptr) {
         env_writer::setenv(name, saved.c_str(), 1);
     }
+}
+
+// h1451 Stage B: GGML_GAUDI_ROUTER_NORM_FUSED is default ON (the not_zero
+// form) with the same parse as GGML_GAUDI_ROUTER_NORM_EXACT;
+// router_norm_fused_armed() honours it ONLY when
+// GGML_GAUDI_ROUTER_NORM_EXACT is also on.
+TEST(knobs, h1451_router_norm_fused_knob_default_on_not_zero_and_requires_exact) {
+    using ggml::gaudi::backend_knobs;
+    using ggml::gaudi::router_norm_fused_armed;
+    const char *      fname = "GGML_GAUDI_ROUTER_NORM_FUSED";
+    const char *      ename = "GGML_GAUDI_ROUTER_NORM_EXACT";
+    const char *      of    = std::getenv(fname);
+    const char *      oe    = std::getenv(ename);
+    const std::string sf    = of != nullptr ? of : "";
+    const std::string se    = oe != nullptr ? oe : "";
+
+    // both unset: both default ON and the fused chain is armed
+    env_writer::unsetenv(ename);
+    env_writer::unsetenv(fname);
+    EXPECT_TRUE(backend_knobs::instance().router_norm_exact()) << "exact unset defaults ON";
+    EXPECT_TRUE(backend_knobs::instance().router_norm_fused()) << "fused unset defaults ON";
+    EXPECT_TRUE(router_norm_fused_armed()) << "both unset arms the fused chain";
+
+    // the fused parse: unset/empty/any but "0" are ON, exactly "0" is OFF
+    env_writer::setenv(fname, "", 1);
+    EXPECT_TRUE(backend_knobs::instance().router_norm_fused()) << "empty is ON";
+    env_writer::setenv(fname, "0", 1);
+    EXPECT_FALSE(backend_knobs::instance().router_norm_fused()) << "exactly \"0\" is OFF";
+    EXPECT_FALSE(router_norm_fused_armed()) << "fused \"0\" must not arm";
+    for (const char * v : { "1", "on", "yes" }) {
+        env_writer::setenv(fname, v, 1);
+        EXPECT_TRUE(backend_knobs::instance().router_norm_fused()) << "\"" << v << "\"";
+        EXPECT_TRUE(router_norm_fused_armed()) << "exact unset (ON) + fused \"" << v << "\" arms";
+    }
+    // exact "0" disarms the chain even with the fused knob on
+    env_writer::setenv(ename, "0", 1);
+    env_writer::setenv(fname, "1", 1);
+    EXPECT_TRUE(backend_knobs::instance().router_norm_fused());
+    EXPECT_FALSE(backend_knobs::instance().router_norm_exact());
+    EXPECT_FALSE(router_norm_fused_armed());
+    // fused restored unset (default ON), exact still "0": still not armed
+    env_writer::unsetenv(fname);
+    EXPECT_TRUE(backend_knobs::instance().router_norm_fused()) << "fused restored unset";
+    EXPECT_FALSE(router_norm_fused_armed()) << "exact \"0\" still disarms";
+    // both restored unset: default ON and armed again
+    env_writer::unsetenv(ename);
+    EXPECT_TRUE(backend_knobs::instance().router_norm_exact()) << "exact restored unset";
+    EXPECT_TRUE(router_norm_fused_armed()) << "both restored unset arms again";
+
+    if (of != nullptr) {
+        env_writer::setenv(fname, sf.c_str(), 1);
+    }
+    if (oe != nullptr) {
+        env_writer::setenv(ename, se.c_str(), 1);
+    }
+    backend_knobs::instance().reset();
+}
+
+// h1451 Stage A: the shared router form predicates (gaudi-router-claim.h).
+// Positives at the Qwen4 decode shapes: the C72 chain
+//   weights {8,1} reshape -> SUM_ROWS {1,1} -> CLAMP [2^-14, +inf] -> DIV [8,1]/[1,1]
+// plus the Stage B/C plain SOFT_MAX {256,1} (no mask/sinks, scale 1, max_bias 0)
+// and DESC ARGSORT {256,1}.  Negatives: prefill (token axis > 1), other shapes,
+// clamp bounds other than 2^-14/+inf, non-f32, mask/scale/max_bias/sinks on
+// SOFT_MAX, ASC/other ARGSORT, wrong op and null.
+TEST(knobs, h1451_router_claim_form_predicates_model_shapes_and_refusals) {
+    struct ggml_init_params ip = {
+        /*.mem_size   =*/ ggml_tensor_overhead() * 256 + ggml_graph_overhead(),
+        /*.mem_buffer =*/ nullptr,
+        /*.no_alloc   =*/ true,
+    };
+    ggml_context * ctx = ggml_init(ip);
+    ASSERT_NE(ctx, nullptr);
+
+    using ggml::gaudi::router_argsort_refusal;
+    using ggml::gaudi::router_clamp_refusal;
+    using ggml::gaudi::router_div_refusal;
+    using ggml::gaudi::router_norm_claim_refusal;
+    using ggml::gaudi::router_soft_max_refusal;
+    using ggml::gaudi::router_sum_rows_refusal;
+
+    const float kMin = 6.103515625e-5f;  // 2^-14
+    const float kInf = std::numeric_limits<float>::infinity();
+
+    // --- the model's C72 decode chain ---------------------------------------
+    ggml_tensor * raw_weights = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 1, 8, 1);
+    ggml_tensor * weights     = ggml_reshape_2d(ctx, raw_weights, 8, 1);
+    ggml_tensor * sum         = ggml_sum_rows(ctx, weights);
+    ggml_tensor * clamped     = ggml_clamp(ctx, sum, kMin, kInf);
+    ggml_tensor * norm        = ggml_div(ctx, weights, clamped);
+    ASSERT_EQ(weights->ne[0], 8);
+    ASSERT_EQ(weights->ne[1], 1);
+    ASSERT_EQ(sum->ne[0], 1);
+    ASSERT_EQ(sum->ne[1], 1);
+    ASSERT_EQ(clamped->ne[0], 1);
+    ASSERT_EQ(norm->ne[0], 8);
+    ASSERT_EQ(norm->ne[1], 1);
+    EXPECT_EQ(router_sum_rows_refusal(sum), nullptr) << "SUM_ROWS [8,1] -> [1,1]";
+    EXPECT_EQ(router_clamp_refusal(clamped), nullptr) << "CLAMP [1,1] min 2^-14 max +inf";
+    EXPECT_EQ(router_div_refusal(norm), nullptr) << "DIV [8,1] / [1,1]";
+    EXPECT_EQ(router_norm_claim_refusal(sum), nullptr);
+    EXPECT_EQ(router_norm_claim_refusal(clamped), nullptr);
+    EXPECT_EQ(router_norm_claim_refusal(norm), nullptr);
+
+    // --- prefill (token axis > 1) stays on the CPU ---------------------------
+    ggml_tensor * weights_pre = ggml_reshape_2d(ctx, ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 1, 8, 2), 8, 2);
+    ggml_tensor * sum_pre     = ggml_sum_rows(ctx, weights_pre);
+    ggml_tensor * clamp_pre   = ggml_clamp(ctx, sum_pre, kMin, kInf);
+    ggml_tensor * div_pre     = ggml_div(ctx, weights_pre, clamp_pre);
+    EXPECT_STREQ(router_sum_rows_refusal(sum_pre), "prefill refused: token axis > 1");
+    EXPECT_STREQ(router_clamp_refusal(clamp_pre), "prefill refused: token axis > 1");
+    EXPECT_STREQ(router_div_refusal(div_pre), "prefill refused: token axis > 1");
+    EXPECT_STREQ(router_clamp_refusal(ggml_clamp(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 1, 2), kMin, kInf)),
+                 "prefill refused: token axis > 1");
+    EXPECT_STREQ(router_sum_rows_refusal(ggml_sum_rows(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 8, 2))),
+                 "prefill refused: token axis > 1");
+
+    // --- other shapes --------------------------------------------------------
+    EXPECT_STREQ(router_sum_rows_refusal(ggml_sum_rows(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 4, 1))),
+                 "not the router weights shape {8,1}");
+    EXPECT_STREQ(router_clamp_refusal(ggml_clamp(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 2, 1), kMin, kInf)),
+                 "not the router sum shape {1,1}");
+    EXPECT_STREQ(router_div_refusal(ggml_div(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 4, 1),
+                                               ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 1, 1))),
+                 "not the router weights shape {8,1}");
+    EXPECT_STREQ(router_div_refusal(ggml_div(ctx, weights, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 2, 1))),
+                 "divisor not the {1,1} clamped sum");
+
+    // --- clamp bounds other than the router's (the "scale" parameter) --------
+    EXPECT_STREQ(router_clamp_refusal(ggml_clamp(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 1, 1), 0.0f, kInf)),
+                 "clamp min != 2^-14");
+    EXPECT_STREQ(router_clamp_refusal(ggml_clamp(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 1, 1), -0.0f, kInf)),
+                 "clamp min != 2^-14");
+    EXPECT_STREQ(router_clamp_refusal(ggml_clamp(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 1, 1), kMin, 1.0f)),
+                 "clamp max != +inf");
+    EXPECT_STREQ(router_clamp_refusal(ggml_clamp(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 1, 1), kMin,
+                                                 -std::numeric_limits<float>::infinity())),
+                 "clamp max != +inf");
+
+    // --- non-f32 -------------------------------------------------------------
+    EXPECT_STREQ(router_sum_rows_refusal(ggml_sum_rows(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_F16, 8, 1))),
+                 "not F32");
+    EXPECT_STREQ(router_clamp_refusal(ggml_clamp(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_F16, 1, 1), kMin, kInf)),
+                 "not F32");
+    EXPECT_STREQ(router_div_refusal(ggml_div(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_F16, 8, 1),
+                                               ggml_new_tensor_2d(ctx, GGML_TYPE_F16, 1, 1))),
+                 "not F32");
+
+    // --- wrong op / null -----------------------------------------------------
+    EXPECT_STREQ(router_norm_claim_refusal(nullptr), "null");
+    EXPECT_STREQ(router_norm_claim_refusal(weights), "not a Stage A router-norm op");
+    EXPECT_STREQ(router_sum_rows_refusal(nullptr), "not SUM_ROWS");
+    EXPECT_STREQ(router_clamp_refusal(weights), "not CLAMP");
+    EXPECT_STREQ(router_div_refusal(weights), "not DIV");
+
+    // --- Stage B/C shared forms: SOFT_MAX / ARGSORT --------------------------
+    ggml_tensor * logits   = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 256, 1);
+    ggml_tensor * sm       = ggml_soft_max(ctx, logits);
+    ggml_tensor * mask     = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 256, 1);
+    ggml_tensor * sm_mask  = ggml_soft_max_ext(ctx, logits, mask, 1.0f, 0.0f);
+    ggml_tensor * sm_scale = ggml_soft_max_ext(ctx, logits, nullptr, 0.5f, 0.0f);
+    ggml_tensor * sinks    = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 1);
+    ggml_soft_max_add_sinks(sm, sinks);
+    EXPECT_STREQ(router_soft_max_refusal(ggml_soft_max(ctx, logits)), nullptr) << "plain router SOFT_MAX";
+    EXPECT_STREQ(router_soft_max_refusal(sm_mask), "mask not supported");
+    EXPECT_STREQ(router_soft_max_refusal(sm_scale), "scale != 1.0");
+    EXPECT_STREQ(router_soft_max_refusal(sm), "sinks not supported");
+    EXPECT_STREQ(router_soft_max_refusal(ggml_soft_max(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 128, 1))),
+                 "not the router logits shape {256,1}");
+    EXPECT_STREQ(router_soft_max_refusal(ggml_soft_max(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 256, 2))),
+                 "prefill refused: token axis > 1");
+    EXPECT_STREQ(router_soft_max_refusal(ggml_soft_max(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_F16, 256, 1))),
+                 "not F32");
+    EXPECT_STREQ(router_soft_max_refusal(logits), "not SOFT_MAX");
+
+    ggml_tensor * arg_desc = ggml_argsort(ctx, logits, GGML_SORT_ORDER_DESC);
+    ggml_tensor * arg_asc  = ggml_argsort(ctx, logits, GGML_SORT_ORDER_ASC);
+    EXPECT_STREQ(router_argsort_refusal(arg_desc), nullptr) << "router ARGSORT DESC";
+    EXPECT_STREQ(router_argsort_refusal(arg_asc), "not DESC");
+    EXPECT_STREQ(router_argsort_refusal(ggml_argsort(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 128, 1),
+                                                      GGML_SORT_ORDER_DESC)),
+                 "not the router logits shape {256,1}");
+    EXPECT_STREQ(router_argsort_refusal(ggml_argsort(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 256, 2),
+                                                      GGML_SORT_ORDER_DESC)),
+                 "prefill refused: token axis > 1");
+    EXPECT_STREQ(router_argsort_refusal(logits), "not ARGSORT");
+
+    ggml_free(ctx);
+}
+
+// h1451 Stage A: the knob is read once in backend_knobs with the not_zero
+// parse (default ON); the claim and dispatch call the shared predicate, and
+// neither the dispatch path nor the predicate reads the environment or keeps
+// file-scope state.
+TEST(knobs, h1451_router_claim_knob_and_predicate_wiring) {
+    const std::string bknobs = read_file(std::string(GAUDI_SOURCE_DIR) + "/gaudi-backend-knobs.h");
+    ASSERT_FALSE(bknobs.empty());
+    const std::string bknobs_code = strip_cc_comments(bknobs);
+    EXPECT_NE(bknobs_code.find("not_zero(\"GGML_GAUDI_ROUTER_NORM_EXACT\")"), std::string::npos)
+        << "the knob is read once in backend_knobs with the not_zero parse (default ON)";
+    EXPECT_EQ(bknobs_code.find("knob_getenv(\"GGML_GAUDI_ROUTER_NORM_EXACT\")"),
+              std::string::npos)
+        << "backend_knobs reads its knobs through its own parse helpers";
+
+    for (const char * file : { "gaudi-ops.cpp", "ggml-gaudi.cpp", "gaudi-router-claim.h" }) {
+        const std::string text = read_file(std::string(GAUDI_SOURCE_DIR) + "/" + file);
+        ASSERT_FALSE(text.empty()) << file;
+        const std::string code = strip_cc_comments(text);
+        EXPECT_EQ(code.find("GGML_GAUDI_ROUTER_NORM_EXACT"), std::string::npos)
+            << file << " must not name the knob (backend_knobs owns the one read)";
+    }
+
+    const std::string gguf = read_file(std::string(GAUDI_SOURCE_DIR) + "/ggml-gaudi.cpp");
+    ASSERT_FALSE(gguf.empty());
+    const std::string gguf_code = strip_cc_comments(gguf);
+    EXPECT_NE(gguf_code.find("kb.router_norm_exact()"), std::string::npos);
+    EXPECT_NE(gguf_code.find("router_norm_claim_refusal(op)"), std::string::npos);
+
+    const std::string ops = read_file(std::string(GAUDI_SOURCE_DIR) + "/gaudi-ops.cpp");
+    ASSERT_FALSE(ops.empty());
+    const std::string ops_code = strip_cc_comments(ops);
+    EXPECT_NE(ops_code.find("case GGML_OP_SUM_ROWS:"), std::string::npos);
+    EXPECT_NE(ops_code.find("case GGML_OP_CLAMP:"), std::string::npos);
+    EXPECT_NE(ops_code.find("case GGML_OP_DIV:"), std::string::npos);
+    EXPECT_NE(ops_code.find("\"ggml_sum_rows_f32_exact\""), std::string::npos);
+    EXPECT_NE(ops_code.find("\"ggml_clamp_f32_exact\""), std::string::npos);
+    EXPECT_NE(ops_code.find("\"ggml_div_f32_exact\""), std::string::npos);
+    EXPECT_NE(ops_code.find("router_norm_claim_refusal(dst)"), std::string::npos);
+    // the dispatch cases sit before the switch default
+    const size_t div_case = ops_code.find("case GGML_OP_DIV:");
+    ASSERT_NE(div_case, std::string::npos);
+    const size_t dflt = ops_code.find("default:", div_case);
+    ASSERT_NE(dflt, std::string::npos);
+    EXPECT_LT(ops_code.find("case GGML_OP_SUM_ROWS:"), div_case);
+    EXPECT_LT(ops_code.find("case GGML_OP_CLAMP:"), div_case);
+    EXPECT_LT(div_case, dflt);
+
+    // h1451 Stage B: the fused knob is read once in backend_knobs with the
+    // not_zero parse (default ON); the chain header is the only reader of the
+    // two getters, and no dispatch/pass-fold source names the env knobs or
+    // reads getenv.
+    EXPECT_NE(bknobs_code.find("not_zero(\"GGML_GAUDI_ROUTER_NORM_FUSED\")"), std::string::npos)
+        << "the fused knob is read once in backend_knobs with the not_zero parse (default ON)";
+    EXPECT_EQ(bknobs_code.find("knob_getenv(\"GGML_GAUDI_ROUTER_NORM_FUSED\")"),
+              std::string::npos)
+        << "backend_knobs reads its knobs through its own parse helpers";
+    for (const char * file : { "gaudi-ops.cpp", "ggml-gaudi.cpp", "gaudi-router-claim.h",
+                               "gaudi-router-chain.h", "gaudi-pass-fold.h" }) {
+        const std::string text = read_file(std::string(GAUDI_SOURCE_DIR) + "/" + file);
+        ASSERT_FALSE(text.empty()) << file;
+        const std::string code = strip_cc_comments(text);
+        EXPECT_EQ(code.find("GGML_GAUDI_ROUTER_NORM_FUSED"), std::string::npos)
+            << file << " must not name the fused knob (backend_knobs owns the one read)";
+        EXPECT_EQ(code.find("GGML_GAUDI_ROUTER_NORM_EXACT"), std::string::npos)
+            << file << " must not name the exact knob (backend_knobs owns the one read)";
+    }
+    const std::string chain =
+        read_file(std::string(GAUDI_SOURCE_DIR) + "/gaudi-router-chain.h");
+    ASSERT_FALSE(chain.empty());
+    const std::string chain_code = strip_cc_comments(chain);
+    EXPECT_NE(chain_code.find("kb.router_norm_exact()"), std::string::npos);
+    EXPECT_NE(chain_code.find("kb.router_norm_fused()"), std::string::npos);
+    EXPECT_NE(chain_code.find("build_router_chain_plan"), std::string::npos);
+    EXPECT_NE(ops_code.find("\"ggml_router_norm_f32_exact\""), std::string::npos);
+    EXPECT_NE(ops_code.find("router_norm_fused_armed()"), std::string::npos);
+    EXPECT_NE(gguf_code.find("router_norm_fused_armed()"), std::string::npos);
+    EXPECT_NE(gguf_code.find("build_router_chain_plan"), std::string::npos);
+    EXPECT_NE(gguf_code.find("router_plan.absorbed("), std::string::npos);
 }
 
 // h1452: the route-C merge knob is read once in backend_knobs and never from

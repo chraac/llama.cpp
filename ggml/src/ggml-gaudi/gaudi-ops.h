@@ -304,6 +304,16 @@ struct gaudi_dispatch_state {
     // with a following ADD before it takes the launch; nothing else reads it.
     const struct ggml_tensor * next_node = nullptr;
 
+    // h1451 Stage B: the fused router chain context. graph_compute sets these
+    // from its per-graph router_chain_plan (gaudi-router-chain.h) just before
+    // dispatching the DIV node that absorbed SUM_ROWS -> CLAMP, and clears
+    // them for every other node. Non-null only on a fused chain head: the DIV
+    // dispatch then launches ggml_router_norm_f32_exact reading `weights` (the
+    // SUM_ROWS source) with the CLAMP node's bounds in `clamp`'s op_params.
+    // Both null on isolated DIV nodes and when the fused knob is off.
+    const struct ggml_tensor * router_chain_weights = nullptr;
+    const struct ggml_tensor * router_chain_clamp   = nullptr;
+
     // h1355: fused launches this graph has taken so far. It picks the fused
     // route's scratch slot, so two same-size fused launches of one pass (the
     // ffn gate and up, Kcur and Vcur) write different planes and the launcher

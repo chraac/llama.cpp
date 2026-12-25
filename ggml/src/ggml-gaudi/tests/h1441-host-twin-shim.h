@@ -137,8 +137,8 @@ typedef const h1441_host_tensor * tensor;
 
 namespace h1441_host {
 
-inline int g_offset[5] = { 0, 0, 0, 0, 0 };
-inline int g_size[5]   = { 1, 1, 1, 1, 1 };
+inline thread_local int g_offset[5] = { 0, 0, 0, 0, 0 };
+inline thread_local int g_size[5]   = { 1, 1, 1, 1, 1 };
 
 inline void set_index_space(const int offset[5], const int size[5]) {
     for (int i = 0; i < 5; i++) {

@@ -39,6 +39,8 @@
 #include "gaudi-moe-slot-gate.h"  // h1450 route C: the shared slot-path predicate
 #include "gaudi-ops-knobs.h"  // h1327: every knob read once, in one constructor
 #include "gaudi-backend-knobs.h"  // h1409: GGML_GAUDI_FP8_TPC_PLANE (lazy expert plane)
+#include "gaudi-router-claim.h"  // h1451: the MoE router chain's decode form predicates
+#include "gaudi-router-chain.h"  // h1451 Stage B: the fused router chain plan + armed helper
 #include "gaudi-q6-kernel-name.h"
 #include "gaudi-q8-kernel-name.h"
 #include "gaudi-qids.h"           // h597: gaudi2_qid_dcore for the MME sync-object address
@@ -9523,6 +9525,105 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher &             l,
                     return false;
                 }
                 return desc_hc_post(l, dst);
+            }
+        case GGML_OP_SUM_ROWS:
+            {
+                // h1451 Stage A: the MoE router's row sum [8,1] -> [1,1] with
+                // the exact binary64 accumulator emulation
+                // (kernels/sum_rows_f32_exact_gaudi2.c). The shared predicate
+                // (gaudi-router-claim.h) admits only the model's decode shape;
+                // the default-ON (`=0` off) knob is read once in backend_knobs.
+                if (!ggml::gaudi::backend_knobs::instance().router_norm_exact() ||
+                    ggml::gaudi::router_norm_claim_refusal(dst) != nullptr || l.device_fd() < 0) {
+                    return false;
+                }
+                const ggml_tensor * a = dst->src[0];
+                auto d = ggml::gaudi::gaudi_build(l, "ggml_sum_rows_f32_exact", { 1 },
+                                                  ggml::gaudi::in(ggml::gaudi::flat(a)),
+                                                  ggml::gaudi::out(ggml::gaudi::flat(dst)));
+                d.n_tok = token_hint(a);
+                return l.launch(d) == 0;
+            }
+        case GGML_OP_CLAMP:
+            {
+                // h1451 Stage A: the router's [1,1] clamp, min = 2^-14 and
+                // max = +inf as session-cached scalar words (the same
+                // gaudi_scalar_f32 cache RMS_NORM's eps and SCALE's factor
+                // use). Exact raw-u32 body (kernels/clamp_f32_exact_gaudi2.c).
+                if (!ggml::gaudi::backend_knobs::instance().router_norm_exact() ||
+                    ggml::gaudi::router_norm_claim_refusal(dst) != nullptr || l.device_fd() < 0) {
+                    return false;
+                }
+                const ggml_tensor * a = dst->src[0];
+                float mn = 0.0f;
+                float mx = 0.0f;
+                memcpy(&mn, dst->op_params, sizeof(mn));
+                memcpy(&mx, dst->op_params + 1, sizeof(mx));
+                const uint64_t mn_va = ggml::gaudi::gaudi_scalar_f32(state, l.device_fd(), mn);
+                const uint64_t mx_va = ggml::gaudi::gaudi_scalar_f32(state, l.device_fd(), mx);
+                if (mn_va == 0 || mx_va == 0) {
+                    return false;
+                }
+                const uint32_t n = (uint32_t) ggml_nelements(dst);
+                auto d = ggml::gaudi::gaudi_build(
+                    l, "ggml_clamp_f32_exact", { (n + 63) / 64 }, ggml::gaudi::in(ggml::gaudi::flat(a)),
+                    ggml::gaudi::in(ggml::gaudi::raw_va(mn_va, { 1, 0, 0, 0, 0 }, 4)),
+                    ggml::gaudi::in(ggml::gaudi::raw_va(mx_va, { 1, 0, 0, 0, 0 }, 4)),
+                    ggml::gaudi::out(ggml::gaudi::flat(dst)));
+                d.n_tok = token_hint(a);
+                return l.launch(d) == 0;
+            }
+        case GGML_OP_DIV:
+            {
+                // h1451 Stage B: the absorbed router chain head. graph_compute
+                // set the chain context because this DIV's SUM_ROWS -> CLAMP
+                // chain was recognised and both upstream nodes were skipped;
+                // launch the fused exact kernel reading the SUM_ROWS source
+                // with the CLAMP node's bounds. Every runtime check here also
+                // held in the plan; a mismatch refuses rather than running the
+                // plain divide (sum_rows/clamp already skipped).
+                if (state.router_chain_clamp != nullptr || state.router_chain_weights != nullptr) {
+                    const ggml_tensor * w = state.router_chain_weights;
+                    const ggml_tensor * c = state.router_chain_clamp;
+                    if (!ggml::gaudi::router_norm_fused_armed() || w == nullptr || c == nullptr ||
+                        dst->op != GGML_OP_DIV || dst->src[0] != w || dst->src[1] != c ||
+                        ggml::gaudi::router_div_refusal(dst) != nullptr ||
+                        ggml::gaudi::router_clamp_refusal(c) != nullptr || l.device_fd() < 0) {
+                        return false;
+                    }
+                    float mn = 0.0f;
+                    float mx = 0.0f;
+                    memcpy(&mn, c->op_params, sizeof(mn));
+                    memcpy(&mx, c->op_params + 1, sizeof(mx));
+                    const uint64_t mn_va = ggml::gaudi::gaudi_scalar_f32(state, l.device_fd(), mn);
+                    const uint64_t mx_va = ggml::gaudi::gaudi_scalar_f32(state, l.device_fd(), mx);
+                    if (mn_va == 0 || mx_va == 0) {
+                        return false;
+                    }
+                    // One work item: the router weights are exactly {8,1} and
+                    // the kernel writes lanes 0..7 of the DIV destination.
+                    auto d = ggml::gaudi::gaudi_build(
+                        l, "ggml_router_norm_f32_exact", { 1 }, ggml::gaudi::in(ggml::gaudi::flat(w)),
+                        ggml::gaudi::in(ggml::gaudi::raw_va(mn_va, { 1, 0, 0, 0, 0 }, 4)),
+                        ggml::gaudi::in(ggml::gaudi::raw_va(mx_va, { 1, 0, 0, 0, 0 }, 4)),
+                        ggml::gaudi::out(ggml::gaudi::flat(dst)));
+                    d.n_tok = token_hint(w);
+                    return l.launch(d) == 0;
+                }
+                // h1451 Stage A: the router's [8,1] / [1,1] broadcast divide
+                // with the exact integer quotient (kernels/div_f32_exact_gaudi2.c).
+                if (!ggml::gaudi::backend_knobs::instance().router_norm_exact() ||
+                    ggml::gaudi::router_norm_claim_refusal(dst) != nullptr || l.device_fd() < 0) {
+                    return false;
+                }
+                const ggml_tensor * a = dst->src[0];
+                const ggml_tensor * b = dst->src[1];
+                const uint32_t n = (uint32_t) ggml_nelements(dst);
+                auto d = ggml::gaudi::gaudi_build(
+                    l, "ggml_div_f32_exact", { (n + 63) / 64 }, ggml::gaudi::in(ggml::gaudi::flat(a)),
+                    ggml::gaudi::in(ggml::gaudi::flat(b)), ggml::gaudi::out(ggml::gaudi::flat(dst)));
+                d.n_tok = token_hint(a);
+                return l.launch(d) == 0;
             }
         default:
             return false;
