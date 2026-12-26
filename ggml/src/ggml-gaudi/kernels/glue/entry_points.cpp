@@ -3352,7 +3352,7 @@ tpc_lib_api::GlueCodeReturn instantiate_gdn_block_f32(const tpc_lib_api::HabanaK
 // h1269: the fused GDN body selected by
 // GGML_GAUDI_GDN_KERNEL=ggml_gated_delta_net_f32_fused. Same 7-in/2-out operand
 // order and validation as the block tower, but the body keeps the shipped
-// 2-block grid (tests/gated_delta_net_f32_fused_gaudi2.c).
+// 2-block grid (kernels/gated_delta_net_f32_fused_gaudi2.c).
 tpc_lib_api::GlueCodeReturn instantiate_gated_delta_net_f32_fused(
     const tpc_lib_api::HabanaKernelParams *  in_defs,
     tpc_lib_api::HabanaKernelInstantiation * out_defs) {

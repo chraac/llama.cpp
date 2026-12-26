@@ -61,36 +61,19 @@ foreach(k gemv_q4_0_blk128bias_xr_r256_c0x2 gemv_q4_0_blk128shuf_xp_r768_c0x2 ge
     # the shipped kernels; everything else compiles from this directory.
     set(k_src_dir ${CMAKE_CURRENT_SOURCE_DIR})
     # h1390: the retired GDN timing/ablation probe variants were removed with
-    # their sources; the surviving tests/ GDN bodies are rb16 (register-blocked)
-    # and fused (the block tower's 4-row body), both sim-tested.
-    if(k STREQUAL "gated_delta_net_f32_rb16"
-       # h401: the 4-row fused body (h392) is a probe body selected by name
-       # (GGML_GAUDI_GDN_KERNEL); it lives under tests/.
-       OR k MATCHES "^gated_delta_net_f32_fused$"
-       # h481: the Q4_0 GEMV with the bias epilogue is a probe body (own ELF,
-       # opt-in by GGML_GAUDI_GEMV_BIAS); it lives under tests/ too.
-       OR k MATCHES "^gemv_q4_0_bias$"
-       # h971: the bias + softplus + scale epilogue variant (own ELF, opt-in
-       # by GGML_GAUDI_GEMV_SP); same tests/ home as the h481 body.
-       OR k MATCHES "^gemv_q4_0_bias_sp$"
-       # h992: the log1p-accurate softplus variant (own ELF, opt-in by
-       # GGML_GAUDI_GEMV_SP); same tests/ home.
-       OR k MATCHES "^gemv_q4_0_bias_splp$"
+    # their sources. h1460: the shipped GDN bodies (rb16, fused) and the other
+    # production bodies moved from tests/ to kernels/ beside their shipped
+    # siblings; the tests/ list below is probes, controls and witnesses only.
+    if(k MATCHES "^gemv_q4_0_bias_sp$"
+       # h971: the bias + softplus + scale epilogue probe (own ELF, opt-in
+       # by name; tests/ home).
+       OR k MATCHES "^gemv_q4_0_bias_splp_reord$"
        # h1047: the garbage-body exactness arm -- the shipped log1p softplus
        # body with one reversed-accumulation defect (own ELF, opt-in by
        # GGML_GAUDI_GEMV_SP_KERNEL); same tests/ home.
-       OR k MATCHES "^gemv_q4_0_bias_splp_reord$"
+       OR k MATCHES "^gemv_q4_0_bias_splp_negbias$"
        # h1058: a SECOND defect class (bias sign flip) for the exact gate's
        # coverage; own ELF under tests/, opt-in by GGML_GAUDI_GEMV_SP_KERNEL.
-       OR k MATCHES "^gemv_q4_0_bias_splp_negbias$"
-       # h1239 item 3: the reader-only fused body (own ELF, the shipped fused
-       # residual body since h1253; same tests/ home).
-       OR k MATCHES "^gemv_q4_0_blk128bias_xr$"
-       # decode-optimization-phase4 item A: the fused residual body at a
-       # 256-row work item with its c0 loop unrolled by 2 (own ELF, no glue,
-       # loaded by name from the stage_probe fixture or gated by
-       # GGML_GAUDI_GEMV_FFN_OUT_R256).
-       OR k STREQUAL "gemv_q4_0_blk128bias_xr_r256_c0x2"
        # h1265: gemv_q4_0_blk128half (the h1064 half-item body) was retired.
        # h570: the q4_K / Q8_0 -> f16 dequant pass probes (loaded by name from
        # the dequant_perf rung; no sim test, no glue/blob entry) live under tests/.
@@ -158,9 +141,7 @@ foreach(k gemv_q4_0_blk128bias_xr_r256_c0x2 gemv_q4_0_blk128shuf_xp_r768_c0x2 ge
        OR k STREQUAL "h1317_seqprobe"
        # h1413: the const-x timing control twin of gemv_iq4_xs_lanes (card-only,
        # loaded by name through GGML_GAUDI_IQX_KERNEL; no glue blob, no sim test).
-       OR k STREQUAL "gemv_iq4_xs_lanes_constxprobe"
-       # h1422 Job 2: the unrolled cast bodies (own ELFs, GGML_GAUDI_CAST_BODY).
-       OR k MATCHES "^cast_(f16_to_f32_u4|f32_to_bf16_u2)$")
+       OR k STREQUAL "gemv_iq4_xs_lanes_constxprobe")
         set(k_src_dir ${CMAKE_CURRENT_SOURCE_DIR}/tests)
     endif()
     set(k_compile_outputs ${CMAKE_CURRENT_BINARY_DIR}/${k}_gaudi2.o)
@@ -1277,11 +1258,11 @@ endforeach()
 # exactly, so the object's .text is unchanged.
 add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/gemv_q4_0_blk128bias_gaudi2.o
     COMMAND ${CMAKE_COMMAND} -E copy
-            ${CMAKE_CURRENT_SOURCE_DIR}/tests/gemv_q4_0_blk128bias_gaudi2.c
+            ${CMAKE_CURRENT_SOURCE_DIR}/gemv_q4_0_blk128bias_gaudi2.c
             ${CMAKE_CURRENT_BINARY_DIR}/gemv_q4_0_blk128bias_gaudi2.c
     COMMAND ${TPC_CLANG_SPILL} -Wall -march=gaudi2 -O2 -c ./gemv_q4_0_blk128bias_gaudi2.c
     WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
-    DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/tests/gemv_q4_0_blk128bias_gaudi2.c
+    DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/gemv_q4_0_blk128bias_gaudi2.c
             ${CMAKE_CURRENT_SOURCE_DIR}/sync_gaudi2.h
     VERBATIM)
 add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/gemv_q4_0_blk128bias_gaudi2.tpcasm
@@ -1329,11 +1310,14 @@ add_custom_target(gemv_q4_0_lanes_tok_blk128probe-elf
 # reset before the store and the counter index (1 -> 0). Probe by name only
 # (GGML_GAUDI_CPY_PACKED_KERNEL=ggml_copy_packed_f32_sqz0probe); nothing ships.
 add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/copy_packed_f32_sqz0probe_gaudi2.o
+    COMMAND ${CMAKE_COMMAND} -E copy
+            ${CMAKE_CURRENT_SOURCE_DIR}/copy_packed_f32_sqz0probe_gaudi2.c
+            ${CMAKE_CURRENT_BINARY_DIR}/copy_packed_f32_sqz0probe_gaudi2.c
     COMMAND ${TPC_CLANG_SPILL} -Wall -march=gaudi2 -O2 -I${CMAKE_CURRENT_SOURCE_DIR}
-            -c ${CMAKE_CURRENT_SOURCE_DIR}/tests/copy_packed_f32_sqz0probe_gaudi2.c
+            -c ./copy_packed_f32_sqz0probe_gaudi2.c
             -o ./copy_packed_f32_sqz0probe_gaudi2.o
     WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
-    DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/tests/copy_packed_f32_sqz0probe_gaudi2.c
+    DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/copy_packed_f32_sqz0probe_gaudi2.c
             ${CMAKE_CURRENT_SOURCE_DIR}/sync_gaudi2.h
     VERBATIM)
 add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/copy_packed_f32_sqz0probe_gaudi2.tpcasm

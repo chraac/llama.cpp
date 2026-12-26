@@ -359,7 +359,7 @@ enum ggml_gaudi2_kernel : uint32_t {
 constexpr uint32_t GGML_GAUDI_GDN_ROW_BLOCKS = 2;
 constexpr uint32_t GGML_GAUDI_GDN_UJ8_ROW_BLOCKS = 8;
 constexpr uint32_t GGML_GAUDI_GDN_BLOCK_ROW_BLOCKS = 8;
-// h1269: the fused GDN body (tests/gated_delta_net_f32_fused_gaudi2.c) keeps
+// h1269: the fused GDN body (kernels/gated_delta_net_f32_fused_gaudi2.c) keeps
 // the shipped 2-block grid, not the block tower's 8.
 constexpr uint32_t GGML_GAUDI_GDN_FUSED_ROW_BLOCKS = 2;
 
