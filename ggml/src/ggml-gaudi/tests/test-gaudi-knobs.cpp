@@ -2848,3 +2848,38 @@ TEST(knobs, h1456_moe_slot_wide_dispatch_census) {
     EXPECT_NE(slot_dispatch.find("\"ggml_moe_f8_slot_gemv_kc\""), std::string::npos)
         << "the base kernel name stays in the dispatch";
 }
+
+// h1457 default flip: GGML_GAUDI_MME_LIST_CACHE is default ON (the backend's
+// not-zero convention, as GGML_GAUDI_MME_CB_RESIDENT): unset, empty and any
+// value other than exactly "0" are ON; exactly "0" opts out. The pure parse is
+// scal_mme_list_cache_value_on; scal_pass_knobs reads it once via once<bool>.
+TEST(knobs, h1457_mme_list_cache_knob_default_on_not_zero) {
+    using ggml::gaudi::scal_mme_list_cache_value_on;
+    using ggml::gaudi::scal_pass_knobs;
+    const char *      name  = "GGML_GAUDI_MME_LIST_CACHE";
+    const char *      orig  = std::getenv(name);
+    const std::string saved = orig != nullptr ? orig : "";
+
+    EXPECT_TRUE(scal_mme_list_cache_value_on(nullptr)) << "unset is ON (flagless default)";
+    EXPECT_TRUE(scal_mme_list_cache_value_on("")) << "empty is ON";
+    EXPECT_FALSE(scal_mme_list_cache_value_on("0")) << "exactly \"0\" opts out";
+    for (const char * v : { "1", "on", "00", "0x0", "false" }) {
+        EXPECT_TRUE(scal_mme_list_cache_value_on(v)) << "\"" << v << "\" is ON";
+    }
+
+    env_writer::unsetenv(name);
+    EXPECT_TRUE(scal_pass_knobs::instance().mme_list_cache()) << "unset is ON (flagless default)";
+    env_writer::setenv(name, "", 1);
+    EXPECT_TRUE(scal_pass_knobs::instance().mme_list_cache()) << "empty is ON";
+    env_writer::setenv(name, "0", 1);
+    EXPECT_FALSE(scal_pass_knobs::instance().mme_list_cache()) << "exactly \"0\" opts out";
+    for (const char * v : { "1", "on", "00", "0x0" }) {
+        env_writer::setenv(name, v, 1);
+        EXPECT_TRUE(scal_pass_knobs::instance().mme_list_cache()) << "\"" << v << "\" is ON";
+    }
+    env_writer::unsetenv(name);
+    EXPECT_TRUE(scal_pass_knobs::instance().mme_list_cache()) << "restored unset is ON";
+    if (orig != nullptr) {
+        env_writer::setenv(name, saved.c_str(), 1);
+    }
+}

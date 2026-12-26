@@ -2011,12 +2011,13 @@ bool scal_tpc_pass_submit(int fd, const scal_pass_chunk * chunks, size_t n, cons
     // when every CB it references has the same prefix layout. No form is
     // special-cased here: the launcher only sets the bit under form 5.
     //
-    // h1457: GGML_GAUDI_MME_LIST_CACHE (default OFF) makes a dense
+    // h1457: GGML_GAUDI_MME_LIST_CACHE (default ON; "0" opts out) makes a dense
     // single-record MME pass cacheable. `cache_home` is the process-level
     // decision the list home's size is taken from; `cache_active` is this
-    // pass's decision, which with the knob off is today's `&& o.mmes.empty()`
-    // byte for byte. With the knob on an ineligible MME pass still allocates
-    // the full home (cache_home true) so a later eligible pass can use it.
+    // pass's decision, which with the knob opted out is today's
+    // `&& o.mmes.empty()` byte for byte. With the knob on (the default) an
+    // ineligible MME pass still allocates the full home (cache_home true) so a
+    // later eligible pass can use it.
     const bool mme_list_cache = scal_pass_knobs::instance().mme_list_cache();
     bool       cache_home     = scal_list_cache_home_wanted(cfg.on, home, !o.mmes.empty(), mme_list_cache);
     bool       cache_active   = cache_home && (o.mmes.empty() || scal_list_cache_mme_eligible(o, n));

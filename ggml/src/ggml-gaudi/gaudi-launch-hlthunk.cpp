@@ -8541,9 +8541,9 @@ class hlthunk_launcher final : public launcher {
         // dispatch at the anchor the claim recorded (the chunks queued before
         // it are its cast; the widen/trim follow it). h1457: scal_tpc_pass_
         // submit keeps the list cache off for an MME pass unless
-        // GGML_GAUDI_MME_LIST_CACHE is on and the pass is a dense single-record
-        // one; a cb_deferred (batched-MoE) record is flagged below and stays
-        // uncached.
+        // GGML_GAUDI_MME_LIST_CACHE is on (the default; "0" opts out) and the
+        // pass is a dense single-record one; a cb_deferred (batched-MoE)
+        // record is flagged below and stays uncached.
         // h1357: read the flush's captured cursor, not the live pending members
         // -- batch_flush() took ownership of them before the submit, so the
         // store site can still see this pass's dispatch after the submit.

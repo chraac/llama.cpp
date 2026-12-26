@@ -2936,12 +2936,14 @@ TEST(ScalListCacheHost, MmeEligibilityPredicate) {
         o.mmes[0].n_mon             = scal_pass_mme::mme_max_mon;
         EXPECT_TRUE(scal_list_cache_mme_eligible(o, n));
     }
-    // Knob parse: default OFF; only unset/empty/exactly "0" is OFF.
-    EXPECT_FALSE(scal_mme_list_cache_value_on(nullptr));
-    EXPECT_FALSE(scal_mme_list_cache_value_on(""));
+    // Knob parse: default ON (the backend's not-zero convention); unset, empty
+    // and any value other than exactly "0" are ON; exactly "0" opts out.
+    EXPECT_TRUE(scal_mme_list_cache_value_on(nullptr));
+    EXPECT_TRUE(scal_mme_list_cache_value_on(""));
     EXPECT_FALSE(scal_mme_list_cache_value_on("0"));
-    EXPECT_TRUE(scal_mme_list_cache_value_on("1"));
-    EXPECT_TRUE(scal_mme_list_cache_value_on("on"));
+    for (const char * v : { "1", "on", "00", "0x0", "false" }) {
+        EXPECT_TRUE(scal_mme_list_cache_value_on(v)) << "'" << v << "'";
+    }
 
     // The knob class reads the same parse once (env_writer resets the cached
     // value). Save and restore the process environment around the check.
@@ -2950,7 +2952,9 @@ TEST(ScalListCacheHost, MmeEligibilityPredicate) {
         const bool        had   = orig != nullptr;
         const std::string saved = had ? std::string(orig) : std::string();
         env_writer::unsetenv("GGML_GAUDI_MME_LIST_CACHE");
-        EXPECT_FALSE(scal_pass_knobs::instance().mme_list_cache());
+        EXPECT_TRUE(scal_pass_knobs::instance().mme_list_cache());
+        env_writer::setenv("GGML_GAUDI_MME_LIST_CACHE", "", 1);
+        EXPECT_TRUE(scal_pass_knobs::instance().mme_list_cache());
         env_writer::setenv("GGML_GAUDI_MME_LIST_CACHE", "1", 1);
         EXPECT_TRUE(scal_pass_knobs::instance().mme_list_cache());
         env_writer::setenv("GGML_GAUDI_MME_LIST_CACHE", "0", 1);
@@ -3414,11 +3418,13 @@ TEST(ScalListCacheHost, TpcOnlyBehaviourIsUnchangedByMmeAdmission) {
     EXPECT_EQ(cache.mme_seen_once(), 0u);
 }
 
-// h1457: with GGML_GAUDI_MME_LIST_CACHE unset (or "0") an MME pass never wants
-// the cache's home and is never cache active, so it stays on the base plain
-// path byte for byte; a TPC-only pass's decision is identical for either knob
+// h1457: GGML_GAUDI_MME_LIST_CACHE is default ON (the backend's not-zero
+// convention): unset, empty and any value other than exactly "0" are ON;
+// exactly "0" opts out. With the knob opted out an MME pass never wants the
+// cache's home and is never cache active, so it stays on the base plain path
+// byte for byte; a TPC-only pass's decision is identical for either knob
 // value, and the admission rule applies only to an eligible MME pass.
-TEST(ScalListCacheHost, KnobUnsetLeavesMmePassesOnTheBasePlainPath) {
+TEST(ScalListCacheHost, MmeListCacheKnobDefaultOnAndOptOutPlainPath) {
     scal_pass_opts mme{};
     mme.recipe_base_va = 0x10000u;
     mme.mmes.push_back(dense_mme_test_record(1));
@@ -3429,28 +3435,35 @@ TEST(ScalListCacheHost, KnobUnsetLeavesMmePassesOnTheBasePlainPath) {
 
     const scal_list_cache_cfg cfg = scal_list_cache_parse(nullptr);  // cache default ON
     EXPECT_TRUE(cfg.on);
-    // Knob OFF: an MME pass never wants the cache home -> never cache active
-    // (the submit's `cache_active = cache_home && ...` is false: base path).
+    // Knob opted out ("0"): an MME pass never wants the cache home -> never
+    // cache active (the submit's `cache_active = cache_home && ...` is false:
+    // base path).
     const bool cache_home_knob_off = scal_list_cache_home_wanted(cfg.on, scal_pass_list_home::scal_dram, true, false);
     EXPECT_FALSE(cache_home_knob_off);
     EXPECT_FALSE(cache_home_knob_off && (!mme.mmes.empty() || scal_list_cache_mme_eligible(mme, 3)));
-    EXPECT_TRUE(scal_list_cache_mme_eligible(mme, 3));  // eligible, yet the knob keeps it off
+    EXPECT_TRUE(scal_list_cache_mme_eligible(mme, 3));  // eligible, yet the opt-out keeps it off
     // A TPC-only pass wants the cache home identically for either knob value.
     EXPECT_TRUE(scal_list_cache_home_wanted(cfg.on, scal_pass_list_home::scal_dram, false, false));
     EXPECT_EQ(scal_list_cache_home_wanted(cfg.on, scal_pass_list_home::scal_dram, false, false),
               scal_list_cache_home_wanted(cfg.on, scal_pass_list_home::scal_dram, false, true));
-    // Knob ON: an eligible MME pass wants the home and can become cache active.
+    // Knob ON (the default): an eligible MME pass wants the home and can become
+    // cache active.
     EXPECT_TRUE(scal_list_cache_home_wanted(cfg.on, scal_pass_list_home::scal_dram, true, true));
 
-    // The process knob read: unset and "0" are OFF, any other value is ON.
+    // The process knob read: unset, empty and any value other than exactly "0"
+    // are ON; exactly "0" opts out.
     const char *      orig  = knob_getenv("GGML_GAUDI_MME_LIST_CACHE");
     const bool        had   = orig != nullptr;
     const std::string saved = had ? std::string(orig) : std::string();
     env_writer::unsetenv("GGML_GAUDI_MME_LIST_CACHE");
-    EXPECT_FALSE(scal_pass_knobs::instance().mme_list_cache());
+    EXPECT_TRUE(scal_pass_knobs::instance().mme_list_cache());
+    env_writer::setenv("GGML_GAUDI_MME_LIST_CACHE", "", 1);
+    EXPECT_TRUE(scal_pass_knobs::instance().mme_list_cache());
     env_writer::setenv("GGML_GAUDI_MME_LIST_CACHE", "0", 1);
     EXPECT_FALSE(scal_pass_knobs::instance().mme_list_cache());
     env_writer::setenv("GGML_GAUDI_MME_LIST_CACHE", "1", 1);
+    EXPECT_TRUE(scal_pass_knobs::instance().mme_list_cache());
+    env_writer::setenv("GGML_GAUDI_MME_LIST_CACHE", "on", 1);
     EXPECT_TRUE(scal_pass_knobs::instance().mme_list_cache());
     if (had) {
         env_writer::setenv("GGML_GAUDI_MME_LIST_CACHE", saved.c_str(), 1);

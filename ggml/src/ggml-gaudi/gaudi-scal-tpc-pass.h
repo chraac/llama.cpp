@@ -836,11 +836,13 @@ inline bool scal_list_cache_active(bool cfg_on, scal_pass_list_home home) {
 }
 
 // h1457: GGML_GAUDI_MME_LIST_CACHE — allow dense single-record MME passes into
-// the scal list cache. OFF by default: unset, empty or exactly "0" is OFF (the
-// pre-h1457 path byte for byte); any other value is ON. Pure so the host test
-// can exercise every arm without the process environment.
+// the scal list cache. Default ON (the backend's not-zero convention, as
+// GGML_GAUDI_MME_CB_RESIDENT): unset, empty and any value other than exactly
+// "0" are ON; exactly "0" is the opt-out (the pre-h1457 path byte for byte).
+// Pure so the host test can exercise every arm without the process
+// environment.
 inline bool scal_mme_list_cache_value_on(const char * v) {
-    return v != nullptr && v[0] != '\0' && std::strcmp(v, "0") != 0;
+    return v == nullptr || v[0] == '\0' || std::strcmp(v, "0") != 0;
 }
 
 // h1457: may this pass use the list cache when the MME list cache knob is on?

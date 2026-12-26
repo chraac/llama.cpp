@@ -205,10 +205,11 @@ class scal_pass_knobs {
     }
 
     // h1457: GGML_GAUDI_MME_LIST_CACHE — allow dense single-record MME passes
-    // into the scal list cache. OFF by default: unset, empty or exactly "0" is
-    // OFF (the pre-h1457 path byte for byte); any other value is ON. The parse
-    // is the pure scal_mme_list_cache_value_on so the host test can exercise
-    // every arm; read ONCE here, like every other scal-pass knob.
+    // into the scal list cache. Default ON (the backend's not-zero convention):
+    // unset, empty and any value other than exactly "0" are ON; exactly "0" is
+    // the opt-out (the pre-h1457 path byte for byte). The parse is the pure
+    // scal_mme_list_cache_value_on so the host test can exercise every arm;
+    // read ONCE here, like every other scal-pass knob.
     bool mme_list_cache() {
         return read(mme_list_cache_, []() -> bool {
             return scal_mme_list_cache_value_on(knob_getenv("GGML_GAUDI_MME_LIST_CACHE"));
