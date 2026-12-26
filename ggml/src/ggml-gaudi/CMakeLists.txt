@@ -355,6 +355,20 @@ if (GGML_GAUDI_TESTS)
             target_link_libraries(test-gaudi-mme-desc PRIVATE GTest::gtest_main)
         endif()
 
+        # h1455: the dense MME claim's command-block residency core, device-free.
+        # Drives the real table with a fake allocate/upload sink and the real
+        # plan/bind/build path: asserts upload counts and exact bytes, the cap
+        # and failure fallbacks, token validation and the L10 replay rules.
+        if (TARGET ggml-gaudi-mme-obj)
+            add_executable(test-gaudi-mme-resident tests/test-gaudi-mme-resident.cpp
+                $<TARGET_OBJECTS:ggml-gaudi-mme-obj>)
+            target_include_directories(test-gaudi-mme-resident PRIVATE
+                ${CMAKE_CURRENT_SOURCE_DIR}
+                ${CMAKE_CURRENT_SOURCE_DIR}/..)
+            target_link_libraries(test-gaudi-mme-resident PRIVATE GTest::gtest_main)
+            add_test(NAME test-gaudi-mme-resident COMMAND test-gaudi-mme-resident)
+        endif()
+
         # h1363: the host half of the resident f16 copy. Compiles
         # gaudi-f16-copy.cpp with GAUDI_F16_COPY_HOST_ONLY (no device upload /
         # repack deps) and checks every element of the [N][K] K-contiguous plane

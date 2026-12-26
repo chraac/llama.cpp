@@ -37,6 +37,8 @@
 #include <type_traits>
 #include <vector>
 
+#include "gaudi-mme-resident.h"  // h1455: device-free MME CB residency core + bridge types
+
 struct ggml_tensor;  // global forward decl; keep this header ggml-header-free
 
 // ---------------------------------------------------------------------------
@@ -122,6 +124,14 @@ const char * knob_getenv(const char * name);
 // the default flip is its own commit after the card gate. Pure: the caller
 // supplies the knob value.
 inline bool build_cache_knob_on(const char * v) {
+    return v != nullptr && v[0] != '\0' && std::strcmp(v, "0") != 0;
+}
+
+// h1455: GGML_GAUDI_MME_CB_RESIDENT, the dense MME claim command-block
+// residency opt-in. Strict opt-in (default OFF): absent, empty and exactly "0"
+// are OFF; any other non-empty value is ON. Pure parse: the hlthunk launcher
+// calls it once in its constructor and the per-claim path reads the member.
+inline bool mme_cb_resident_knob_on(const char * v) {
     return v != nullptr && v[0] != '\0' && std::strcmp(v, "0") != 0;
 }
 
@@ -779,6 +789,27 @@ class launcher {
     mutable std::mutex         scratch_track_mu_;
     std::vector<scratch_track> scratch_track_;
 };
+
+// ---------------------------------------------------------------------------
+// h1455 — dense MME claim command-block residency bridges.
+//
+// The hlthunk launcher owns one immutable 4 KiB device page per distinct dense
+// claim and a per-launcher token table (gaudi-mme-resident.h). Eligible dense
+// calls only (`!fast_moe`, no pinned base, scal-backed merged in-pass path,
+// GGML_GAUDI_MME_CB_RESIDENT ON, default OFF). A launcher that is not the
+// scal-backed hlthunk one (mock, CI stub, scal seam off) answers false / token
+// 0, so every caller keeps the shared slot-3 path byte for byte.
+// ---------------------------------------------------------------------------
+bool gaudi_launcher_mme_cb_resident_enabled(launcher & l);
+mme::mme_cb_resident_result gaudi_launcher_mme_cb_resident_acquire(launcher & l,
+                                                                   const mme::mme_cb_resident_key & key,
+                                                                   mme::mme_cb_resident_builder & builder);
+bool gaudi_launcher_mme_cb_resident_validate(launcher & l, uint64_t token, uint64_t cb_dev_va,
+                                             uint32_t recipe_base_offset, uint64_t digest);
+// Stash a resident record's token + digest for the next queued MME record.
+// A resident record carries no host image copy; any stashed legacy images are
+// cleared so the record can never mix the two forms.
+bool gaudi_launcher_mme_resident_pending(launcher & l, uint64_t token, uint64_t digest);
 
 // ---------------------------------------------------------------------------
 // h1391 — multiple MME records in one merged pass (the KxN strip apparatus).

@@ -685,6 +685,10 @@ class hlthunk_launcher final : public launcher {
         img_dump_range_ = ggml::gaudi::knob_getenv("GGML_GAUDI_IMG_DUMP_RANGE");
         // and the scal pass's own knobs are loaded now, not on the first pass
         (void) ggml::gaudi::scal_pass_knobs::instance();
+        // h1455: dense MME claim command-block residency, strict opt-in
+        // (default OFF), read ONCE here; the per-claim path reads the member.
+        mme_cb_resident_on_ =
+            ggml::gaudi::mme_cb_resident_knob_on(ggml::gaudi::knob_getenv("GGML_GAUDI_MME_CB_RESIDENT"));
         // h1327: and everything launch() / scratch() asked on every op.
         q8_trace_            = env_on("GGML_GAUDI_Q8_TRACE");
         dump_desc_           = ggml::gaudi::knob_getenv("GGML_GAUDI_DUMP_DESC");
@@ -958,6 +962,14 @@ class hlthunk_launcher final : public launcher {
                 }
                 hlthunk_memory_unmap(session_->fd(), a.va);
                 hlthunk_device_memory_free(session_->fd(), a.handle);
+            }
+            // h1455: the resident CB page arena (one dedicated global_hbm
+            // allocation, freed once at teardown beside the scratch arenas).
+            if (mme_cb_resident_buff_ != nullptr) {
+                if (scal != nullptr) {
+                    scal->free(mme_cb_resident_buff_);
+                }
+                mme_cb_resident_buff_ = nullptr;
             }
         }
         if (owns_fd_ && fd_ >= 0) {
@@ -2917,7 +2929,72 @@ class hlthunk_launcher final : public launcher {
         }
         prepared_mme_cb0_.assign(cb0, cb0 + n0);
         prepared_mme_cb1_.assign(cb1, cb1 + n1);
+        prepared_mme_resident_token_  = 0;  // a legacy image record is never resident
+        prepared_mme_resident_digest_ = 0;
         return true;
+    }
+
+    // h1455: stash a resident record's token + digest for the next queued MME
+    // record. A resident record carries no host image copy: the exact bytes
+    // live in the immutable resident page (and the entry keeps them for the
+    // tests), so any stashed legacy images are cleared.
+    bool stash_mme_resident(uint64_t token, uint64_t digest) {
+        if (token == 0 || digest == 0) {
+            return false;
+        }
+        prepared_mme_cb0_.clear();
+        prepared_mme_cb1_.clear();
+        prepared_mme_resident_token_  = token;
+        prepared_mme_resident_digest_ = digest;
+        return true;
+    }
+
+    // h1455: the dense claim's command-block residency table. Enabled only on
+    // the scal-backed merged in-pass launcher with the opt-in knob ON, and
+    // never inside an open batched-MoE op (those records are cb_deferred and
+    // queue_mme_in_pass forces their token to 0); every other launcher (mock,
+    // stub, scal seam off) answers false and the claim keeps the shared
+    // slot-3 path byte for byte.
+    bool mme_cb_resident_enabled() const { return mme_cb_resident_on_ && !moe_batch_ && mme_in_pass_mode(); }
+
+    // The dedicated resident page arena: one global_hbm allocation on first
+    // use (cap x 4 KiB + alignment padding), base aligned up to 4 KiB. The
+    // page cursor only moves forward, so a failed build/upload never reuses a
+    // page; allocation failure is sticky (fallback to slot 3, no retry per op).
+    uint64_t reserve_mme_cb_resident_page() {
+        if (!mme_cb_resident_tried_) {
+            mme_cb_resident_tried_ = true;
+            if (session_ != nullptr && session_->scal() != nullptr) {
+                const size_t pages = mme_cb_resident_.capacity();
+                const size_t bytes = pages * (size_t) mme::mme_cb_resident_page_bytes + 0xFFFu;
+                uint64_t     va    = 0;
+                void *       buff  = session_->scal()->alloc(ggml::gaudi::scal_operands::pool::global_hbm, bytes, &va,
+                                                             "mme-cb-resident");
+                if (buff != nullptr && va != 0) {
+                    mme_cb_resident_buff_ = buff;
+                    mme_cb_resident_base_ = (va + 0xFFFu) & ~(uint64_t) 0xFFFu;
+                    mme_cb_resident_cap_  = pages;
+                }
+            }
+        }
+        if (mme_cb_resident_used_ >= mme_cb_resident_cap_) {
+            return 0;
+        }
+        return mme_cb_resident_base_ +
+               (uint64_t) mme_cb_resident_used_++ * (uint64_t) mme::mme_cb_resident_page_bytes;
+    }
+
+    mme::mme_cb_resident_result acquire_mme_cb(const mme::mme_cb_resident_key & key,
+                                               mme::mme_cb_resident_builder & builder) {
+        if (!mme_cb_resident_enabled()) {
+            return {};  // token 0: the caller stays on the shared slot-3 path
+        }
+        return mme_cb_resident_.acquire(key, builder);
+    }
+
+    bool validate_mme_cb_token(uint64_t token, uint64_t cb_dev_va, uint32_t recipe_base_offset,
+                               uint64_t digest) const {
+        return mme_cb_resident_.validate(token, cb_dev_va, recipe_base_offset, digest);
     }
 
     // h1391: the monitor/reset requirement mask for one queued record, from the
@@ -2963,8 +3040,13 @@ class hlthunk_launcher final : public launcher {
         // included, reads the same shared SOB 0x401).
         const uint32_t sod    = mme_cast_shared_next_ ? moe_shared_cast_sod_ : mme_cast_sod_;
         mme_cast_shared_next_ = false;
+        // h1455: resident tokens never ride the batched-MoE (deferred publish)
+        // records; the dense claim's token + digest are consumed here.
+        const uint64_t resident_token  = moe_batch_ ? 0 : prepared_mme_resident_token_;
+        const uint64_t resident_digest = moe_batch_ ? 0 : prepared_mme_resident_digest_;
         pending_mme_.reserve(pending_mme_.size() + 1);
-        if (!prepared_mme_queue(pending_mme_, raw, anchor, prepared_mme_cb0_, prepared_mme_cb1_, req, sod)) {
+        if (!prepared_mme_queue(pending_mme_, raw, anchor, prepared_mme_cb0_, prepared_mme_cb1_, req, sod,
+                                resident_token, resident_digest)) {
             return false;
         }
         if (moe_batch_) {
@@ -2974,6 +3056,8 @@ class hlthunk_launcher final : public launcher {
         }
         prepared_mme_cb0_.clear();
         prepared_mme_cb1_.clear();
+        prepared_mme_resident_token_  = 0;
+        prepared_mme_resident_digest_ = 0;
         mme_cast_sod_ = 1;
         return true;
     }
@@ -2986,6 +3070,8 @@ class hlthunk_launcher final : public launcher {
         pending_mme_.clear();
         prepared_mme_cb0_.clear();
         prepared_mme_cb1_.clear();
+        prepared_mme_resident_token_  = 0;
+        prepared_mme_resident_digest_ = 0;
         mme_cast_sod_      = 1;
         mme_cast_chain_next_   = false;
         mme_cast_chain_record_ = false;
@@ -3018,9 +3104,16 @@ class hlthunk_launcher final : public launcher {
         auto copy = [this](uint64_t va, const std::vector<uint8_t> & img) {
             return session_ != nullptr && !img.empty() && session_->copy_h2d(va, img.data(), img.size());
         };
+        // h1455: a resident record (token != 0) skips both copies once its
+        // token validates against the live immutable entry; token 0 keeps the
+        // legacy two copies. A stale token refuses without copying.
+        auto validate = [this](uint64_t token, uint64_t cb_dev_va, uint32_t recipe_base_offset,
+                               uint64_t digest) {
+            return validate_mme_cb_token(token, cb_dev_va, recipe_base_offset, digest);
+        };
         std::string why;
         const bool  ok =
-            mme_replay_apply(p, pending_mme_, mme_cast_armed_, mme_fence_next_tpc_, copy, &why);
+            mme_replay_apply(p, pending_mme_, mme_cast_armed_, mme_fence_next_tpc_, copy, &why, validate);
         if (!ok) {
             clear_pending_mme();
             GGML_LOG_ERROR("ggml-gaudi: scal-pass: replay refused the pass's MME record(s): %s\n",
@@ -3457,6 +3550,31 @@ class hlthunk_launcher final : public launcher {
             pass_cache_.find(table_key, words, arena_resets_, arena_sram_va_, gaudi_repack_generation(), arena_sram_va_,
                              (size_t) arena_used_);
         if (hit != nullptr) {
+            // h1455: validate EVERY record's resident token against the live
+            // residency table before any pass of this hit is submitted: the
+            // entry must exist, base + recipe_base_offset must equal
+            // raw.cb_dev_va, and the digest must match. A stale or invalid
+            // token is an L10 miss -- rebuild the graph, never upload to a
+            // stale address.
+            {
+                auto validate = [this](uint64_t token, uint64_t cb_dev_va, uint32_t recipe_base_offset,
+                                       uint64_t digest) {
+                    return validate_mme_cb_token(token, cb_dev_va, recipe_base_offset, digest);
+                };
+                bool tokens_ok = true;
+                for (const prepared_pass_table::pass & p : hit->passes) {
+                    if (prepared_mme_resident_refusal(p, validate) != nullptr) {
+                        tokens_ok = false;
+                        break;
+                    }
+                }
+                if (!tokens_ok) {
+                    pass_cache_misses_++;
+                    g_l10.pc_misses++;
+                    g_l10.pc_keys = pass_cache_.keys();
+                    return 1;
+                }
+            }
             // h1294: never replay a hit whose word list the word wait cannot
             // reproduce. Refuse it as "not stored" and let the graph build.
             if (pass_cache_words_on_ && batch_wait_words_ && !pass_cache_words_pure(hit->passes)) {
@@ -4095,6 +4213,33 @@ class hlthunk_launcher final : public launcher {
     // so a refused queue cannot overwrite an already-queued dispatch's images.
     std::vector<uint8_t>  prepared_mme_cb0_;
     std::vector<uint8_t>  prepared_mme_cb1_;
+    // h1455: the resident payload for the next queued MME record (token +
+    // digest; a resident record carries no host image copy).
+    uint64_t              prepared_mme_resident_token_  = 0;
+    uint64_t              prepared_mme_resident_digest_ = 0;
+
+    // h1455: dense MME claim command-block residency (GGML_GAUDI_MME_CB_RESIDENT,
+    // default OFF). One immutable 4 KiB page per distinct dense claim in one
+    // dedicated global_hbm arena, allocated lazily on the first eligible miss
+    // and freed once in the destructor; the table owns the token namespace.
+    class mme_resident_sink_impl final : public mme::mme_cb_resident_sink {
+      public:
+        explicit mme_resident_sink_impl(hlthunk_launcher * owner) : owner_(owner) {}
+        uint64_t allocate_page() override;
+        bool     upload(uint64_t va, const uint8_t * data, size_t n) override;
+        void     discard_page(uint64_t va) override;
+
+      private:
+        hlthunk_launcher * owner_;
+    };
+    mme_resident_sink_impl     mme_resident_sink_{ this };
+    mme::mme_cb_resident_table mme_cb_resident_{ mme_resident_sink_ };
+    bool                       mme_cb_resident_on_   = false;  // knob, read once in the ctor
+    bool                       mme_cb_resident_tried_ = false;
+    void *                     mme_cb_resident_buff_ = nullptr;  // opaque global_hbm handle
+    uint64_t                   mme_cb_resident_base_ = 0;        // 4 KiB-aligned arena base
+    size_t                     mme_cb_resident_cap_  = 0;        // pages
+    size_t                     mme_cb_resident_used_ = 0;        // pages handed out
     // h1337 Item 3: the claim's one-shot signals. `mme_cast_armed_` makes the
     // NEXT launch's partitions write +1 into `mme_cast_sob_` (the cast object);
     // `mme_fence_next_tpc_` makes the NEXT launch's per-partition CBs head with
@@ -9957,6 +10102,50 @@ class hlthunk_launcher final : public launcher {
     uint64_t                              wait_chunks_       = 0;
     long                                  batch_pass_bytes_  = 0;
 };
+
+// h1455: the resident-table sink for this launcher: pages come from the
+// dedicated global_hbm arena, uploads are the session's synchronous h2d copy.
+uint64_t hlthunk_launcher::mme_resident_sink_impl::allocate_page() {
+    return owner_->reserve_mme_cb_resident_page();
+}
+
+bool hlthunk_launcher::mme_resident_sink_impl::upload(uint64_t va, const uint8_t * data, size_t n) {
+    return owner_->session_ != nullptr && data != nullptr && n != 0 && owner_->session_->copy_h2d(va, data, n);
+}
+
+void hlthunk_launcher::mme_resident_sink_impl::discard_page(uint64_t va) {
+    (void) va;  // the arena cursor only moves forward: a discarded page is never handed out again
+}
+
+// h1455: dense MME claim command-block residency bridges. A launcher that is
+// not the scal-backed hlthunk one (mock, CI stub, scal seam off) or has the
+// opt-in knob OFF answers false / token 0, so every caller keeps the shared
+// slot-3 path byte for byte.
+bool gaudi_launcher_mme_cb_resident_enabled(launcher & l) {
+    hlthunk_launcher * h = dynamic_cast<hlthunk_launcher *>(&l);
+    return h != nullptr && h->mme_cb_resident_enabled();
+}
+
+mme::mme_cb_resident_result gaudi_launcher_mme_cb_resident_acquire(launcher & l,
+                                                                   const mme::mme_cb_resident_key & key,
+                                                                   mme::mme_cb_resident_builder & builder) {
+    hlthunk_launcher * h = dynamic_cast<hlthunk_launcher *>(&l);
+    if (h == nullptr) {
+        return {};
+    }
+    return h->acquire_mme_cb(key, builder);
+}
+
+bool gaudi_launcher_mme_cb_resident_validate(launcher & l, uint64_t token, uint64_t cb_dev_va,
+                                             uint32_t recipe_base_offset, uint64_t digest) {
+    hlthunk_launcher * h = dynamic_cast<hlthunk_launcher *>(&l);
+    return h != nullptr && h->validate_mme_cb_token(token, cb_dev_va, recipe_base_offset, digest);
+}
+
+bool gaudi_launcher_mme_resident_pending(launcher & l, uint64_t token, uint64_t digest) {
+    hlthunk_launcher * h = dynamic_cast<hlthunk_launcher *>(&l);
+    return h != nullptr && h->stash_mme_resident(token, digest);
+}
 
 // h1337 Item 1: the launcher-side bridges the MME claim uses to fold its
 // dispatch into the pass's program. Defined after hlthunk_launcher so the

@@ -168,6 +168,16 @@ bool plan_fp16_abt_pair(const desc_shape & shape, uint64_t cb_base_va, uint32_t 
                         std::string * error = nullptr, desc_dtype dt = desc_dtype::fp16,
                         bool trace = true);
 
+// h1410: descriptor-plan cache (shape/dtype keyed); the descriptor words
+// depend only on (m,n,k,dtype,w_transposed) and the operand addresses are
+// bound afterwards. h1414: `trace` gates the per-call md5 + trace formatting;
+// the cached template itself never carries trace work. Device-free,
+// mutex-guarded. Declared here so the h1455 resident builder (below) can use
+// it on a miss.
+bool plan_fp16_pair_cached(const desc_shape & shape, uint64_t cb_base_va, uint32_t recipe_base_offset,
+                           seam_plan * out, std::string * error, desc_dtype dt, bool w_transposed,
+                           bool trace = true);
+
 // ---------------------------------------------------------------------------
 // h597 — the submit half's device-free pieces.
 //
@@ -269,6 +279,82 @@ inline uint32_t build_mme_cb_fenced(uint8_t * out, size_t out_bytes, const uint3
     const uint32_t n = build_mme_cb(out + mme_fence_bytes, out_bytes - mme_fence_bytes, desc_words);
     return n == 0 ? 0u : n + mme_fence_bytes;
 }
+
+// h1455: the dense claim's resident command-block key. It carries everything
+// that can change either the two CB images or the pass program naming them:
+// shape/dtype/sense/fence, the bound operands and SOB, the recipe offset and
+// the static-carrier fields the raw dispatch fills. `pinned_base` is 0 for
+// the eligible dense path.
+inline mme_cb_resident_key mme_resident_key_for(const desc_shape & shape, const seam_operands & ops,
+                                                desc_dtype dt, bool fenced, bool w_transposed,
+                                                uint32_t recipe_base_offset, uint64_t pinned_base = 0) {
+    mme_cb_resident_key k;
+    k.m                                 = shape.m;
+    k.n                                 = shape.n;
+    k.k                                 = shape.k;
+    k.dtype                             = (uint32_t) dt;
+    k.w_transposed                      = w_transposed;
+    k.bind_sob                          = ops.bind_sob;
+    k.fenced                            = fenced;
+    k.cb_bytes                          = mme_cb_bytes + (fenced ? mme_fence_bytes : 0u);
+    k.a_va                              = ops.a;
+    k.b_va                              = ops.b;
+    k.c_va                              = ops.c;
+    k.sob32                             = ops.sob32;
+    k.recipe_base_offset                = recipe_base_offset;
+    k.recipe_base_index                 = RECIPE_IDX_PATCHING;
+    k.static_chunks                     = engine_nr;
+    k.static_ecb_list_eng_offset_chunks = 1;
+    k.single_static_chunk               = 1;
+    k.engine_group                      = SCHED_GROUP_MME_COMPUTE;
+    k.qid                               = GAUDI2_QID_DCORE0_MME_0_0;
+    k.target_value                      = 5;
+    k.cmpt_group_index                  = 0;
+    k.cpu_index                         = 0xFE;
+    k.pinned_base                       = pinned_base;
+    return k;
+}
+
+// h1455: the resident table's builder for the dense claim. It plans the pair
+// at the page base the table just allocated (the cached planner: the
+// descriptor words are a pure function of the key's shape/dtype/sense), binds
+// the key's operands and emits the two QMAN CB images with the same
+// build_mme_cb[_fenced] the shared slot-3 path uses, so the bytes uploaded to
+// the resident page are byte-identical. A hit never calls it.
+struct mme_resident_cb_builder : mme_cb_resident_builder {
+    bool        trace = false;
+    std::string trace_line;  // the BOUND line, printed by prepare after a miss
+
+    bool build(const mme_cb_resident_key & key, uint64_t base_va, uint8_t * cb0, uint8_t * cb1,
+               std::string * error) override {
+        const desc_shape    shape = { key.m, key.n, key.k };
+        const seam_operands ops   = { key.a_va, key.b_va, key.c_va, key.sob32, key.bind_sob };
+        const desc_dtype    dt    = static_cast<desc_dtype>(key.dtype);
+        seam_plan           plan;
+        if (!plan_fp16_pair_cached(shape, base_va, key.recipe_base_offset, &plan, error, dt, key.w_transposed,
+                                   trace)) {
+            return false;
+        }
+        if (!bind_seam_operands(&plan, ops, error, trace)) {
+            return false;
+        }
+        for (uint32_t e = 0; e < engine_nr; ++e) {
+            uint8_t *      image = e == 0 ? cb0 : cb1;
+            const uint32_t n     = key.fenced ? build_mme_cb_fenced(image, key.cb_bytes, plan.desc[e])
+                                              : build_mme_cb(image, key.cb_bytes, plan.desc[e]);
+            if (n != key.cb_bytes) {
+                if (error != nullptr) {
+                    *error = "CB build failed";
+                }
+                return false;
+            }
+        }
+        if (trace) {
+            trace_line = plan.trace;
+        }
+        return true;
+    }
+};
 
 // The card half (defined below, inline): bind -> build/publish both CBs into
 // the launcher's scratch -> gaudi_dispatch_ecb_raw (static_chunks = 2, engine
@@ -522,22 +608,13 @@ inline bool mme_submit_fp16_ab(launcher & l, const mme::desc_shape & shape, cons
 // Defined in gaudi-launch-hlthunk.cpp beside the other launcher bridges.
 bool gaudi_launcher_mme_images(launcher & l, const uint8_t * cb0, uint32_t cb0_bytes,
                                const uint8_t * cb1, uint32_t cb1_bytes);
-// h1410: descriptor-plan cache (shape/dtype keyed) for batched MoE chunks;
-// the descriptor words depend only on (m,n,k,dtype,w_transposed), the operand
-// addresses are bound afterwards. Device-free, mutex-guarded.
-namespace mme {
-// h1414: `trace` gates the per-call md5 + trace formatting (see the pair
-// planners above); the cached template itself never carries trace work.
-bool plan_fp16_pair_cached(const desc_shape & shape, uint64_t cb_base_va, uint32_t recipe_base_offset,
-                           seam_plan * out, std::string * error, desc_dtype dt, bool w_transposed,
-                           bool trace = true);
-}
 
 inline bool mme_prepare_fp16_sense(launcher & l, const mme::desc_shape & shape, const mme::seam_operands & ops,
                                    gaudi_raw_dispatch * raw, mme::desc_dtype dtype, std::string * error,
                                    bool fence, bool trace, bool w_transposed,
                                    uint32_t recipe_base_offset = 0x820, uint64_t cb_override_va = 0,
-                                   uint32_t cb_override_bytes = 0, bool fast_moe = false) {
+                                   uint32_t cb_override_bytes = 0, bool fast_moe = false,
+                                   bool allow_resident = false) {
     const int fd = l.device_fd();
     auto fail = [&](const char * what) {
         if (error != nullptr) {
@@ -565,6 +642,50 @@ inline bool mme_prepare_fp16_sense(launcher & l, const mme::desc_shape & shape, 
     const uint32_t slot_bytes  = cb_override_va != 0 ? cb_override_bytes : mme_cb_slot3_bytes;
     if ((uint64_t) recipe_base_offset + seam_engine_stride + cb_bytes > slot_bytes) {
         return fail("CB pair is out of bounds for the slot-3 CB allocation");
+    }
+    // h1455: dense claim command-block residency (GGML_GAUDI_MME_CB_RESIDENT,
+    // default OFF, parsed once by the launcher). Eligible calls only: the
+    // dense claim asked for it, the pair is not batched-MoE and has no pinned
+    // base, and the launcher carries the scal-backed merged in-pass residency
+    // table. A hit returns the stored page base and token with no generator,
+    // bind, build or upload; a miss plans, binds, builds, uploads both images
+    // once into a fresh immutable 4 KiB page and returns its token. Table full
+    // / allocation failure / upload failure falls through to the shared slot-3
+    // path below with token 0, byte for byte.
+    if (allow_resident && !fast_moe && cb_override_va == 0 && gaudi_launcher_mme_cb_resident_enabled(l)) {
+        const mme_cb_resident_key key =
+            mme_resident_key_for(shape, ops, dtype, fence, w_transposed, recipe_base_offset, /*pinned_base=*/0);
+        mme_resident_cb_builder builder;
+        builder.trace = trace;
+        const mme_cb_resident_result res = gaudi_launcher_mme_cb_resident_acquire(l, key, builder);
+        if (res.status == mme_cb_resident_status::hit || res.status == mme_cb_resident_status::inserted) {
+            if (!gaudi_launcher_mme_resident_pending(l, res.token, res.digest)) {
+                return fail("CB image stash failed");
+            }
+            if (trace && !builder.trace_line.empty()) {
+                std::fprintf(stderr, "%s\n", builder.trace_line.c_str());
+            }
+            gaudi_raw_dispatch out = {};
+            out.present                           = 1;
+            out.cb_bytes                          = key.cb_bytes;
+            out.cb_dev_va                         = res.base_va + (uint64_t) key.recipe_base_offset;
+            out.engine_group                      = key.engine_group;
+            out.qid                               = key.qid;
+            out.target_value                      = key.target_value;
+            out.cmpt_group_index                  = key.cmpt_group_index;
+            out.recipe_base_index                 = key.recipe_base_index;
+            out.recipe_base_offset                = key.recipe_base_offset;
+            out.cpu_index                         = key.cpu_index;
+            out.static_chunks                     = key.static_chunks;
+            out.static_ecb_list_eng_offset_chunks = key.static_ecb_list_eng_offset_chunks;
+            out.single_static_chunk               = key.single_static_chunk;
+            *raw                                  = out;
+            return true;
+        }
+        if (res.status == mme_cb_resident_status::build_failed) {
+            return fail(res.error.empty() ? "descriptor plan failed" : res.error.c_str());
+        }
+        // table_full / allocate_failed / upload_failed: legacy shared slot-3.
     }
     const uint64_t cb_base = cb_override_va != 0 ? cb_override_va : l.scratch_slot(3, mme_cb_slot3_bytes);
     if (cb_base == 0) {
@@ -635,17 +756,19 @@ inline bool mme_prepare_fp16_sense(launcher & l, const mme::desc_shape & shape, 
 inline bool mme_prepare_fp16_abt(launcher & l, const mme::desc_shape & shape, const mme::seam_operands & ops,
                                  gaudi_raw_dispatch * raw, mme::desc_dtype dtype, std::string * error,
                                  bool fence = true, bool trace = true, uint32_t recipe_base_offset = 0x820,
-                                 uint64_t cb_override_va = 0, uint32_t cb_override_bytes = 0, bool fast_moe = false) {
+                                 uint64_t cb_override_va = 0, uint32_t cb_override_bytes = 0, bool fast_moe = false,
+                                 bool allow_resident = false) {
     return mme_prepare_fp16_sense(l, shape, ops, raw, dtype, error, fence, trace, /*w_transposed=*/true,
-                                  recipe_base_offset, cb_override_va, cb_override_bytes, fast_moe);
+                                  recipe_base_offset, cb_override_va, cb_override_bytes, fast_moe, allow_resident);
 }
 
 inline bool mme_prepare_fp16_ab(launcher & l, const mme::desc_shape & shape, const mme::seam_operands & ops,
                                 gaudi_raw_dispatch * raw, mme::desc_dtype dtype, std::string * error,
                                 bool fence = true, bool trace = true, uint32_t recipe_base_offset = 0x820,
-                                uint64_t cb_override_va = 0, uint32_t cb_override_bytes = 0, bool fast_moe = false) {
+                                uint64_t cb_override_va = 0, uint32_t cb_override_bytes = 0, bool fast_moe = false,
+                                bool allow_resident = false) {
     return mme_prepare_fp16_sense(l, shape, ops, raw, dtype, error, fence, trace, /*w_transposed=*/false,
-                                  recipe_base_offset, cb_override_va, cb_override_bytes, fast_moe);
+                                  recipe_base_offset, cb_override_va, cb_override_bytes, fast_moe, allow_resident);
 }
 
 bool gaudi_launcher_mme_in_pass_ready(launcher & l);

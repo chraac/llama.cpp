@@ -51,6 +51,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <string>
+#include <type_traits>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -103,6 +104,15 @@ class prepared_pass_table {
         // h1410: the CB images were stashed but not yet published (a batched
         // MoE pass publishes every record CB pair in one h2d copy at flush).
         bool                 cb_deferred = false;
+        // h1455: resident command-block page token (0 = legacy record whose
+        // cb0/cb1 images are re-published on replay). Set only for dense claims
+        // whose two 776-B images live in an immutable per-claim page
+        // (GGML_GAUDI_MME_CB_RESIDENT): such a record carries no host image copy
+        // (cb0/cb1 stay empty) and its digest is checked against the live entry
+        // before any pass of an L10 hit is submitted. A cb_deferred (batched
+        // MoE) record never carries a token.
+        uint64_t             resident_token = 0;
+        uint64_t             resident_digest = 0;
     };
 
     // One finished pass of a graph: the chunk list exactly as batch_flush()
@@ -284,7 +294,8 @@ class prepared_pass_table {
 inline bool prepared_mme_queue(std::vector<prepared_pass_table::mme_record> & pending,
                                const gaudi_raw_dispatch & raw, uint32_t after_chunks,
                                const std::vector<uint8_t> & cb0, const std::vector<uint8_t> & cb1,
-                               uint32_t mme_req, uint32_t cast_sod = 1) {
+                               uint32_t mme_req, uint32_t cast_sod = 1, uint64_t resident_token = 0,
+                               uint64_t resident_digest = 0) {
     if (raw.present == 0) {
         return false;
     }
@@ -297,6 +308,8 @@ inline bool prepared_mme_queue(std::vector<prepared_pass_table::mme_record> & pe
     rec.fenced       = raw.cb_bytes == prepared_mme_fenced_bytes;
     rec.mme_req      = mme_req;
     rec.cast_sod     = cast_sod;
+    rec.resident_token  = resident_token;
+    rec.resident_digest = resident_digest;
     pending.push_back(std::move(rec));
     return true;
 }
@@ -335,7 +348,22 @@ inline const char * prepared_mme_refusal(const prepared_pass_table::pass & p) {
         if (m.after_chunks > p.chunks.size()) {
             return "mme record anchor is past the chunk list";
         }
-        if (m.cb0.size() != m.raw.cb_bytes || m.cb1.size() != m.raw.cb_bytes) {
+        if (m.resident_token != 0) {
+            // h1455: a resident record may omit its host image copy, but it
+            // must carry a digest and can never be a deferred (batched MoE)
+            // record: the deferred one-copy publish path owns those images.
+            if (m.cb_deferred) {
+                return "mme resident record is deferred";
+            }
+            if (m.resident_digest == 0) {
+                return "mme resident record has no digest";
+            }
+            if (!m.cb0.empty() || !m.cb1.empty()) {
+                if (m.cb0.size() != m.raw.cb_bytes || m.cb1.size() != m.raw.cb_bytes) {
+                    return "mme record CB image size does not match cb_bytes";
+                }
+            }
+        } else if (m.cb0.size() != m.raw.cb_bytes || m.cb1.size() != m.raw.cb_bytes) {
             return "mme record CB image size does not match cb_bytes";
         }
         if (m.raw.cb_dev_va < m.raw.recipe_base_offset) {
@@ -490,6 +518,30 @@ inline bool prepared_mme_valid(const prepared_pass_table::pass & p) {
     return prepared_mme_refusal(p) == nullptr;
 }
 
+// h1455: why a pass's resident MME records cannot be replayed, by name.
+// Beyond the structural rules (prepared_mme_refusal) every record carrying a
+// resident token must still name a live immutable page: `validate` receives
+// (token, raw.cb_dev_va, raw.recipe_base_offset, resident_digest) and returns
+// whether the entry exists, base + recipe_base_offset == raw.cb_dev_va (and its
+// own offset agrees), and the digest matches. Token 0 records are untouched.
+// Pure and device-free: the launcher supplies the table's validator and the
+// host tests supply a fake.
+template <typename Validate>
+inline const char * prepared_mme_resident_refusal(const prepared_pass_table::pass & p, Validate && validate) {
+    if (const char * why = prepared_mme_refusal(p)) {
+        return why;
+    }
+    for (const prepared_pass_table::mme_record & m : p.mmes) {
+        if (m.resident_token == 0) {
+            continue;
+        }
+        if (!validate(m.resident_token, m.raw.cb_dev_va, m.raw.recipe_base_offset, m.resident_digest)) {
+            return "mme resident token is stale or invalid";
+        }
+    }
+    return nullptr;
+}
+
 // h1391: the L10 store rule for an MME-bearing pass. Beyond each record's own
 // validity, a replay reproduces the dispatch only at launch-queue depth 1 and
 // under the vendor_init launch form (h1357: the cast/widen one-shot signals are
@@ -531,15 +583,38 @@ inline const char * prepared_mme_store_refusal(const prepared_pass_table::pass &
 // its `raw.cb_dev_va` and one stride later. Any invalid record or copy failure
 // clears the pending list so an abandoned dispatch set is never folded into a
 // later pass; `err` names the refusal.
-template <typename Copy>
+//
+// h1455: a record carrying a resident_token skips both copies when `validate`
+// accepts it (token, cb_dev_va, recipe_base_offset, digest); a stale/invalid
+// token refuses the whole pass without copying anything (all tokens are
+// validated before the first copy, so a pass is all-or-nothing). Token 0 keeps
+// the legacy two-copy path byte for byte. Without a validator a nonzero token
+// is refused (an unvalidated resident record is never replayed on trust).
+struct mme_no_token_validator {};
+template <typename Copy, typename Validate = mme_no_token_validator>
 inline bool mme_replay_apply(const prepared_pass_table::pass & p,
                              std::vector<prepared_pass_table::mme_record> & pending,
                              bool & cast_armed, bool & fence_armed, Copy && copy,
-                             std::string * err = nullptr) {
+                             std::string * err = nullptr, Validate && validate = Validate{}) {
     if (p.mmes.empty()) {
         return true;
     }
-    if (const char * why = prepared_mme_refusal(p)) {
+    const char * why = nullptr;
+    if constexpr (std::is_same_v<std::decay_t<Validate>, mme_no_token_validator>) {
+        (void) validate;
+        why = prepared_mme_refusal(p);
+        if (why == nullptr) {
+            for (const prepared_pass_table::mme_record & m : p.mmes) {
+                if (m.resident_token != 0) {
+                    why = "mme resident record needs a token validator";
+                    break;
+                }
+            }
+        }
+    } else {
+        why = prepared_mme_resident_refusal(p, validate);
+    }
+    if (why != nullptr) {
         pending.clear();
         if (err != nullptr) {
             *err = why;
@@ -550,6 +625,9 @@ inline bool mme_replay_apply(const prepared_pass_table::pass & p,
     fence_armed = false;
     pending     = p.mmes;
     for (const prepared_pass_table::mme_record & m : p.mmes) {
+        if (m.resident_token != 0) {
+            continue;  // validated above: its page already holds the exact images
+        }
         if (!copy(m.raw.cb_dev_va, m.cb0) || !copy(m.raw.cb_dev_va + prepared_mme_engine_stride, m.cb1)) {
             pending.clear();
             if (err != nullptr) {

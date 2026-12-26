@@ -3816,7 +3816,8 @@ static bool mme_mul_mat_claim(ggml::gaudi::launcher & l,
     // them would alias and the engine would write C over the plane it reads.
     const bool     merged      = ops_knobs::instance().mme_in_pass() && gaudi_launcher_mme_in_pass_ready(l);
     mme_claim_slot slot{};
-    const bool     moe_batched = gaudi_launcher_moe_batch_active(l) && merged && gaudi_launcher_mme_claim_slot(l, &slot);
+    const bool     moe_batch   = gaudi_launcher_moe_batch_active(l);
+    const bool     moe_batched = moe_batch && merged && gaudi_launcher_mme_claim_slot(l, &slot);
     const size_t   a_bytes = (size_t) k * n_tok * 2u;
     const size_t   a_alloc = (a_bytes + 0xFFFFFu) & ~(size_t) 0xFFFFFu;
     const uint64_t a_va    = moe_batched ? gaudi_launcher_claim_scratch(l, 1, a_alloc) :
@@ -3922,13 +3923,21 @@ static bool mme_mul_mat_claim(ggml::gaudi::launcher & l,
         // dispatch, then queue it into the pending pass at the cast's anchor.
         // No host wait: the MME and the cast ride one program, and the widen/trim
         // queued below are the pass's published words.
+        // h1455: only the dense (non-batched-MoE) claim outside an open MoE
+        // batch asks for command-block residency; the batched MoE path keeps
+        // its rotating pages, an open MoE batch (even when claim_slot refused
+        // and moe_batched is false) would mark the record cb_deferred and
+        // force token 0, and the KxN strip / FP8 / MoE-ID callers keep the
+        // shared slot-3 path.
         gaudi_raw_dispatch mme_raw{};
         const bool prepared =
             q4_copy_ab
                 ? mme_prepare_fp16_ab(l, shape, ops, &mme_raw, dt, &err, gaudi_launcher_mme_buffers_fenced(l), trace,
-                                      0x820, slot.cb_va, slot.cb_slot_bytes, moe_batched)
+                                      0x820, slot.cb_va, slot.cb_slot_bytes, moe_batched,
+                                      !moe_batched && !moe_batch)
                 : mme_prepare_fp16_abt(l, shape, ops, &mme_raw, dt, &err, gaudi_launcher_mme_buffers_fenced(l), trace,
-                                       0x820, slot.cb_va, slot.cb_slot_bytes, moe_batched);
+                                       0x820, slot.cb_va, slot.cb_slot_bytes, moe_batched,
+                                       !moe_batched && !moe_batch);
         if (!prepared) {
             GGML_LOG_ERROR("ggml-gaudi: mme-mulmat seam: prepare: %s\n", err.empty() ? "(no reason)" : err.c_str());
             return false;

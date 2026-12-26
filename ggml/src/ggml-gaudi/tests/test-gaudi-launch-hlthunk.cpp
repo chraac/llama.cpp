@@ -2542,6 +2542,87 @@ TEST_F(HlthunkLauncherTest, MmePrepareOffsetsShareOneSlotThreeBase) {
 // launcher's once-per-process arming can mix chains. Total per-op LBWs are
 // 2 resets + 6 arms = 8 = 96 B. The TEST-ONLY plant forces record 1's cast
 // target to 1.
+// h1455: with the residency knob ON the hlthunk launcher still answers
+// "not enabled" when the scal session is absent (the CI stub), so the dense
+// claim's allow_resident=true request falls back to the shared slot-3 path
+// byte for byte and the acquire/validate bridges stay inert (token 0 / false).
+TEST(GaudiMmeResidentLaunch, MmeCbResidentFallsBackWithoutScalAndKnobOn) {
+    // Restore both knobs unconditionally, including on an early ASSERT return.
+    struct env_guard {
+        const char * name;
+        bool         had = false;
+        std::string  saved;
+        explicit env_guard(const char * n) : name(n) {
+            if (const char * v = ggml::gaudi::env_snapshot::instance().find(n)) {
+                had   = true;
+                saved = v;
+            }
+        }
+        ~env_guard() {
+            if (had) {
+                env_writer::setenv(name, saved.c_str(), 1);
+            } else {
+                env_writer::unsetenv(name);
+            }
+        }
+    };
+    env_guard knob_guard("GGML_GAUDI_MME_CB_RESIDENT");
+    env_guard batch_guard("GGML_GAUDI_BATCH");
+    env_guard fake_guard("GGML_GAUDI_FAKE");
+    env_guard path_guard("GGML_GAUDI_KERNEL_PATH");
+    env_guard cache_guard("GGML_GAUDI_KERNEL_CACHE");
+    env_writer::setenv("GGML_GAUDI_MME_CB_RESIDENT", "1", 1);
+    env_writer::unsetenv("GGML_GAUDI_BATCH");
+    env_writer::setenv("GGML_GAUDI_FAKE", stub_module_path().c_str(), 1);
+    env_writer::setenv("GGML_GAUDI_KERNEL_PATH", GAUDI_KERNEL_ELF_DIR, 1);
+    env_writer::setenv("GGML_GAUDI_KERNEL_CACHE", "0", 1);
+    ASSERT_TRUE(gaudi_hlthunk_load());
+    std::unique_ptr<launcher> l{ create_launcher(launch_mode::HLTHUNK) };
+    ASSERT_NE(l, nullptr);
+    ASSERT_GE(l->device_fd(), 0);
+
+    using namespace ggml::gaudi;
+    EXPECT_FALSE(gaudi_launcher_mme_cb_resident_enabled(*l))
+        << "the stub has no scal session, so residency cannot engage";
+    EXPECT_FALSE(gaudi_launcher_mme_cb_resident_validate(*l, 1, 0x10000000ull + 0x820u, 0x820u, 0x1234u));
+
+    struct stub_builder final : mme::mme_cb_resident_builder {
+        int builds = 0;
+        bool build(const mme::mme_cb_resident_key & k, uint64_t, uint8_t * cb0, uint8_t * cb1,
+                   std::string *) override {
+            builds++;
+            std::memset(cb0, 0x11, k.cb_bytes);
+            std::memset(cb1, 0x22, k.cb_bytes);
+            return true;
+        }
+    } builder;
+    const mme::mme_cb_resident_key key = mme::mme_resident_key_for(
+        mme::desc_shape{ 1, 256, 512 }, mme::seam_operands{ 0x100000ull, 0x200000ull, 0x300000ull, 0xFC101000u, true },
+        mme::desc_dtype::fp16, /*fenced=*/true, /*w_transposed=*/true, 0x820u);
+    const mme::mme_cb_resident_result res = gaudi_launcher_mme_cb_resident_acquire(*l, key, builder);
+    EXPECT_FALSE(res.ok());
+    EXPECT_EQ(res.token, 0u);
+    EXPECT_EQ(res.base_va, 0u);
+    EXPECT_EQ(builder.builds, 0) << "a disabled bridge never builds";
+
+    mme::desc_shape    shape = { 512, 256, 256 };
+    mme::seam_operands ops   = { 0x100000ull, 0x200000ull, 0x300000ull, 0xFC101000u, /*bind_sob=*/true };
+    gaudi_raw_dispatch r0{}, r1{};
+    std::string        err;
+    ASSERT_TRUE(mme_prepare_fp16_ab(*l, shape, ops, &r0, mme::desc_dtype::fp16, &err, /*fence=*/true,
+                                    /*trace=*/false, /*recipe_base_offset=*/0x820u, 0, 0, /*fast_moe=*/false,
+                                    /*allow_resident=*/true))
+        << err;
+    ASSERT_TRUE(mme_prepare_fp16_ab(*l, shape, ops, &r1, mme::desc_dtype::fp16, &err, /*fence=*/true,
+                                    /*trace=*/false, /*recipe_base_offset=*/0x100u, 0, 0, /*fast_moe=*/false,
+                                    /*allow_resident=*/true))
+        << err;
+    EXPECT_EQ(r0.cb_dev_va - r0.recipe_base_offset, r1.cb_dev_va - r1.recipe_base_offset)
+        << "the fallback keeps the one shared slot-3 base";
+    EXPECT_EQ(r0.recipe_base_offset, 0x820u);
+    EXPECT_EQ(r1.recipe_base_offset, 0x100u);
+}
+
 TEST(GaudiMmeCumulative, ChainTargetsMonitorsAndPlant) {
     using namespace ggml::gaudi;
     prepared_pass_table::mme_record recs[2] = {};
