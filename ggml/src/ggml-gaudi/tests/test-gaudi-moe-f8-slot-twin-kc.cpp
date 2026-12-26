@@ -64,6 +64,12 @@
 #define main h1450_moe_f8_slot_main
 #include "../kernels/moe_f8_slot_gemv_gaudi2.c"
 #undef main
+
+// h1455: the wide work-item variant (WIDE_ROWS rows per item, K chunks in
+// flight per iteration), compiled from its own source under the same shim.
+#define main h1455_moe_f8_slot_kc_wide_main
+#include "../kernels/moe_f8_slot_gemv_kc_wide_gaudi2.c"
+#undef main
 #undef GAUDI_H1441_HOST_TWIN
 
 namespace {
@@ -450,6 +456,55 @@ void run_kc(const problem & p, int parts, std::vector<float> & out) {
     }
 }
 
+// h1455: the wide work-item variant (WIDE_ROWS rows per item). Index space
+// dim0 = n_used * ceil(N / WIDE_ROWS); same output layout as run_kc.
+void run_wide(const problem & p, int parts, std::vector<float> & out) {
+    constexpr int kRows = 4;
+    const int     ngroups = (p.N + kRows - 1) / kRows;
+    const int     items   = (int) p.ids.size() * ngroups;
+    if (parts < 1) {
+        parts = 1;
+    }
+    if (parts > items) {
+        parts = items;
+    }
+
+    const uint32_t sentinel = 0xdeadbeefu;
+    out.assign((size_t) p.N * p.ids.size(), 0.0f);
+    for (float & f : out) {
+        std::memcpy(&f, &sentinel, 4);
+    }
+
+    h1441_host_tensor txq = make_tensor(p.xq.data(), { p.K, p.b_rows }, { 1, p.K }, 1);
+    h1441_host_tensor twq =
+        make_tensor(p.plane_k.data(), { p.K, p.N, p.n_as }, { 1, p.K, p.N * p.K }, 1);
+    h1441_host_tensor tws;
+    if (p.ws_form == 0) {
+        tws = make_tensor(p.ws.data(), { p.N, p.n_as }, { 1, p.N }, 4);
+    } else if (p.ws_form == 1) {
+        tws = make_tensor(p.ws.data(), { 1, p.n_as }, { 1, 1 }, 4);
+    } else {
+        tws = make_tensor(p.ws.data(), { 1, 1 }, { 1, 1 }, 4);
+    }
+    h1441_host_tensor trm  = make_tensor(p.rm.data(), { p.N, p.n_as }, { 1, p.N }, 4);
+    h1441_host_tensor txs  = make_tensor(p.xs.data(), { p.xs.size() > 1 ? p.b_rows : 1 }, { 1 }, 4);
+    h1441_host_tensor tids = make_tensor(p.ids.data(), { (int) p.ids.size() }, { 1 }, 4);
+    h1441_host_tensor tdst = make_tensor(out.data(), { p.N, (int) p.ids.size() }, { 1, p.N }, 4);
+
+    const int rows_per = (items + parts - 1) / parts;
+    for (int part = 0; part < parts; part++) {
+        const int base = part * rows_per;
+        if (base >= items) {
+            continue;
+        }
+        const int size   = std::min(rows_per, items - base);
+        const int off[5] = { base, 0, 0, 0, 0 };
+        const int sz[5]  = { size, 1, 1, 1, 1 };
+        h1441_host::set_index_space(off, sz);
+        h1455_moe_f8_slot_kc_wide_main(&txq, &twq, &tws, &trm, &txs, &tids, &tdst, nullptr, nullptr, nullptr);
+    }
+}
+
 // The existing N-fastest fused body on the derived N-fastest plane.
 void run_nf(const problem & p, int parts, std::vector<float> & out) {
     const int NP    = ((p.N + 255) / 256) * 256;
@@ -543,6 +598,25 @@ size_t check_problem(const problem & p, int parts, const char * tag, size_t * co
     }
     return c.mismatches;
 }
+
+// h1455: the wide variant must be BIT-IDENTICAL to the baseline body on the
+// same problem, over the same partition counts.
+void check_wide_matches_kc(const problem & p, int parts, const char * tag, size_t * compared = nullptr) {
+    std::vector<float> base, wide;
+    run_kc(p, parts, base);
+    run_wide(p, parts, wide);
+    counts c;
+    compare_words(wide, base, c, tag);
+    std::printf("[h1455-wide] %s: compared=%zu mismatches=%zu nan_class=%zu\n", tag, c.compared,
+                c.mismatches, c.nan_class);
+    EXPECT_EQ(c.mismatches, 0u) << tag;
+    EXPECT_EQ(c.compared, (size_t) p.N * p.ids.size()) << tag;
+    if (compared != nullptr) {
+        *compared = c.compared;
+    }
+}
+
+const std::vector<int32_t> kSpreadIds = { 3, 37, 82, 119, 156, 191, 220, 251 };
 
 // ---------------------------------------------------------------------------
 // Tests
@@ -847,6 +921,83 @@ TEST(GaudiMoeF8SlotKcTwin, NumericDifferenceVsNFastestBody) {
         EXPECT_EQ(nonfinite, 0u);
         EXPECT_GT(diff, 0u) << "no numeric difference observed -- comparison vacuous?";
         EXPECT_LT(max_rel, 5e-3) << "difference larger than the f32 summation-order spread";
+    }
+}
+
+// ---------------------------------------------------------------------------
+// h1455: the wide variant vs the baseline body, bitwise, over every case the
+// baseline twin above covers plus spread ids at the real expert count.
+// ---------------------------------------------------------------------------
+TEST(GaudiMoeF8SlotKcTwin, WideVariantBitIdenticalToBaseline) {
+    // gate/up real shape: distinct / duplicate+skip / out-of-range, 1/24/7 parts
+    {
+        problem p = make_problem(512, 2048, 1, 10, ids_distinct(10, 0x1450A1u), 0x1450A1u, false);
+        check_wide_matches_kc(p, 1, "gate/up distinct (1 part)");
+        check_wide_matches_kc(p, 24, "gate/up distinct (24 parts)");
+        check_wide_matches_kc(p, 7, "gate/up distinct (7 parts)");
+    }
+    {
+        problem p = make_problem(512, 2048, 1, 10, ids_dup_and_skip(10, 0x1450A2u), 0x1450A2u, false);
+        check_wide_matches_kc(p, 24, "gate/up duplicate+skip (24 parts)");
+    }
+    {
+        problem p = make_problem(512, 2048, 1, 10, ids_dup_and_skip(10, 0x1450A3u), 0x1450A3u, false);
+        p.ids[1] = 10;
+        p.ids[3] = 1234;
+        p.ids[4] = -7;
+        check_wide_matches_kc(p, 24, "gate/up out-of-range ids (24 parts)");
+    }
+    // down real shape: distinct / duplicate+skip, 1/24/16 parts
+    for (int mode = 0; mode < 2; mode++) {
+        const std::vector<int32_t> ids =
+            mode == 0 ? ids_distinct(10, 0x1450B1u) : ids_dup_and_skip(10, 0x1450B2u);
+        problem p = make_problem(2048, 512, 8, 10, ids, 0x1450B3u + (uint32_t) mode, false);
+        const char * tag = mode == 0 ? "down distinct" : "down duplicate+skip";
+        check_wide_matches_kc(p, 1, (std::string(tag) + " (1 part)").c_str());
+        check_wide_matches_kc(p, 24, (std::string(tag) + " (24 parts)").c_str());
+        check_wide_matches_kc(p, 16, (std::string(tag) + " (16 parts)").c_str());
+    }
+    // spread ids over 256 experts (the real expert count) at both shapes
+    for (int sh = 0; sh < 2; sh++) {
+        const int N = sh == 0 ? 512 : 2048, K = sh == 0 ? 2048 : 512;
+        const int b_rows = sh == 0 ? 1 : 8;
+        problem   p = make_problem(N, K, b_rows, 256, kSpreadIds, 0x1455A0u + (uint32_t) sh, false);
+        check_wide_matches_kc(p, 24, sh == 0 ? "gate/up spread ids n_as=256" : "down spread ids n_as=256");
+    }
+    // the other two weight-scale forms
+    {
+        const std::vector<int32_t> ids = ids_dup_and_skip(10, 0x1450C1u);
+        for (int form = 1; form <= 2; form++) {
+            problem p = make_problem(512, 2048, 1, 10, ids, 0x1450C2u + (uint32_t) form, false, form);
+            check_wide_matches_kc(p, 24, form == 1 ? "per-expert ws" : "shared scalar ws");
+        }
+    }
+    // row tails (N=300 is a multiple of 4; N=301 and N=302 exercise the
+    // partial-group tail path, with a skipped slot) and K tails
+    {
+        problem p = make_problem(300, 2048, 1, 10, ids_dup_and_skip(10, 0x1450E1u), 0x1450E1u, false, 0, false);
+        check_wide_matches_kc(p, 7, "row tail N=300");
+    }
+    for (int N : { 301, 302 }) {
+        problem p = make_problem(N, 2048, 1, 10, ids_dup_and_skip(10, 0x1450E3u + (uint32_t) N), 0x1450E3u,
+                                 false, 0, false);
+        check_wide_matches_kc(p, 24, N == 301 ? "row tail N=301" : "row tail N=302");
+    }
+    {
+        problem p = make_problem(512, 300, 1, 10, ids_dup_and_skip(10, 0x1450E2u), 0x1450E2u, false, 0, false);
+        check_wide_matches_kc(p, 24, "K tail K=300");
+    }
+    // special fp8/f32 bit patterns at the partial-chunk shapes
+    for (int K : { 40, 36 }) {
+        problem p = make_problem(512, K, 1, 8, ids_dup_and_skip(8, 0x1450F1u + (uint32_t) K), 0x1450F2u, true, 0,
+                                 false);
+        check_wide_matches_kc(p, 1, K == 40 ? "specials K=40" : "specials K=36");
+    }
+    // K = 512 (down K) with spread ids and per-column x_scale already covered;
+    // also K = 768 (3 chunks, odd chunk count -> main loop 1 + tail 1)
+    {
+        problem p = make_problem(512, 768, 1, 10, ids_distinct(10, 0x1450E4u), 0x1450E4u, false);
+        check_wide_matches_kc(p, 24, "odd chunk count K=768");
     }
 }
 

@@ -2774,3 +2774,77 @@ TEST(knobs, h1452_batch_cut_tail_merge_knob_wiring_census) {
     EXPECT_NE(launch_h_code.find("burst_launch_lookahead("), std::string::npos);
     EXPECT_NE(launch_h_code.find("op_cut_fires("), std::string::npos);
 }
+
+// h1456 flagless flip: GGML_GAUDI_MOE_SLOT_WIDE is default ON (the not_zero
+// form, like the shipped router knobs): unset, empty and any value but exactly
+// "0" are ON; exactly "0" is the same-binary opt-out. Read once in
+// backend_knobs.
+TEST(knobs, h1456_moe_slot_wide_knob_default_on_not_zero) {
+    using ggml::gaudi::backend_knobs;
+    const char *      name  = "GGML_GAUDI_MOE_SLOT_WIDE";
+    const char *      orig  = std::getenv(name);
+    const std::string saved = orig != nullptr ? orig : "";
+
+    env_writer::unsetenv(name);
+    EXPECT_TRUE(backend_knobs::instance().moe_slot_wide()) << "unset is ON (flagless default)";
+    env_writer::setenv(name, "", 1);
+    EXPECT_TRUE(backend_knobs::instance().moe_slot_wide()) << "empty is ON";
+    env_writer::setenv(name, "0", 1);
+    EXPECT_FALSE(backend_knobs::instance().moe_slot_wide()) << "exactly \"0\" is OFF";
+    for (const char * v : { "1", "on", "00", "0x0" }) {
+        env_writer::setenv(name, v, 1);
+        EXPECT_TRUE(backend_knobs::instance().moe_slot_wide()) << "\"" << v << "\" is ON";
+    }
+    env_writer::unsetenv(name);
+    EXPECT_TRUE(backend_knobs::instance().moe_slot_wide()) << "restored unset is ON";
+    if (orig != nullptr) {
+        env_writer::setenv(name, saved.c_str(), 1);
+    }
+}
+
+// h1456: the wide selection is read through backend_knobs (no env read on the
+// dispatch path), lives in the slot dispatch, and selects the wide kernel only
+// for qualifying shapes (K >= 1024 and N >= 4); the base launch stays verbatim.
+TEST(knobs, h1456_moe_slot_wide_dispatch_census) {
+    const std::string bknobs = read_file(std::string(GAUDI_SOURCE_DIR) + "/gaudi-backend-knobs.h");
+    ASSERT_FALSE(bknobs.empty());
+    const std::string bknobs_code = strip_cc_comments(bknobs);
+    EXPECT_NE(bknobs_code.find("not_zero(\"GGML_GAUDI_MOE_SLOT_WIDE\")"), std::string::npos)
+        << "the knob is read once in backend_knobs with the default-ON not_zero form";
+    EXPECT_EQ(bknobs_code.find("knob_getenv(\"GGML_GAUDI_MOE_SLOT_WIDE\")"), std::string::npos)
+        << "backend_knobs reads its knobs through its own parse helpers";
+    EXPECT_NE(bknobs_code.find("moe_slot_wide() const"), std::string::npos);
+
+    for (const char * file : { "gaudi-ops.cpp", "ggml-gaudi.cpp", "gaudi-pass-fold.h", "gaudi-moe-slot-gate.h",
+                               "gaudi-launch-hlthunk.cpp", "gaudi-launch.h" }) {
+        const std::string text = read_file(std::string(GAUDI_SOURCE_DIR) + "/" + file);
+        ASSERT_FALSE(text.empty()) << file;
+        const std::string code = strip_cc_comments(text);
+        EXPECT_EQ(code.find("GGML_GAUDI_MOE_SLOT_WIDE"), std::string::npos)
+            << file << " must not name the knob literal (backend_knobs owns the one read)";
+    }
+
+    const std::string ops = read_file(std::string(GAUDI_SOURCE_DIR) + "/gaudi-ops.cpp");
+    ASSERT_FALSE(ops.empty());
+    const size_t d0 = ops.find("static int moe_slot_tpc_dispatch(");
+    ASSERT_NE(d0, std::string::npos);
+    const size_t      d1            = ops.find("static bool gaudi_compute_mul_mat_id(", d0);
+    ASSERT_NE(d1, std::string::npos);
+    const std::string slot_dispatch = strip_cc_comments(ops.substr(d0, d1 - d0));
+    EXPECT_EQ(slot_dispatch.find("getenv"), std::string::npos)
+        << "no environment read on the route-C dispatch path";
+    EXPECT_EQ(slot_dispatch.find("GGML_GAUDI_"), std::string::npos)
+        << "the knob literal stays in backend_knobs";
+    EXPECT_NE(slot_dispatch.find("backend_knobs::instance().moe_slot_wide()"), std::string::npos)
+        << "the dispatch reads the constructor-read getter";
+    EXPECT_NE(slot_dispatch.find("k_u >= 1024u && n_u >= 4u"), std::string::npos)
+        << "wide only when K >= 1024 and N >= 4";
+    EXPECT_NE(slot_dispatch.find("\"ggml_moe_f8_slot_gemv_kc_wide\""), std::string::npos)
+        << "the wide kernel is dispatched by name";
+    EXPECT_NE(slot_dispatch.find("d.index_space[0] = n_used_u * ((n_u + 3u) / 4u);"), std::string::npos)
+        << "the wide launch uses n_used * ceil(N/4) items";
+    EXPECT_NE(slot_dispatch.find("d.index_space[0]    = n_used_u * n_u;"), std::string::npos)
+        << "the base launch keeps its original index space";
+    EXPECT_NE(slot_dispatch.find("\"ggml_moe_f8_slot_gemv_kc\""), std::string::npos)
+        << "the base kernel name stays in the dispatch";
+}

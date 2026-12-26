@@ -108,12 +108,19 @@ struct recording_launcher : ggml::gaudi::launcher {
     uint64_t                 arena_op_bytes = 0;
     std::vector<std::string> events;
     std::vector<std::string> kernels;
+    // h1456: descriptor geometry of each launch (same order as `kernels`).
+    std::vector<uint32_t> index_space0;
+    std::vector<uint32_t> index_space1;
+    std::vector<uint32_t> parts_hint;
     void exempt_graph_from_op_cut() override { exempt_calls++; }
 
     int launch(const ggml::gaudi::gaudi_launch_desc & d) override {
         launch_calls++;
         events.emplace_back("launch");
         kernels.emplace_back(d.kernel_name != nullptr ? d.kernel_name : "");
+        index_space0.push_back(d.index_space[0]);
+        index_space1.push_back(d.index_space[1]);
+        parts_hint.push_back(d.parts_hint);
         return 0;
     }
     int synchronize() override {
@@ -989,17 +996,18 @@ TEST(GaudiFp8, TpcPlaneMapping) {
 // recording launcher, the same harness the FP8 claim tests use.
 TEST(GaudiFp8, H1452SlotMergeFlushAndReserve) {
     const char * names[] = { "GGML_GAUDI_MOE_SLOT_TPC", "GGML_GAUDI_MOE_SLOT_MERGE",
-                             "GGML_GAUDI_BATCH_CUT_TAIL_MERGE", "GGML_GAUDI_MUL_MAT_ID", "GGML_GAUDI_FP8" };
-    std::string  saved[5];
-    bool         had[5] = {};
-    for (int i = 0; i < 5; ++i) {
+                             "GGML_GAUDI_MOE_SLOT_WIDE", "GGML_GAUDI_BATCH_CUT_TAIL_MERGE",
+                             "GGML_GAUDI_MUL_MAT_ID", "GGML_GAUDI_FP8" };
+    std::string  saved[6];
+    bool         had[6] = {};
+    for (int i = 0; i < 6; ++i) {
         if (const char * v = std::getenv(names[i])) {
             had[i]   = true;
             saved[i] = v;
         }
     }
     auto restore_env = [&] {
-        for (int i = 0; i < 5; ++i) {
+        for (int i = 0; i < 6; ++i) {
             if (had[i]) {
                 env_writer::setenv(names[i], saved[i].c_str(), 1);
             } else {
@@ -1008,6 +1016,7 @@ TEST(GaudiFp8, H1452SlotMergeFlushAndReserve) {
         }
     };
     env_writer::setenv("GGML_GAUDI_MOE_SLOT_TPC", "1", 1);
+    env_writer::setenv("GGML_GAUDI_MOE_SLOT_WIDE", "0", 1);  // pin the base kernel for this test
     env_writer::setenv("GGML_GAUDI_MUL_MAT_ID", "1", 1);
     env_writer::setenv("GGML_GAUDI_FP8", "1", 1);
 
@@ -1069,6 +1078,100 @@ TEST(GaudiFp8, H1452SlotMergeFlushAndReserve) {
         EXPECT_EQ(l.flush_calls, 0);
     }
 
+    restore_env();
+}
+
+// h1456 flagless flip: GGML_GAUDI_MOE_SLOT_WIDE is default ON (not_zero form);
+// driven through the production dispatch on the recording launcher (stub, no
+// card). Flagless (knob unset) and explicit "1" launch the wide body for a
+// qualifying shape (K >= 1024 and N >= 4) with index space n_used * ceil(N/4);
+// exactly "0" launches the base body for every shape; the down shape (K = 512)
+// stays on the base body even with the knob on.
+TEST(GaudiFp8, H1456SlotWideSelectionByShape) {
+    const char * names[] = { "GGML_GAUDI_MOE_SLOT_TPC", "GGML_GAUDI_MOE_SLOT_MERGE",
+                             "GGML_GAUDI_BATCH_CUT_TAIL_MERGE", "GGML_GAUDI_MUL_MAT_ID", "GGML_GAUDI_FP8",
+                             "GGML_GAUDI_MOE_SLOT_WIDE" };
+    std::string  saved[6];
+    bool         had[6] = {};
+    for (int i = 0; i < 6; ++i) {
+        if (const char * v = std::getenv(names[i])) {
+            had[i]   = true;
+            saved[i] = v;
+        }
+    }
+    auto restore_env = [&] {
+        for (int i = 0; i < 6; ++i) {
+            if (had[i]) {
+                env_writer::setenv(names[i], saved[i].c_str(), 1);
+            } else {
+                env_writer::unsetenv(names[i]);
+            }
+        }
+    };
+    env_writer::setenv("GGML_GAUDI_MOE_SLOT_TPC", "1", 1);
+    env_writer::setenv("GGML_GAUDI_MOE_SLOT_MERGE", "0", 1);
+    env_writer::setenv("GGML_GAUDI_BATCH_CUT_TAIL_MERGE", "0", 1);
+    env_writer::setenv("GGML_GAUDI_MUL_MAT_ID", "1", 1);
+    env_writer::setenv("GGML_GAUDI_FP8", "1", 1);
+
+    const uint64_t op_bytes = 24ull * 0x2000ull + 8ull * 0x2000ull + (64ull << 10);
+    auto           run      = [&](recording_launcher & l, slot_node & node, bool wide_knob) {
+        if (wide_knob) {
+            env_writer::unsetenv("GGML_GAUDI_MOE_SLOT_WIDE");  // flagless default is ON
+        } else {
+            env_writer::setenv("GGML_GAUDI_MOE_SLOT_WIDE", "0", 1);  // exactly "0" is OFF
+        }
+        ggml::gaudi::gaudi_arena         arena;
+        ggml::gaudi::gaudi_dispatch_state state;
+        state.arena = &arena;
+        l.events.clear();
+        l.kernels.clear();
+        l.index_space0.clear();
+        l.index_space1.clear();
+        l.parts_hint.clear();
+        l.launch_calls  = 0;
+        l.flush_calls   = 0;
+        l.ensure_calls  = 0;
+        l.lazy_calls    = 0;
+        l.exempt_calls  = 0;
+        return ggml_gaudi_compute_forward(l, node.dst, state);
+    };
+
+    struct shape_case {
+        int64_t k;
+        int64_t n;
+        int64_t b_rows;
+        const char * tag;
+    };
+    const shape_case cases[] = {
+        { 2048, 512, 1, "gate/up" },     // wide when opted in
+        { 512, 2048, 8, "down" },        // base even when opted in
+        { 1024, 512, 1, "K=1024 edge" }, // wide when opted in (K >= 1024)
+        { 768, 512, 1, "K=768 edge" },   // base (K < 1024)
+    };
+    const int64_t n_used = 8;
+    for (const shape_case & c : cases) {
+        for (bool knob : { false, true }) {
+            const bool expect_wide = knob && c.k >= 1024 && c.n >= 4;
+            slot_node  node(c.k, c.n, c.b_rows);
+            recording_launcher l;
+            l.arena_op_bytes = op_bytes;
+            EXPECT_TRUE(run(l, node, knob)) << c.tag << " knob=" << knob;
+            ASSERT_EQ(l.kernels.size(), 3u) << c.tag << " knob=" << knob;
+            const bool per_col = c.b_rows > 1;
+            EXPECT_EQ(l.kernels[0], per_col ? "ggml_fp8_amax_cols_f32" : "ggml_fp8_amax_f32")
+                << c.tag << " knob=" << knob;
+            EXPECT_EQ(l.kernels[1], per_col ? "ggml_fp8_quant_dyn_cols_f32" : "ggml_fp8_quant_dyn_f32")
+                << c.tag << " knob=" << knob;
+            EXPECT_EQ(l.kernels[2], expect_wide ? "ggml_moe_f8_slot_gemv_kc_wide" : "ggml_moe_f8_slot_gemv_kc")
+                << c.tag << " knob=" << knob;
+            const uint32_t expect_items =
+                (uint32_t) n_used * (uint32_t) (expect_wide ? (c.n + 3) / 4 : c.n);
+            EXPECT_EQ(l.index_space0[2], expect_items) << c.tag << " knob=" << knob;
+            EXPECT_EQ(l.index_space1[2], 1u) << c.tag << " knob=" << knob;
+            EXPECT_EQ(l.parts_hint[2], 24u) << c.tag << " knob=" << knob;
+        }
+    }
     restore_env();
 }
 

@@ -325,6 +325,17 @@ class backend_knobs {
     // gaudi-moe-slot-gate.h, never the environment.
     bool moe_slot_tpc() const { return moe_slot_tpc_; }
 
+    // h1455/h1456: GGML_GAUDI_MOE_SLOT_WIDE — default ON (not_zero form,
+    // h1456 flagless flip): unset, empty and any value but exactly "0" are ON;
+    // exactly "0" is the same-binary opt-out. When ON, a route-C MoE GEMV
+    // launch whose shape qualifies (K >= 1024 and N >= 4; the wide kernel's
+    // work item owns 4 rows and puts two 256-B K chunks in flight) dispatches
+    // `ggml_moe_f8_slot_gemv_kc_wide` with index space n_used * ceil(N/4);
+    // every other shape (down at K=512) and the "=0" arm launch
+    // `ggml_moe_f8_slot_gemv_kc` unchanged.
+    // Read once here; the dispatch reads the getter, never the environment.
+    bool moe_slot_wide() const { return moe_slot_wide_; }
+
     // h1452: GGML_GAUDI_MOE_SLOT_MERGE — let a route-C MoE op join the
     // surrounding pass instead of flushing the pass before and after itself.
     // Default ON (not_zero form, h1452 lane): unset, empty and any value but
@@ -457,6 +468,8 @@ class backend_knobs {
         claim_scale_decode_ = not_zero("GGML_GAUDI_CLAIM_SCALE_DECODE");
         // h1450 route C: default ON, "0" off (see the getter).
         moe_slot_tpc_       = not_zero("GGML_GAUDI_MOE_SLOT_TPC");
+        // h1455/h1456: default ON, "0" off (see the getter).
+        moe_slot_wide_      = not_zero("GGML_GAUDI_MOE_SLOT_WIDE");
         // h1451 Stage A: default ON, "0" off (see the getter).
         router_norm_exact_  = not_zero("GGML_GAUDI_ROUTER_NORM_EXACT");
         // h1451 Stage B: default ON, "0" off, needs the Stage A knob.
@@ -555,6 +568,7 @@ class backend_knobs {
     bool        sigmoid_exact_    = true;
     bool        claim_scale_decode_ = true;
     bool        moe_slot_tpc_     = true;
+    bool        moe_slot_wide_    = true;
     bool        router_norm_exact_ = true;
     bool        router_norm_fused_ = true;
 

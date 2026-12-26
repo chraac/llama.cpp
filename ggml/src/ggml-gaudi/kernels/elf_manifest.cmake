@@ -410,6 +410,10 @@ set(ELF_MANIFEST_ROWS
     # plane; one item per (slot, row). Own ELF, card-only, no glue blob (host
     # twin: tests/test-gaudi-moe-f8-slot-twin-kc.cpp).
     "moe_f8_slot_gemv_kc|1|0|-||-1||||1"
+    # h1455 wide work-item variant of the K-contiguous MoE body (4 rows per
+    # item, 2 K chunks in flight). Own ELF, card-only, no glue blob (host
+    # twin: tests/test-gaudi-moe-f8-slot-twin-kc.cpp).
+    "moe_f8_slot_gemv_kc_wide|1|0|-||-1||||1"
     # h1450 item 3: device-side slot gather for the static-slot MoE template
     # (ids read on device; weights + row_mult + weight scale into the compact
     # per-slot buffers). Card-only, loaded by name from the template dispatch;

@@ -7104,8 +7104,17 @@ static int moe_slot_tpc_dispatch(ggml::gaudi::launcher & l, ggml_tensor * dst) {
     // -- fused device-routed MoE GEMV -----------------------------------------
     {
         gaudi_launch_desc d = {};
-        d.kernel_name       = "ggml_moe_f8_slot_gemv_kc";
-        d.index_space[0]    = n_used_u * n_u;
+        // h1456: wide work-item body (4 rows/item, 2 K chunks in flight) when
+        // opted in and the shape has >= 4 chunks per row (K >= 1024) and
+        // N >= 4. Default off: base launch unchanged.
+        const bool wide_ok = backend_knobs::instance().moe_slot_wide() && k_u >= 1024u && n_u >= 4u;
+        if (wide_ok) {
+            d.kernel_name    = "ggml_moe_f8_slot_gemv_kc_wide";
+            d.index_space[0] = n_used_u * ((n_u + 3u) / 4u);
+        } else {
+            d.kernel_name       = "ggml_moe_f8_slot_gemv_kc";
+            d.index_space[0]    = n_used_u * n_u;
+        }
         d.index_space[1]    = 1u;
         d.parts_hint        = 24u;
         d.n_tok             = 1u;
