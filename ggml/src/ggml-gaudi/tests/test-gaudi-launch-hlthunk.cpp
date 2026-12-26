@@ -2542,12 +2542,13 @@ TEST_F(HlthunkLauncherTest, MmePrepareOffsetsShareOneSlotThreeBase) {
 // launcher's once-per-process arming can mix chains. Total per-op LBWs are
 // 2 resets + 6 arms = 8 = 96 B. The TEST-ONLY plant forces record 1's cast
 // target to 1.
-// h1455: with the residency knob ON the hlthunk launcher still answers
-// "not enabled" when the scal session is absent (the CI stub), so the dense
-// claim's allow_resident=true request falls back to the shared slot-3 path
-// byte for byte and the acquire/validate bridges stay inert (token 0 / false).
-TEST(GaudiMmeResidentLaunch, MmeCbResidentFallsBackWithoutScalAndKnobOn) {
-    // Restore both knobs unconditionally, including on an early ASSERT return.
+// h1455: with the residency knob unset (the default ON) the hlthunk launcher
+// still answers "not enabled" when the scal session is absent (the CI stub),
+// so the dense claim's allow_resident=true request falls back to the shared
+// slot-3 path byte for byte and the acquire/validate bridges stay inert
+// (token 0 / false).
+TEST(GaudiMmeResidentLaunch, MmeCbResidentFallsBackWithoutScal) {
+    // Restore the knobs unconditionally, including on an early ASSERT return.
     struct env_guard {
         const char * name;
         bool         had = false;
@@ -2571,7 +2572,7 @@ TEST(GaudiMmeResidentLaunch, MmeCbResidentFallsBackWithoutScalAndKnobOn) {
     env_guard fake_guard("GGML_GAUDI_FAKE");
     env_guard path_guard("GGML_GAUDI_KERNEL_PATH");
     env_guard cache_guard("GGML_GAUDI_KERNEL_CACHE");
-    env_writer::setenv("GGML_GAUDI_MME_CB_RESIDENT", "1", 1);
+    env_writer::unsetenv("GGML_GAUDI_MME_CB_RESIDENT");
     env_writer::unsetenv("GGML_GAUDI_BATCH");
     env_writer::setenv("GGML_GAUDI_FAKE", stub_module_path().c_str(), 1);
     env_writer::setenv("GGML_GAUDI_KERNEL_PATH", GAUDI_KERNEL_ELF_DIR, 1);

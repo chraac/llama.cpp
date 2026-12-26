@@ -1216,11 +1216,12 @@ TEST(GaudiMmeResident, MoERotationConstantsAndDeferredRecordGuards) {
 }
 
 // ---------------------------------------------------------------------------
-// The opt-in knob parse (default OFF; read once by the launcher ctor).
+// The default-ON knob parse (unset, empty and any value other than exactly
+// "0" are ON; "0" opts out; read once by the launcher ctor).
 // ---------------------------------------------------------------------------
-TEST(GaudiMmeKnob, CbResidentStrictOptInParse) {
-    EXPECT_FALSE(mme_cb_resident_knob_on(nullptr));
-    EXPECT_FALSE(mme_cb_resident_knob_on(""));
+TEST(GaudiMmeKnob, CbResidentDefaultOnParse) {
+    EXPECT_TRUE(mme_cb_resident_knob_on(nullptr));
+    EXPECT_TRUE(mme_cb_resident_knob_on(""));
     EXPECT_FALSE(mme_cb_resident_knob_on("0"));
     for (const char * v : { "1", "on", "yes", "00", "0x1" }) {
         EXPECT_TRUE(mme_cb_resident_knob_on(v)) << "'" << v << "'";

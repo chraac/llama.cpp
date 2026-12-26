@@ -644,7 +644,7 @@ inline bool mme_prepare_fp16_sense(launcher & l, const mme::desc_shape & shape, 
         return fail("CB pair is out of bounds for the slot-3 CB allocation");
     }
     // h1455: dense claim command-block residency (GGML_GAUDI_MME_CB_RESIDENT,
-    // default OFF, parsed once by the launcher). Eligible calls only: the
+    // default ON; "0" opts out, parsed once by the launcher). Eligible calls only: the
     // dense claim asked for it, the pair is not batched-MoE and has no pinned
     // base, and the launcher carries the scal-backed merged in-pass residency
     // table. A hit returns the stored page base and token with no generator,

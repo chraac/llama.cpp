@@ -685,8 +685,9 @@ class hlthunk_launcher final : public launcher {
         img_dump_range_ = ggml::gaudi::knob_getenv("GGML_GAUDI_IMG_DUMP_RANGE");
         // and the scal pass's own knobs are loaded now, not on the first pass
         (void) ggml::gaudi::scal_pass_knobs::instance();
-        // h1455: dense MME claim command-block residency, strict opt-in
-        // (default OFF), read ONCE here; the per-claim path reads the member.
+        // h1455: dense MME claim command-block residency, default ON
+        // (GGML_GAUDI_MME_CB_RESIDENT=0 opts out), read ONCE here; the
+        // per-claim path reads the member.
         mme_cb_resident_on_ =
             ggml::gaudi::mme_cb_resident_knob_on(ggml::gaudi::knob_getenv("GGML_GAUDI_MME_CB_RESIDENT"));
         // h1327: and everything launch() / scratch() asked on every op.
@@ -2950,11 +2951,12 @@ class hlthunk_launcher final : public launcher {
     }
 
     // h1455: the dense claim's command-block residency table. Enabled only on
-    // the scal-backed merged in-pass launcher with the opt-in knob ON, and
-    // never inside an open batched-MoE op (those records are cb_deferred and
-    // queue_mme_in_pass forces their token to 0); every other launcher (mock,
-    // stub, scal seam off) answers false and the claim keeps the shared
-    // slot-3 path byte for byte.
+    // the scal-backed merged in-pass launcher with the knob ON (default ON,
+    // GGML_GAUDI_MME_CB_RESIDENT=0 opts out), and never inside an open
+    // batched-MoE op (those records are cb_deferred and queue_mme_in_pass
+    // forces their token to 0); every other launcher (mock, stub, scal seam
+    // off) answers false and the claim keeps the shared slot-3 path byte for
+    // byte.
     bool mme_cb_resident_enabled() const { return mme_cb_resident_on_ && !moe_batch_ && mme_in_pass_mode(); }
 
     // The dedicated resident page arena: one global_hbm allocation on first
@@ -4219,9 +4221,10 @@ class hlthunk_launcher final : public launcher {
     uint64_t              prepared_mme_resident_digest_ = 0;
 
     // h1455: dense MME claim command-block residency (GGML_GAUDI_MME_CB_RESIDENT,
-    // default OFF). One immutable 4 KiB page per distinct dense claim in one
-    // dedicated global_hbm arena, allocated lazily on the first eligible miss
-    // and freed once in the destructor; the table owns the token namespace.
+    // default ON; "0" opts out). One immutable 4 KiB page per distinct dense
+    // claim in one dedicated global_hbm arena, allocated lazily on the first
+    // eligible miss and freed once in the destructor; the table owns the token
+    // namespace.
     class mme_resident_sink_impl final : public mme::mme_cb_resident_sink {
       public:
         explicit mme_resident_sink_impl(hlthunk_launcher * owner) : owner_(owner) {}
@@ -4234,7 +4237,7 @@ class hlthunk_launcher final : public launcher {
     };
     mme_resident_sink_impl     mme_resident_sink_{ this };
     mme::mme_cb_resident_table mme_cb_resident_{ mme_resident_sink_ };
-    bool                       mme_cb_resident_on_   = false;  // knob, read once in the ctor
+    bool                       mme_cb_resident_on_   = true;  // default ON; "0" opts out, read once in the ctor
     bool                       mme_cb_resident_tried_ = false;
     void *                     mme_cb_resident_buff_ = nullptr;  // opaque global_hbm handle
     uint64_t                   mme_cb_resident_base_ = 0;        // 4 KiB-aligned arena base
@@ -10119,8 +10122,8 @@ void hlthunk_launcher::mme_resident_sink_impl::discard_page(uint64_t va) {
 
 // h1455: dense MME claim command-block residency bridges. A launcher that is
 // not the scal-backed hlthunk one (mock, CI stub, scal seam off) or has the
-// opt-in knob OFF answers false / token 0, so every caller keeps the shared
-// slot-3 path byte for byte.
+// knob opted out (GGML_GAUDI_MME_CB_RESIDENT=0) answers false / token 0, so
+// every caller keeps the shared slot-3 path byte for byte.
 bool gaudi_launcher_mme_cb_resident_enabled(launcher & l) {
     hlthunk_launcher * h = dynamic_cast<hlthunk_launcher *>(&l);
     return h != nullptr && h->mme_cb_resident_enabled();

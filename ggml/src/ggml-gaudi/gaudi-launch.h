@@ -128,11 +128,12 @@ inline bool build_cache_knob_on(const char * v) {
 }
 
 // h1455: GGML_GAUDI_MME_CB_RESIDENT, the dense MME claim command-block
-// residency opt-in. Strict opt-in (default OFF): absent, empty and exactly "0"
-// are OFF; any other non-empty value is ON. Pure parse: the hlthunk launcher
-// calls it once in its constructor and the per-claim path reads the member.
+// residency knob. Default ON (the same not-zero convention as
+// GGML_GAUDI_MME_MUL_MAT): unset, empty and any value other than exactly "0"
+// are ON; "0" is the opt-out. Pure parse: the hlthunk launcher calls it once in
+// its constructor and the per-claim path reads the member.
 inline bool mme_cb_resident_knob_on(const char * v) {
-    return v != nullptr && v[0] != '\0' && std::strcmp(v, "0") != 0;
+    return v == nullptr || v[0] == '\0' || std::strcmp(v, "0") != 0;
 }
 
 // tensor operand view. dims are logical, FCD (fastest-varying) first — the
@@ -796,7 +797,7 @@ class launcher {
 // The hlthunk launcher owns one immutable 4 KiB device page per distinct dense
 // claim and a per-launcher token table (gaudi-mme-resident.h). Eligible dense
 // calls only (`!fast_moe`, no pinned base, scal-backed merged in-pass path,
-// GGML_GAUDI_MME_CB_RESIDENT ON, default OFF). A launcher that is not the
+// GGML_GAUDI_MME_CB_RESIDENT ON, default ON, "0" opts out). A launcher that is not the
 // scal-backed hlthunk one (mock, CI stub, scal seam off) answers false / token
 // 0, so every caller keeps the shared slot-3 path byte for byte.
 // ---------------------------------------------------------------------------
