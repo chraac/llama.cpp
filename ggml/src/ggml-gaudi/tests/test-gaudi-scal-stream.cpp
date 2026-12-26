@@ -1838,14 +1838,24 @@ static bool run_cache_pass(scal_list_cache & cache, const scal_pass_chunk * chun
                            std::string * e) -> bool {
         probe->stage_calls++;
         probe->last_off = off;
-        std::vector<uint8_t> area(n * SCAL_PASS_LIST_PAIR_BYTES, 0);
+        std::vector<uint8_t> area(scal_list_cache_worst_bytes(n, opts.mmes.size()), 0);
         prog->assign(SCAL_PASS_MAX_PROGRAM_STAGE, 0);
         return scal_tpc_pass_build(chunks, n, opts, area.data(), (uint32_t) area.size(),
                                    probe->core_base + off, prog->data(), (uint32_t) prog->size(), p, e);
     };
+    const uint64_t hits_before = cache.hits();
     if (!scal_tpc_pass_cache_select(cache, chunks, n, opts, recipe_base, &plan, &program_ptr, &built_program,
                                     build_stage, err)) {
         return false;
+    }
+    if (cache.hits() > hits_before) {
+        // A hit skips build_stage, so the probe must read the entry's own stored
+        // offset rather than keep a stale value from an earlier miss.
+        const uint64_t                key = scal_list_cache_key_fast_fields(chunks, n, opts, recipe_base);
+        const scal_list_cache_entry * e   = cache.peek(key);
+        if (e != nullptr) {
+            probe->last_off = e->offset;
+        }
     }
     probe->submit_calls++;
     probe->last_program.assign(program_ptr, program_ptr + plan.program_bytes);
@@ -1853,6 +1863,106 @@ static bool run_cache_pass(scal_list_cache & cache, const scal_pass_chunk * chun
         *plan_out = plan;
     }
     return true;
+}
+
+// h1457: a dense single-record MME form for the list-cache tests: one MME
+// dispatch anchored after the first TPC chunk, two object resets and two
+// monitor re-arm words. Every field is eligible for the list cache.
+constexpr uint64_t kMmeCacheBase = 0x1001600152008000ull;
+
+scal_pass_mme dense_mme_test_record(uint32_t after_chunks = 1) {
+    scal_pass_mme m{};
+    m.recipe_base_va    = kMmeCacheBase;
+    m.cb_va_offset      = 0x820;
+    m.cb_size           = 768;
+    m.recipe_base_index = 0;
+    m.target_value      = 5;
+    m.cmpt_group_index  = 0;
+    m.static_chunks     = 2;
+    m.eng_offset_chunks = 1;
+    m.after_chunks      = after_chunks;
+    m.fenced            = true;
+    m.mme_req           = GAUDI_MME_REQ_CAST_MONITORS | GAUDI_MME_REQ_MME_MONITOR | GAUDI_MME_REQ_RESETS |
+                GAUDI_MME_REQ_REARM;
+    m.n_reset           = 2;
+    m.reset[0]          = { 0xFC101000u, 0u };
+    m.reset[1]          = { 0xFC101004u, 0u };
+    m.n_arm             = 2;
+    m.arm[0]            = { 0xFC10F450u, 0x2FD80u };
+    m.arm[1]            = { 0xFC10F454u, 0x2FD80u };
+    m.prog_first        = 0;
+    m.prog_last         = 0;
+    m.multi_bank        = false;
+    m.mon_bank_base     = 0;
+    return m;
+}
+
+// The pre-h1457 non-MME key encoding, restated here so the byte-identity of
+// the non-MME path can be asserted against it directly.
+void baseline_put_u32(std::vector<uint8_t> & m, uint32_t v) {
+    for (int i = 0; i < 4; i++) {
+        m.push_back((uint8_t) (v >> (8 * i)));
+    }
+}
+void baseline_put_u64(std::vector<uint8_t> & m, uint64_t v) {
+    for (int i = 0; i < 8; i++) {
+        m.push_back((uint8_t) (v >> (8 * i)));
+    }
+}
+scal_pass_bracket baseline_bracket(const scal_pass_opts & o) {
+    return o.bracket != scal_pass_bracket::none
+               ? o.bracket
+               : (o.barrier_bracket ? scal_pass_bracket::dispatch : scal_pass_bracket::none);
+}
+std::vector<uint8_t> baseline_cache_material(const scal_pass_chunk * chunks, size_t n, const scal_pass_opts & o,
+                                             uint64_t recipe_base) {
+    if (chunks == nullptr) {
+        n = 0;
+    }
+    std::vector<uint8_t> m;
+    baseline_put_u64(m, (uint64_t) n);
+    baseline_put_u64(m, recipe_base);
+    baseline_put_u32(m, (uint32_t) o.list_end);
+    baseline_put_u32(m, (uint32_t) baseline_bracket(o));
+    baseline_put_u32(m, o.skip_recipe_base_update ? 1u : 0u);
+    baseline_put_u32(m, o.cpu_all ? 1u : 0u);
+    baseline_put_u32(m, o.split ? 1u : 0u);
+    baseline_put_u32(m, (uint32_t) o.rounding);
+    for (size_t i = 0; i < n; i++) {
+        baseline_put_u64(m, chunks[i].cb_va);
+        baseline_put_u32(m, chunks[i].cb_size);
+        baseline_put_u32(m, chunks[i].qid);
+        baseline_put_u32(m, chunks[i].flags);
+    }
+    return m;
+}
+uint64_t baseline_cache_fast_key(const scal_pass_chunk * chunks, size_t n, const scal_pass_opts & o,
+                                 uint64_t recipe_base) {
+    if (chunks == nullptr) {
+        n = 0;
+    }
+    uint64_t h = 0x6a09e667f3bcc909ull;
+    auto     word = [&](uint64_t w) {
+        h ^= w;
+        h *= 0x9e3779b97f4a7c15ull;
+        h ^= h >> 29;
+    };
+    word((uint64_t) n);
+    word(recipe_base);
+    word(((uint64_t) (uint32_t) o.list_end) | ((uint64_t) (uint32_t) baseline_bracket(o) << 32));
+    word(((uint64_t) (o.skip_recipe_base_update ? 1u : 0u)) | ((uint64_t) (o.cpu_all ? 1u : 0u) << 32));
+    word(((uint64_t) (o.split ? 1u : 0u)) | ((uint64_t) (uint32_t) o.rounding << 32));
+    for (size_t i = 0; i < n; i++) {
+        word(chunks[i].cb_va);
+        word(((uint64_t) chunks[i].cb_size) | ((uint64_t) chunks[i].qid << 32));
+        word((uint64_t) chunks[i].flags);
+    }
+    h ^= h >> 30;
+    h *= 0xbf58476d1ce4e5b9ull;
+    h ^= h >> 27;
+    h *= 0x94d049bb133111ebull;
+    h ^= h >> 31;
+    return h;
 }
 
 // (a) key off: the stage runs once per pass, as before.
@@ -2413,6 +2523,554 @@ TEST(ScalListCacheHost, FastKeyHitMissAndAllOrNothingEvictionOutcomes) {
     EXPECT_EQ(cache.misses(), 4u);
     EXPECT_EQ(cache.entries(), 2u);
     EXPECT_EQ(cache.staged_bytes(), 4u * SCAL_PASS_LIST_PAIR_BYTES);
+}
+
+// ---------------------------------------------------------------------------
+// h1457: the list cache for dense single-record MME passes (GGML_GAUDI_MME_LIST_CACHE).
+// ---------------------------------------------------------------------------
+
+// (1) a dense single-record MME pass hits and skips the stage; the arming-only
+// fields (arm_due, mon_arm_mask, the monitor payloads) are not in the key, so
+// the arming program stays a separate uncached submission before the pass.
+TEST(ScalListCacheHost, MmeHitSkipsTheStageAndKeepsTheBytes) {
+    scal_pass_chunk chunks[3] = {
+        { 0x10040u, 24u, tpc_qid(0) }, { 0x10080u, 24u, tpc_qid(0) }, { 0x100C0u, 24u, tpc_qid(0) } };
+    scal_pass_opts opts{};
+    opts.recipe_base_va = 0x10000u;
+    opts.mmes.push_back(dense_mme_test_record(1));
+    scal_list_cache cache;
+    cache.configure(true, SCAL_PASS_LIST_CACHE_DEFAULT_BUDGET);
+    list_cache_probe probe;
+    std::string      err;
+    scal_tpc_pass_plan first_plan;
+    ASSERT_TRUE(run_cache_pass(cache, chunks, 3, opts, opts.recipe_base_va, &probe, &first_plan, &err)) << err;
+    EXPECT_EQ(probe.stage_calls, 1u);
+    EXPECT_EQ(probe.submit_calls, 1u);
+    EXPECT_EQ(cache.entries(), 1u);
+    EXPECT_EQ(first_plan.n_lists, 4u);  // 3 TPC lists + 1 MME dispatch
+    EXPECT_EQ(first_plan.area_bytes, 3u * SCAL_PASS_LIST_PAIR_BYTES + SCAL_PASS_MME_PAIR_BYTES);
+    const std::vector<uint8_t> first     = probe.last_program;
+    const uint32_t             first_off = probe.last_off;
+    EXPECT_EQ(first_off % 256u, 0u);
+    ASSERT_FALSE(first.empty());
+
+    ASSERT_TRUE(run_cache_pass(cache, chunks, 3, opts, opts.recipe_base_va, &probe, nullptr, &err)) << err;
+    EXPECT_EQ(probe.stage_calls, 1u);   // the hit skipped the build and the stage
+    EXPECT_EQ(probe.submit_calls, 2u);
+    EXPECT_EQ(cache.hits(), 1u);
+    EXPECT_EQ(probe.last_off, first_off);
+    EXPECT_EQ(probe.last_program, first);  // identical program bytes on the hit
+
+    // arm_due / mon_arm_mask / monitor payloads drive the separate arming
+    // program, not the cached list or program bytes: changing them still hits.
+    scal_pass_opts armed = opts;
+    armed.mmes[0].arm_due       = true;
+    armed.mmes[0].mon_arm_mask  = 1u;
+    armed.mmes[0].n_mon         = 1;
+    armed.mmes[0].mon[0]        = { 1300u, 0x1000007ffc0ca2dcull, 0x2FD80u, 0u };
+    ASSERT_TRUE(run_cache_pass(cache, chunks, 3, armed, armed.recipe_base_va, &probe, nullptr, &err)) << err;
+    EXPECT_EQ(probe.stage_calls, 1u);
+    EXPECT_EQ(cache.hits(), 2u);
+    EXPECT_EQ(probe.last_program, first);
+}
+
+// (2) every field of the MME record that can change the built list or program
+// bytes changes BOTH the fast key and the full material; the verdict rejects
+// the baseline material for each variant.
+TEST(ScalListCacheHost, MmeKeyDiscriminatesEveryRecordField) {
+    scal_pass_chunk chunks[3] = {
+        { 0x10040u, 24u, tpc_qid(0) }, { 0x10080u, 24u, tpc_qid(0) }, { 0x100C0u, 24u, tpc_qid(0) } };
+    scal_pass_opts opts{};
+    opts.recipe_base_va = 0x10000u;
+    opts.mmes.push_back(dense_mme_test_record(1));
+    const uint64_t base_rb  = opts.recipe_base_va;
+    const auto     base_mat = scal_list_cache_key_material(chunks, 3, opts, base_rb);
+    const uint64_t base_key = scal_list_cache_key_fast_fields(chunks, 3, opts, base_rb);
+    EXPECT_GT(base_mat.size(), 40u + 3u * 20u);  // the MME block is appended
+    EXPECT_NE(base_mat,
+              baseline_cache_material(chunks, 3, opts, base_rb));  // baseline helper is non-MME only
+    EXPECT_TRUE(scal_list_cache_material_matches_fields(base_mat, chunks, 3, opts, base_rb));
+
+    auto expect_distinct = [&](const std::string & what, const scal_pass_opts & o) {
+        const auto     m = scal_list_cache_key_material(chunks, 3, o, base_rb);
+        const uint64_t k = scal_list_cache_key_fast_fields(chunks, 3, o, base_rb);
+        EXPECT_NE(k, base_key) << what;
+        EXPECT_NE(m, base_mat) << what;
+        EXPECT_TRUE(scal_list_cache_material_matches_fields(m, chunks, 3, o, base_rb)) << what;
+        EXPECT_FALSE(scal_list_cache_material_matches_fields(base_mat, chunks, 3, o, base_rb)) << what;
+        EXPECT_FALSE(scal_list_cache_material_matches_fields(m, chunks, 3, opts, base_rb)) << what;
+    };
+    auto mutate = [&](const std::string & what, auto && fn) {
+        scal_pass_opts o = opts;
+        fn(o.mmes[0]);
+        expect_distinct(what, o);
+    };
+    mutate("recipe_base_va", [](scal_pass_mme & m) { m.recipe_base_va += 0x1000u; });
+    mutate("recipe_base_index", [](scal_pass_mme & m) { m.recipe_base_index = 2; });
+    mutate("cb_va_offset", [](scal_pass_mme & m) { m.cb_va_offset = 0x900u; });
+    mutate("cb_size", [](scal_pass_mme & m) { m.cb_size = 776; });
+    mutate("fenced", [](scal_pass_mme & m) { m.fenced = false; });
+    mutate("static_chunks", [](scal_pass_mme & m) { m.static_chunks = 3; });
+    mutate("eng_offset_chunks", [](scal_pass_mme & m) { m.eng_offset_chunks = 2; });
+    mutate("after_chunks", [](scal_pass_mme & m) { m.after_chunks = 2; });
+    mutate("target_value", [](scal_pass_mme & m) { m.target_value = 6; });
+    mutate("cmpt_group_index", [](scal_pass_mme & m) { m.cmpt_group_index = 1; });
+    mutate("mme_req", [](scal_pass_mme & m) { m.mme_req ^= GAUDI_MME_REQ_REARM; });
+    mutate("n_reset", [](scal_pass_mme & m) { m.n_reset = 1; });
+    mutate("reset[0].addr", [](scal_pass_mme & m) { m.reset[0].addr ^= 4u; });
+    mutate("reset[0].val", [](scal_pass_mme & m) { m.reset[0].val = 9u; });
+    mutate("reset[1].addr", [](scal_pass_mme & m) { m.reset[1].addr ^= 4u; });
+    mutate("reset[1].val", [](scal_pass_mme & m) { m.reset[1].val = 7u; });
+    mutate("n_arm", [](scal_pass_mme & m) { m.n_arm = 1; });
+    mutate("arm[0].addr", [](scal_pass_mme & m) { m.arm[0].addr ^= 4u; });
+    mutate("arm[0].val", [](scal_pass_mme & m) { m.arm[0].val ^= 0x10u; });
+    mutate("arm[1].addr", [](scal_pass_mme & m) { m.arm[1].addr ^= 4u; });
+    mutate("arm[1].val", [](scal_pass_mme & m) { m.arm[1].val ^= 0x10u; });
+    mutate("prog_first", [](scal_pass_mme & m) { m.prog_first = 1; });
+    mutate("prog_last", [](scal_pass_mme & m) { m.prog_last = 2; });
+    mutate("multi_bank", [](scal_pass_mme & m) { m.multi_bank = true; });
+    mutate("mon_bank_base", [](scal_pass_mme & m) { m.mon_bank_base = 1344; });
+    mutate("reset order", [](scal_pass_mme & m) { std::swap(m.reset[0], m.reset[1]); });
+    mutate("arm order", [](scal_pass_mme & m) { std::swap(m.arm[0], m.arm[1]); });
+
+    // A second record changes the key and material too.
+    {
+        scal_pass_opts o = opts;
+        o.mmes.push_back(dense_mme_test_record(2));
+        expect_distinct("second record", o);
+    }
+    // The arming-only fields are deliberately NOT in the key or material.
+    {
+        scal_pass_opts o  = opts;
+        o.mmes[0].arm_due        = true;
+        o.mmes[0].mon_arm_mask   = 3u;
+        o.mmes[0].n_mon          = 1;
+        o.mmes[0].mon[0]         = { 1300u, 0x1000007ffc0ca2dcull, 0x2FD80u, 0u };
+        o.mmes[0].has_arm_reset  = true;
+        o.mmes[0].arm_reset_sob  = 0x401u;
+        o.mmes[0].arm_reset      = { 0xFC10F458u, 0u };
+        EXPECT_EQ(scal_list_cache_key_fast_fields(chunks, 3, o, base_rb), base_key);
+        EXPECT_EQ(scal_list_cache_key_material(chunks, 3, o, base_rb), base_mat);
+        EXPECT_TRUE(scal_list_cache_material_matches_fields(base_mat, chunks, 3, o, base_rb));
+    }
+    // The two material shapes never validate as each other.
+    {
+        scal_pass_opts plain{};
+        plain.recipe_base_va = base_rb;
+        const auto plain_mat = scal_list_cache_key_material(chunks, 3, plain, base_rb);
+        EXPECT_FALSE(scal_list_cache_material_matches_fields(plain_mat, chunks, 3, opts, base_rb));
+        EXPECT_FALSE(scal_list_cache_material_matches_fields(base_mat, chunks, 3, plain, base_rb));
+    }
+}
+
+// (3) a pass with no MME records keeps the pre-h1457 material and fast key
+// byte for byte.
+TEST(ScalListCacheHost, NonMmeKeyMaterialIsByteIdenticalToBaseline) {
+    scal_pass_chunk chunks[2] = { { 0x10040u, 24u, tpc_qid(0), SCAL_PASS_CHUNK_PREFIXED },
+                                   { 0x10140u, 24u, tpc_qid(1), SCAL_PASS_CHUNK_BEGINS_ROUND } };
+    scal_pass_opts base{};
+    base.recipe_base_va = 0x10000u;
+    auto check = [&](const std::string & what, const scal_pass_opts & o, const scal_pass_chunk * ch, size_t n) {
+        const uint64_t rb   = o.recipe_base_va;
+        const auto     mat  = scal_list_cache_key_material(ch, n, o, rb);
+        const auto     want = baseline_cache_material(ch, n, o, rb);
+        EXPECT_EQ(mat, want) << what;
+        EXPECT_EQ(mat.size(), 40u + n * 20u) << what;
+        EXPECT_EQ(scal_list_cache_key_fast_fields(ch, n, o, rb), baseline_cache_fast_key(ch, n, o, rb)) << what;
+        EXPECT_TRUE(scal_list_cache_material_matches_fields(mat, ch, n, o, rb)) << what;
+    };
+    check("default", base, chunks, 2);
+    {
+        scal_pass_opts o = base;
+        o.list_end       = scal_pass_list_end::pad;
+        check("list_end", o, chunks, 2);
+    }
+    {
+        scal_pass_opts o = base;
+        o.bracket        = scal_pass_bracket::dispatch;
+        check("bracket dispatch", o, chunks, 2);
+    }
+    {
+        scal_pass_opts o = base;
+        o.barrier_bracket = true;
+        check("barrier alias", o, chunks, 2);
+    }
+    {
+        scal_pass_opts o = base;
+        o.bracket        = scal_pass_bracket::launch;
+        check("bracket launch", o, chunks, 2);
+    }
+    {
+        scal_pass_opts o = base;
+        o.skip_recipe_base_update = true;
+        check("skip_recipe_base_update", o, chunks, 2);
+    }
+    {
+        scal_pass_opts o = base;
+        o.cpu_all        = true;
+        check("cpu_all", o, chunks, 2);
+    }
+    {
+        scal_pass_opts o = base;
+        o.split          = false;
+        check("split off", o, chunks, 2);
+    }
+    {
+        scal_pass_opts o = base;
+        o.rounding       = scal_pass_rounding::merge;
+        check("rounding merge", o, chunks, 2);
+    }
+    check("null chunks", base, nullptr, 0);
+    check("n = 0", base, chunks, 0);
+}
+
+// (4) the cache's worst case includes the 768-B MME pair per record, entries
+// stay 256-byte aligned and do not overlap.
+TEST(ScalListCacheHost, MmeWorstCaseIncludesThePairAndEntriesDoNotOverlap) {
+    scal_pass_chunk chunks[3] = {
+        { 0x10040u, 24u, tpc_qid(0) }, { 0x10080u, 24u, tpc_qid(0) }, { 0x100C0u, 24u, tpc_qid(0) } };
+    const uint32_t tpc_only   = 3u * SCAL_PASS_LIST_PAIR_BYTES;  // 1536
+    const uint32_t mme_worst  = scal_list_cache_worst_bytes(3, 1);
+    EXPECT_EQ(mme_worst, tpc_only + SCAL_PASS_MME_PAIR_BYTES);
+    EXPECT_EQ(mme_worst, 2304u);
+    EXPECT_EQ(mme_worst % 256u, 0u);
+    EXPECT_EQ(scal_list_cache_worst_bytes(0, 1), SCAL_PASS_MME_PAIR_BYTES);
+    EXPECT_EQ(scal_list_cache_worst_bytes(3, 0), tpc_only);
+
+    scal_pass_opts opts{};
+    opts.recipe_base_va = 0x10000u;
+    opts.mmes.push_back(dense_mme_test_record(1));
+
+    // A budget that fits the TPC lists alone (3 * 512) does NOT fit the MME
+    // pass: the worst case includes the 768-B pair, so the pass is staged at 0
+    // and never cached.
+    {
+        scal_list_cache   cache;
+        list_cache_probe  probe;
+        std::string       err;
+        cache.configure(true, tpc_only);
+        ASSERT_TRUE(run_cache_pass(cache, chunks, 3, opts, opts.recipe_base_va, &probe, nullptr, &err)) << err;
+        EXPECT_EQ(probe.stage_calls, 1u);
+        EXPECT_EQ(probe.last_off, 0u);
+        EXPECT_EQ(cache.entries(), 0u);
+        ASSERT_TRUE(run_cache_pass(cache, chunks, 3, opts, opts.recipe_base_va, &probe, nullptr, &err)) << err;
+        EXPECT_EQ(probe.stage_calls, 2u);  // still uncached
+        EXPECT_EQ(cache.entries(), 0u);
+    }
+
+    // Two distinct MME passes in a large cache: the second starts exactly after
+    // the first's full TPC + MME area, and offsets stay 256-byte aligned.
+    {
+        scal_list_cache   cache;
+        list_cache_probe  probe;
+        std::string       err;
+        scal_tpc_pass_plan plan_a, plan_b;
+        cache.configure(true, 64u * 1024u);
+        ASSERT_TRUE(run_cache_pass(cache, chunks, 3, opts, opts.recipe_base_va, &probe, &plan_a, &err)) << err;
+        EXPECT_EQ(plan_a.area_bytes, mme_worst);
+        EXPECT_EQ(probe.last_off, 0u);
+        scal_pass_opts bopts = opts;
+        bopts.mmes[0].recipe_base_va += 0x1000u;
+        ASSERT_TRUE(run_cache_pass(cache, chunks, 3, bopts, bopts.recipe_base_va, &probe, &plan_b, &err)) << err;
+        EXPECT_EQ(plan_b.area_bytes, mme_worst);
+        EXPECT_EQ(probe.last_off, plan_a.area_bytes);
+        EXPECT_GE(probe.last_off, mme_worst);  // not the old TPC-only 1536
+        EXPECT_EQ(probe.last_off % 256u, 0u);
+        // The second entry starts at/after the end of the first entry's range
+        // (no overlap), each entry's area fits the worst case, and the pair
+        // fits the 64 KiB cache home.
+        EXPECT_LE(plan_a.area_bytes, mme_worst);
+        EXPECT_LE(plan_b.area_bytes, mme_worst);
+        EXPECT_GE(probe.last_off, plan_a.area_bytes);
+        EXPECT_EQ(probe.last_off, 2304u);
+        EXPECT_EQ(probe.last_off + plan_b.area_bytes, 4608u);
+        EXPECT_LE(probe.last_off + plan_b.area_bytes, 64u * 1024u);
+        EXPECT_EQ(cache.entries(), 2u);
+        EXPECT_EQ(cache.staged_bytes(), plan_a.area_bytes + plan_b.area_bytes);
+        // Both still hit.
+        ASSERT_TRUE(run_cache_pass(cache, chunks, 3, opts, opts.recipe_base_va, &probe, nullptr, &err)) << err;
+        ASSERT_TRUE(run_cache_pass(cache, chunks, 3, bopts, bopts.recipe_base_va, &probe, nullptr, &err)) << err;
+        EXPECT_EQ(probe.stage_calls, 2u);
+        EXPECT_EQ(cache.hits(), 2u);
+    }
+}
+
+// (5) the eligibility predicate: only dense single-record, non-grouped,
+// non-deferred, depth-1 passes with complete builder fields are eligible.
+TEST(ScalListCacheHost, MmeEligibilityPredicate) {
+    scal_pass_opts ok{};
+    ok.recipe_base_va = 0x10000u;
+    ok.mmes.push_back(dense_mme_test_record(1));
+    const size_t n = 3;
+    EXPECT_TRUE(scal_list_cache_mme_eligible(ok, n));
+    EXPECT_TRUE(scal_list_cache_mme_eligible(ok, 1));  // anchor == n is allowed
+
+    // Not exactly one record.
+    {
+        scal_pass_opts o = ok;
+        o.mmes.clear();
+        EXPECT_FALSE(scal_list_cache_mme_eligible(o, n));
+    }
+    {
+        scal_pass_opts o = ok;
+        o.mmes.push_back(dense_mme_test_record(2));
+        EXPECT_FALSE(scal_list_cache_mme_eligible(o, n));
+    }
+    // Deferred CB publish.
+    {
+        scal_pass_opts o = ok;
+        o.mme_cb_deferred = true;
+        EXPECT_FALSE(scal_list_cache_mme_eligible(o, n));
+    }
+    // List slots: depth 2 is ineligible; unset (0) normalises to depth 1.
+    {
+        scal_pass_opts o = ok;
+        o.list_slots      = 2;
+        EXPECT_FALSE(scal_list_cache_mme_eligible(o, n));
+        o.list_slots      = 0;
+        EXPECT_TRUE(scal_list_cache_mme_eligible(o, n));
+    }
+    // Grouped (prog_last != prog_first).
+    {
+        scal_pass_opts o = ok;
+        o.mmes[0].prog_last = 2;
+        EXPECT_FALSE(scal_list_cache_mme_eligible(o, n));
+        o.mmes[0].prog_first = 2;
+        EXPECT_TRUE(scal_list_cache_mme_eligible(o, n));  // equal again: non-grouped
+    }
+    auto ineligible = [&](const char * what, auto && fn) {
+        scal_pass_opts o = ok;
+        fn(o.mmes[0]);
+        EXPECT_FALSE(scal_list_cache_mme_eligible(o, n)) << what;
+    };
+    ineligible("static_chunks", [](scal_pass_mme & m) { m.static_chunks = 1; });
+    ineligible("cb_size", [](scal_pass_mme & m) { m.cb_size = 0; });
+    ineligible("recipe_base_va", [](scal_pass_mme & m) { m.recipe_base_va = 0; });
+    ineligible("recipe_base_index", [](scal_pass_mme & m) { m.recipe_base_index = 8; });
+    ineligible("after_chunks", [](scal_pass_mme & m) { m.after_chunks = 4; });
+    ineligible("n_reset", [](scal_pass_mme & m) { m.n_reset = scal_pass_mme::mme_max_lbw + 1; });
+    ineligible("n_arm", [](scal_pass_mme & m) { m.n_arm = scal_pass_mme::mme_max_lbw + 1; });
+    ineligible("n_mon", [](scal_pass_mme & m) { m.n_mon = scal_pass_mme::mme_max_mon + 1; });
+    ineligible("unknown mme_req bit", [](scal_pass_mme & m) { m.mme_req |= 0x80000000u; });
+    ineligible("cumulative K=1", [](scal_pass_mme & m) { m.mme_req |= GAUDI_MME_REQ_CUMULATIVE; });
+    // Bounds that are still legal stay eligible.
+    {
+        scal_pass_opts o = ok;
+        o.mmes[0].recipe_base_index = 7;
+        o.mmes[0].after_chunks      = 3;
+        o.mmes[0].n_reset           = scal_pass_mme::mme_max_lbw;
+        o.mmes[0].n_arm             = scal_pass_mme::mme_max_lbw;
+        o.mmes[0].n_mon             = scal_pass_mme::mme_max_mon;
+        EXPECT_TRUE(scal_list_cache_mme_eligible(o, n));
+    }
+    // Knob parse: default OFF; only unset/empty/exactly "0" is OFF.
+    EXPECT_FALSE(scal_mme_list_cache_value_on(nullptr));
+    EXPECT_FALSE(scal_mme_list_cache_value_on(""));
+    EXPECT_FALSE(scal_mme_list_cache_value_on("0"));
+    EXPECT_TRUE(scal_mme_list_cache_value_on("1"));
+    EXPECT_TRUE(scal_mme_list_cache_value_on("on"));
+
+    // The knob class reads the same parse once (env_writer resets the cached
+    // value). Save and restore the process environment around the check.
+    {
+        const char *      orig  = knob_getenv("GGML_GAUDI_MME_LIST_CACHE");
+        const bool        had   = orig != nullptr;
+        const std::string saved = had ? std::string(orig) : std::string();
+        env_writer::unsetenv("GGML_GAUDI_MME_LIST_CACHE");
+        EXPECT_FALSE(scal_pass_knobs::instance().mme_list_cache());
+        env_writer::setenv("GGML_GAUDI_MME_LIST_CACHE", "1", 1);
+        EXPECT_TRUE(scal_pass_knobs::instance().mme_list_cache());
+        env_writer::setenv("GGML_GAUDI_MME_LIST_CACHE", "0", 1);
+        EXPECT_FALSE(scal_pass_knobs::instance().mme_list_cache());
+        env_writer::setenv("GGML_GAUDI_MME_LIST_CACHE", "on", 1);
+        EXPECT_TRUE(scal_pass_knobs::instance().mme_list_cache());
+        if (had) {
+            env_writer::setenv("GGML_GAUDI_MME_LIST_CACHE", saved.c_str(), 1);
+        } else {
+            env_writer::unsetenv("GGML_GAUDI_MME_LIST_CACHE");
+        }
+    }
+}
+
+// (6) the list home is sized from whether the cache is on, not from one pass's
+// eligibility: an ineligible MME pass asked first still reserves the cache's
+// budget, so a later eligible pass does not hit list_home()'s refuse-a-larger-
+// ask rule. With the knob off the pre-h1457 plain first ask is preserved.
+TEST(ScalListCacheHost, ListCacheHomeFirstAskCoversAnIneligibleMmePass) {
+    const uint32_t plain_home = SCAL_PASS_DEFAULT_AREA;
+    const uint32_t budget     = 1u << 20;  // 1 MiB
+    EXPECT_EQ(scal_list_cache_home_bytes(false, budget, 1), plain_home);
+    EXPECT_EQ(scal_list_cache_home_bytes(true, budget, 1), budget + plain_home);
+    EXPECT_EQ(scal_list_cache_home_bytes(true, budget, 2), budget + 2u * plain_home);
+    bool degraded = false;
+    EXPECT_EQ(scal_list_cache_home_bytes(true, 0xFFFFFFFFu - 1024u, 1, &degraded), plain_home);
+    EXPECT_TRUE(degraded);
+    EXPECT_EQ(scal_list_cache_home_bytes(true, budget, 1, &degraded), budget + plain_home);
+    EXPECT_FALSE(degraded);
+
+    // A stand-in for scal_stream::list_home: the first ask fixes the size and a
+    // later larger ask is refused.
+    struct fake_home {
+        uint32_t held = 0;
+        bool     ask(uint32_t bytes) {
+            if (held == 0) {
+                held = bytes;
+                return true;
+            }
+            return bytes <= held;
+        }
+    };
+
+    scal_pass_opts ineligible{};
+    ineligible.recipe_base_va = 0x10000u;
+    ineligible.mmes.push_back(dense_mme_test_record(1));
+    ineligible.mme_cb_deferred = true;  // an ineligible MME pass
+    ASSERT_FALSE(scal_list_cache_mme_eligible(ineligible, 3));
+    scal_pass_opts eligible{};
+    eligible.recipe_base_va = 0x10000u;
+    eligible.mmes.push_back(dense_mme_test_record(1));
+    ASSERT_TRUE(scal_list_cache_mme_eligible(eligible, 3));
+
+    // Knob on: the home decision is the cache's process-level state, so the
+    // ineligible pass first still asks for the full home; the later eligible
+    // pass's ask succeeds.
+    {
+        const bool cache_home = scal_list_cache_home_wanted(true, scal_pass_list_home::scal_dram,
+                                                            !ineligible.mmes.empty(), /*mme_list_cache_on=*/true);
+        EXPECT_TRUE(cache_home);
+        EXPECT_FALSE(scal_list_cache_mme_eligible(ineligible, 3));
+        const uint32_t ask = scal_list_cache_home_bytes(cache_home, budget, 1);
+        fake_home      h;
+        ASSERT_TRUE(h.ask(ask));
+        EXPECT_EQ(h.held, budget + plain_home);
+        const uint32_t ask2 = scal_list_cache_home_bytes(cache_home, budget, 1);
+        EXPECT_TRUE(h.ask(ask2));
+    }
+    // Knob off (the pre-h1457 behaviour, byte-identical): an MME pass does not
+    // reserve the budget; a later non-MME pass asking for the full home is
+    // refused by the first-ask rule — the hazard the decoupling removes.
+    {
+        const bool cache_home = scal_list_cache_home_wanted(true, scal_pass_list_home::scal_dram, true,
+                                                            /*mme_list_cache_on=*/false);
+        EXPECT_FALSE(cache_home);
+        fake_home h;
+        ASSERT_TRUE(h.ask(scal_list_cache_home_bytes(cache_home, budget, 1)));
+        EXPECT_EQ(h.held, plain_home);
+        const bool later = scal_list_cache_home_wanted(true, scal_pass_list_home::scal_dram, false, false);
+        EXPECT_TRUE(later);
+        EXPECT_FALSE(h.ask(scal_list_cache_home_bytes(later, budget, 1)));
+    }
+    // Cache off or the ECB home never wants the cache's budget.
+    EXPECT_FALSE(scal_list_cache_home_wanted(false, scal_pass_list_home::scal_dram, false, true));
+    EXPECT_FALSE(scal_list_cache_home_wanted(true, scal_pass_list_home::ecb_area, false, true));
+    EXPECT_FALSE(scal_list_cache_home_wanted(true, scal_pass_list_home::scal_dram, true, false));
+}
+
+// (7) a replayed record (an L10 stored record, restored through
+// prepared_mme_to_scal) yields the same key as the build that stored it,
+// including a resident-token record whose recipe base is its resident page in
+// global_hbm, not the shared slot-3 CB scratch.
+TEST(ScalListCacheHost, MmeReplayedRecordYieldsTheBuildKey) {
+    constexpr uint64_t kResidentBase = 0x1001600152000000ull;  // resident page base (global_hbm)
+    constexpr uint64_t kSlot3Base    = 0x90000000ull;          // a shared slot-3 CB scratch base
+    prepared_pass_table::mme_record rec{};
+    rec.present                               = true;
+    rec.raw.present                           = 1;
+    rec.raw.cb_bytes                          = 776;
+    rec.raw.cb_dev_va                         = kResidentBase + 0x820u;
+    rec.raw.recipe_base_offset                = 0x820;
+    rec.raw.recipe_base_index                 = 2;
+    rec.raw.target_value                      = 5;
+    rec.raw.cmpt_group_index                  = 0;
+    rec.raw.static_chunks                     = 2;
+    rec.raw.static_ecb_list_eng_offset_chunks = 1;
+    rec.after_chunks                          = 1;
+    rec.fenced                                = true;
+    rec.mme_req = GAUDI_MME_REQ_CAST_MONITORS | GAUDI_MME_REQ_MME_MONITOR | GAUDI_MME_REQ_RESETS |
+                  GAUDI_MME_REQ_REARM;
+    rec.cast_sod        = 1;
+    rec.prog_first      = 0;
+    rec.prog_last       = 0;
+    rec.resident_token  = 0x1234u;
+    rec.resident_digest = 0x5678u;  // cb0/cb1 stay empty: the page holds the images
+
+    scal_pass_chunk chunks[3] = {
+        { 0x10040u, 24u, tpc_qid(0) }, { 0x10080u, 24u, tpc_qid(0) }, { 0x100C0u, 24u, tpc_qid(0) } };
+
+    // The build's record -> scal_pass_mme, with the launcher's first-use arming
+    // state set (arm_due is not keyed).
+    scal_pass_opts build_opts{};
+    build_opts.recipe_base_va = 0x10000u;
+    scal_pass_mme m_build     = prepared_mme_to_scal(rec, 0);
+    m_build.arm_due           = true;
+    build_opts.mmes.push_back(m_build);
+    ASSERT_EQ(build_opts.mmes[0].recipe_base_va, kResidentBase);
+    ASSERT_NE(build_opts.mmes[0].recipe_base_va, kSlot3Base);
+    ASSERT_TRUE(scal_list_cache_mme_eligible(build_opts, 3));
+
+    // The replay: the stored record passes mme_replay_apply (resident token
+    // validates; no legacy image copy) and is rebuilt via prepared_mme_to_scal.
+    prepared_pass_table::pass p;
+    p.chunks = { { 0x10040u, 24u, tpc_qid(0) },
+                 { 0x10080u, 24u, tpc_qid(0) },
+                 { 0x100C0u, 24u, tpc_qid(0) } };
+    p.mmes.push_back(rec);
+    std::vector<prepared_pass_table::mme_record> pending;
+    bool                                         cast_armed = true, fence_armed = true, copied = false;
+    auto copy = [&](uint64_t, const std::vector<uint8_t> &) {
+        copied = true;
+        return true;
+    };
+    auto validate = [&](uint64_t token, uint64_t cb_dev_va, uint32_t offset, uint64_t digest) {
+        return token == 0x1234u && cb_dev_va == kResidentBase + 0x820u && offset == 0x820u &&
+               digest == 0x5678u;
+    };
+    ASSERT_TRUE(mme_replay_apply(p, pending, cast_armed, fence_armed, copy, nullptr, validate));
+    EXPECT_FALSE(copied);
+    ASSERT_EQ(pending.size(), 1u);
+    scal_pass_opts replay_opts{};
+    replay_opts.recipe_base_va = 0x10000u;
+    replay_opts.mmes.push_back(prepared_mme_to_scal(pending[0], 0));  // arm_due false on a replay
+    ASSERT_EQ(replay_opts.mmes[0].recipe_base_va, kResidentBase);
+
+    const auto     mat_build  = scal_list_cache_key_material(chunks, 3, build_opts, build_opts.recipe_base_va);
+    const auto     mat_replay = scal_list_cache_key_material(chunks, 3, replay_opts, replay_opts.recipe_base_va);
+    const uint64_t key_build  = scal_list_cache_key_fast_fields(chunks, 3, build_opts, build_opts.recipe_base_va);
+    const uint64_t key_replay =
+        scal_list_cache_key_fast_fields(chunks, 3, replay_opts, replay_opts.recipe_base_va);
+    EXPECT_EQ(mat_replay, mat_build);
+    EXPECT_EQ(key_replay, key_build);
+    EXPECT_TRUE(scal_list_cache_material_matches_fields(mat_build, chunks, 3, replay_opts,
+                                                        replay_opts.recipe_base_va));
+
+    // The resident base is part of the key: the same record in the shared
+    // slot-3 scratch (not the resident page) has a different key and material.
+    {
+        prepared_pass_table::mme_record slot3 = pending[0];
+        slot3.raw.cb_dev_va                    = kSlot3Base + 0x820u;
+        slot3.resident_token                   = 0;
+        slot3.resident_digest                  = 0;
+        scal_pass_opts s3{};
+        s3.recipe_base_va = 0x10000u;
+        s3.mmes.push_back(prepared_mme_to_scal(slot3, 0));
+        EXPECT_EQ(s3.mmes[0].recipe_base_va, kSlot3Base);
+        EXPECT_NE(scal_list_cache_key_fast_fields(chunks, 3, s3, s3.recipe_base_va), key_build);
+        EXPECT_NE(scal_list_cache_key_material(chunks, 3, s3, s3.recipe_base_va), mat_build);
+    }
+
+    // Through the cache: the build stages once; the replayed record hits.
+    scal_list_cache   cache;
+    list_cache_probe  probe;
+    std::string       err;
+    cache.configure(true, SCAL_PASS_LIST_CACHE_DEFAULT_BUDGET);
+    ASSERT_TRUE(run_cache_pass(cache, chunks, 3, build_opts, build_opts.recipe_base_va, &probe, nullptr, &err))
+        << err;
+    const std::vector<uint8_t> built = probe.last_program;
+    ASSERT_TRUE(run_cache_pass(cache, chunks, 3, replay_opts, replay_opts.recipe_base_va, &probe, nullptr, &err))
+        << err;
+    EXPECT_EQ(probe.stage_calls, 1u);
+    EXPECT_EQ(cache.hits(), 1u);
+    EXPECT_EQ(probe.last_program, built);
 }
 
 // ---------------------------------------------------------------------------

@@ -1583,7 +1583,8 @@ void scal_list_cache_key_material_into(std::vector<uint8_t> & m, const scal_pass
     // fixed across tokens. This is why L10 OFF under the depth-2 queue measured
     // ~8 % list hits on the product carrier (cb_va churn) while L10 ON holds
     // (the stored chunk list is reused, so no arena append and no key change).
-    m.reserve(m.size() + 8 + 8 + 28 + n * 20);
+    const size_t k_mme = build_opts.mmes.size();
+    m.reserve(m.size() + 8 + 8 + 28 + n * 20 + (k_mme != 0 ? 4 + k_mme * 200 : 0));
     put_u64_bytes(&m, (uint64_t) n);                                 // length first: mixed in
     put_u64_bytes(&m, recipe_base);
     put_u32_bytes(&m, (uint32_t) build_opts.list_end);
@@ -1603,6 +1604,44 @@ void scal_list_cache_key_material_into(std::vector<uint8_t> & m, const scal_pass
         put_u32_bytes(&m, chunks[i].cb_size);
         put_u32_bytes(&m, chunks[i].qid);
         put_u32_bytes(&m, chunks[i].flags);
+    }
+    // h1457: nothing is appended for a pass with no MME record, so the
+    // non-MME material is byte-identical to the pre-h1457 encoding. With
+    // records, fold every field that can change the built list or program
+    // bytes; arm_due and mon_arm_mask drive only the separate uncached arming
+    // program and stay out.
+    if (k_mme != 0) {
+        put_u32_bytes(&m, (uint32_t) k_mme);
+        for (const scal_pass_mme & mm : build_opts.mmes) {
+            put_u64_bytes(&m, mm.recipe_base_va);
+            put_u32_bytes(&m, mm.recipe_base_index);
+            put_u32_bytes(&m, mm.cb_va_offset);
+            put_u32_bytes(&m, mm.cb_size);
+            put_u32_bytes(&m, mm.fenced ? 1u : 0u);
+            put_u32_bytes(&m, mm.static_chunks);
+            put_u32_bytes(&m, mm.eng_offset_chunks);
+            put_u32_bytes(&m, mm.after_chunks);
+            put_u32_bytes(&m, mm.target_value);
+            put_u32_bytes(&m, mm.cmpt_group_index);
+            put_u32_bytes(&m, mm.mme_req);
+            put_u32_bytes(&m, mm.prog_first);
+            put_u32_bytes(&m, mm.prog_last);
+            put_u32_bytes(&m, mm.multi_bank ? 1u : 0u);
+            put_u32_bytes(&m, mm.mon_bank_base);
+            put_u32_bytes(&m, mm.n_reset);
+            const uint32_t nr =
+                mm.n_reset < scal_pass_mme::mme_max_lbw ? mm.n_reset : scal_pass_mme::mme_max_lbw;
+            for (uint32_t i = 0; i < nr; i++) {
+                put_u32_bytes(&m, mm.reset[i].addr);
+                put_u32_bytes(&m, mm.reset[i].val);
+            }
+            put_u32_bytes(&m, mm.n_arm);
+            const uint32_t na = mm.n_arm < scal_pass_mme::mme_max_lbw ? mm.n_arm : scal_pass_mme::mme_max_lbw;
+            for (uint32_t i = 0; i < na; i++) {
+                put_u32_bytes(&m, mm.arm[i].addr);
+                put_u32_bytes(&m, mm.arm[i].val);
+            }
+        }
     }
 }
 
@@ -1633,6 +1672,32 @@ uint64_t scal_list_cache_key_fast_fields(const scal_pass_chunk * chunks, size_t 
         scal_list_fast_word(h, ((uint64_t) chunks[i].cb_size) | ((uint64_t) chunks[i].qid << 32));
         scal_list_fast_word(h, (uint64_t) chunks[i].flags);
     }
+    // h1457: the MME block is appended only when records exist, so a non-MME
+    // pass hashes exactly as before. Words are packed injectively (two u32
+    // fields per word, one u64), in the same field order as the material.
+    if (!build_opts.mmes.empty()) {
+        scal_list_fast_word(h, (uint64_t) build_opts.mmes.size());
+        for (const scal_pass_mme & mm : build_opts.mmes) {
+            scal_list_fast_word(h, mm.recipe_base_va);
+            scal_list_fast_word(h, ((uint64_t) mm.recipe_base_index) | ((uint64_t) mm.cb_va_offset << 32));
+            scal_list_fast_word(h, ((uint64_t) mm.cb_size) | ((uint64_t) (mm.fenced ? 1u : 0u) << 32));
+            scal_list_fast_word(h, ((uint64_t) mm.static_chunks) | ((uint64_t) mm.eng_offset_chunks << 32));
+            scal_list_fast_word(h, ((uint64_t) mm.after_chunks) | ((uint64_t) mm.target_value << 32));
+            scal_list_fast_word(h, ((uint64_t) mm.cmpt_group_index) | ((uint64_t) mm.mme_req << 32));
+            scal_list_fast_word(h, ((uint64_t) mm.prog_first) | ((uint64_t) mm.prog_last << 32));
+            scal_list_fast_word(h, ((uint64_t) (mm.multi_bank ? 1u : 0u)) | ((uint64_t) mm.mon_bank_base << 32));
+            scal_list_fast_word(h, ((uint64_t) mm.n_reset) | ((uint64_t) mm.n_arm << 32));
+            const uint32_t nr =
+                mm.n_reset < scal_pass_mme::mme_max_lbw ? mm.n_reset : scal_pass_mme::mme_max_lbw;
+            for (uint32_t i = 0; i < nr; i++) {
+                scal_list_fast_word(h, ((uint64_t) mm.reset[i].addr) | ((uint64_t) mm.reset[i].val << 32));
+            }
+            const uint32_t na = mm.n_arm < scal_pass_mme::mme_max_lbw ? mm.n_arm : scal_pass_mme::mme_max_lbw;
+            for (uint32_t i = 0; i < na; i++) {
+                scal_list_fast_word(h, ((uint64_t) mm.arm[i].addr) | ((uint64_t) mm.arm[i].val << 32));
+            }
+        }
+    }
     return scal_list_fast_finish(h);
 }
 
@@ -1645,9 +1710,13 @@ bool scal_list_cache_material_matches_fields(const std::vector<uint8_t> & materi
     if (material.size() < 40u) {
         return false;
     }
-    const size_t body = material.size() - 40u;
-    if (body % 20u != 0u || body / 20u != n) {
+    const size_t k_mme    = build_opts.mmes.size();
+    const size_t chunk_end = 40u + n * 20u;
+    if (material.size() < chunk_end) {
         return false;
+    }
+    if (k_mme == 0 && material.size() != chunk_end) {
+        return false;  // a non-MME pass's material is exactly header + chunks
     }
     const scal_pass_bracket bracket = effective_pass_bracket(build_opts);
     if (!material_is_u64(material, 0, (uint64_t) n) || !material_is_u64(material, 8, recipe_base) ||
@@ -1668,7 +1737,52 @@ bool scal_list_cache_material_matches_fields(const std::vector<uint8_t> & materi
             return false;
         }
     }
-    return true;
+    if (k_mme == 0) {
+        return true;
+    }
+    // h1457: the MME block the material must carry (header + chunks + records).
+    size_t pos = chunk_end;
+    auto   check_u32 = [&](uint32_t v) -> bool {
+        if (pos + 4u > material.size() || !material_is_u32(material, pos, v)) {
+            return false;
+        }
+        pos += 4u;
+        return true;
+    };
+    if (pos + 4u > material.size() || !material_is_u32(material, pos, (uint32_t) k_mme)) {
+        return false;
+    }
+    pos += 4u;
+    for (const scal_pass_mme & mm : build_opts.mmes) {
+        if (pos + 8u > material.size() || !material_is_u64(material, pos, mm.recipe_base_va)) {
+            return false;
+        }
+        pos += 8u;
+        if (!check_u32(mm.recipe_base_index) || !check_u32(mm.cb_va_offset) || !check_u32(mm.cb_size) ||
+            !check_u32(mm.fenced ? 1u : 0u) || !check_u32(mm.static_chunks) ||
+            !check_u32(mm.eng_offset_chunks) || !check_u32(mm.after_chunks) || !check_u32(mm.target_value) ||
+            !check_u32(mm.cmpt_group_index) || !check_u32(mm.mme_req) || !check_u32(mm.prog_first) ||
+            !check_u32(mm.prog_last) || !check_u32(mm.multi_bank ? 1u : 0u) || !check_u32(mm.mon_bank_base) ||
+            !check_u32(mm.n_reset)) {
+            return false;
+        }
+        const uint32_t nr = mm.n_reset < scal_pass_mme::mme_max_lbw ? mm.n_reset : scal_pass_mme::mme_max_lbw;
+        for (uint32_t i = 0; i < nr; i++) {
+            if (!check_u32(mm.reset[i].addr) || !check_u32(mm.reset[i].val)) {
+                return false;
+            }
+        }
+        if (!check_u32(mm.n_arm)) {
+            return false;
+        }
+        const uint32_t na = mm.n_arm < scal_pass_mme::mme_max_lbw ? mm.n_arm : scal_pass_mme::mme_max_lbw;
+        for (uint32_t i = 0; i < na; i++) {
+            if (!check_u32(mm.arm[i].addr) || !check_u32(mm.arm[i].val)) {
+                return false;
+            }
+        }
+    }
+    return pos == material.size();
 }
 
 bool scal_tpc_pass_cache_select(scal_list_cache & cache, const scal_pass_chunk * chunks, size_t n,
@@ -1715,11 +1829,12 @@ bool scal_tpc_pass_cache_select(scal_list_cache & cache, const scal_pass_chunk *
     cache.note_miss();
     material.clear();
     scal_list_cache_key_material_into(material, chunks, n, build_opts, recipe_base);
-    // The worst case for this pass's list area is one list pair per chunk; the
-    // builder never uses more than n_lists (<= n) pairs.
+    // The worst case for this pass's list area is one list pair per chunk plus
+    // one 768-B MME pair per MME record (h1457); the builder never uses more
+    // than n_lists (<= n) TPC pairs and k_mme MME pairs.
     uint32_t off     = 0;
     bool     evicted = false;
-    const bool fits  = cache.reserve((uint32_t) (n * SCAL_PASS_LIST_PAIR_BYTES), &off, &evicted);
+    const bool fits  = cache.reserve(scal_list_cache_worst_bytes(n, build_opts.mmes.size()), &off, &evicted);
     if (!build_stage(off, &plan, built_program, err)) {
         return false;
     }
@@ -1859,16 +1974,26 @@ bool scal_tpc_pass_submit(int fd, const scal_pass_chunk * chunks, size_t n, cons
     // material folds the whole flag word in, so a cached list is only served
     // when every CB it references has the same prefix layout. No form is
     // special-cased here: the launcher only sets the bit under form 5.
-    bool       cache_active     = scal_list_cache_active(cfg.on, home) && o.mmes.empty();
+    //
+    // h1457: GGML_GAUDI_MME_LIST_CACHE (default OFF) makes a dense
+    // single-record MME pass cacheable. `cache_home` is the process-level
+    // decision the list home's size is taken from; `cache_active` is this
+    // pass's decision, which with the knob off is today's `&& o.mmes.empty()`
+    // byte for byte. With the knob on an ineligible MME pass still allocates
+    // the full home (cache_home true) so a later eligible pass can use it.
+    const bool mme_list_cache = scal_pass_knobs::instance().mme_list_cache();
+    bool       cache_home     = scal_list_cache_home_wanted(cfg.on, home, !o.mmes.empty(), mme_list_cache);
+    bool       cache_active   = cache_home && (o.mmes.empty() || scal_list_cache_mme_eligible(o, n));
     // R8: the list home is split into one region per possible in-flight pass.
     // Depth 1 uses one slot at offset 0, so every address and staged byte is
     // exactly today's. Depth 2 alternates two slots by pass parity.
     const uint32_t list_slots = o.list_slots == 0 ? 1u : o.list_slots;
     const uint32_t list_slot  = o.list_slot % list_slots;
-    if (cache_active && ((cfg.budget / list_slots) & ~0xFFu) < SCAL_PASS_LIST_CACHE_MIN_BUDGET) {
+    if (cache_home && ((cfg.budget / list_slots) & ~0xFFu) < SCAL_PASS_LIST_CACHE_MIN_BUDGET) {
         GGML_LOG_WARN("ggml-gaudi: scal-tpc-pass: list cache budget %u B over %u pass slot(s) is below the "
                       "%u-B minimum; the list cache is NOT active for this process\n", cfg.budget, list_slots,
                       SCAL_PASS_LIST_CACHE_MIN_BUDGET);
+        cache_home   = false;
         cache_active = false;
     }
 
@@ -1933,27 +2058,27 @@ bool scal_tpc_pass_submit(int fd, const scal_pass_chunk * chunks, size_t n, cons
         // own that the cache never writes; see scal_pass_plain_slot_off. The
         // sum must not wrap: a budget that large would fail the allocation
         // anyway, so degrade the cache rather than reserve a short home.
-        const uint32_t plain_home = (uint32_t) SCAL_PASS_DEFAULT_AREA * list_slots;
-        uint32_t       home_bytes = plain_home;
-        if (cache_active) {
-            if (cfg.budget > 0xFFFFFFFFu - plain_home) {
-                cache_active = false;
-            } else {
-                home_bytes = cfg.budget + plain_home;
-            }
+        const uint32_t plain_home    = (uint32_t) SCAL_PASS_DEFAULT_AREA * list_slots;
+        bool           home_degraded = false;
+        uint32_t       home_bytes    = scal_list_cache_home_bytes(cache_home, cfg.budget, list_slots, &home_degraded);
+        if (home_degraded) {
+            cache_home   = false;
+            cache_active = false;
         }
-        if (cache_active && ss->list_home_bytes() != 0 && ss->list_home_bytes() < home_bytes) {
+        if (cache_home && ss->list_home_bytes() != 0 && ss->list_home_bytes() < home_bytes) {
+            cache_home   = false;
             cache_active = false;
             home_bytes   = plain_home;
         }
         if (!ss->list_home(home_bytes, &list_area_va, &list_area_core, err)) {
-            if (!cache_active) {
+            if (!cache_home) {
                 return false;  // list_home named and logged the reason
             }
             GGML_LOG_WARN("ggml-gaudi: scal-tpc-pass: list cache home of %u B unavailable; falling back to "
                           "the %u-B home and disabling the list cache — the list cache is NOT active for "
                           "this process (with the cache on by default, this warning is the only sign)\n",
                           cfg.budget, plain_home);
+            cache_home   = false;
             cache_active = false;
             if (!ss->list_home(plain_home, &list_area_va, &list_area_core, err)) {
                 return false;
@@ -2057,8 +2182,9 @@ bool scal_tpc_pass_submit(int fd, const scal_pass_chunk * chunks, size_t n, cons
         }
         auto build_stage = [&](uint32_t off, scal_tpc_pass_plan * p, std::vector<uint8_t> * prog,
                                std::string * e) -> bool {
-            // Worst case for this pass's list area: one pair per chunk.
-            const uint32_t       worst = (uint32_t) (n * SCAL_PASS_LIST_PAIR_BYTES);
+            // Worst case for this pass's list area: one pair per chunk plus
+            // one 768-B pair per MME record (h1457).
+            const uint32_t       worst = scal_list_cache_worst_bytes(n, build_opts.mmes.size());
             std::vector<uint8_t> stage(worst, 0);
             prog->assign(SCAL_PASS_MAX_PROGRAM_STAGE, 0);
             std::chrono::steady_clock::time_point b0;

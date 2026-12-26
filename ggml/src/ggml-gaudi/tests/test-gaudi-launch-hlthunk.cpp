@@ -3269,6 +3269,175 @@ TEST(GaudiPassTable, GroupedMmeRecordValidation) {
     }
 }
 
+// h1457: the shapes this lane did NOT open stay on the uncached path. A
+// grouped multi-program MME pass is still refused for L10 replay storage
+// (existing rule) and is ineligible for the list cache; a deferred (batched
+// MoE) CB record is ineligible for the list cache, and the grouped deferred
+// shape stays refused for L10 storage too.
+TEST(GaudiPassTable, GroupedAndDeferredRecordsStayRefusedAndUncached) {
+    using namespace ggml::gaudi;
+    prepared_pass_table::pass grouped;
+    grouped.chunks.resize(4);
+    grouped.mmes.resize(2);
+    for (size_t i = 0; i < 2; i++) {
+        auto & m                                 = grouped.mmes[i];
+        m.present                                = true;
+        m.raw.present                            = 1;
+        m.raw.cb_bytes                           = 776;
+        m.raw.cb_dev_va                          = 0x90007000ull + i * 0x1000ull + 0x820ull;
+        m.raw.recipe_base_offset                 = 0x820;
+        m.raw.recipe_base_index                  = 0;
+        m.raw.target_value                       = 5;
+        m.raw.cmpt_group_index                   = 0;
+        m.raw.static_chunks                      = 2;
+        m.raw.static_ecb_list_eng_offset_chunks  = 1;
+        m.after_chunks                           = 1u + 2u * (uint32_t) i;
+        m.prog_first                             = 2u * (uint32_t) i;
+        m.prog_last                              = 2u * (uint32_t) i + 2u;
+        m.cb0.assign(776, 0x11);
+        m.cb1.assign(776, 0x22);
+        m.fenced = true;
+        m.mme_req = GAUDI_MME_REQ_CAST_MONITORS | GAUDI_MME_REQ_MME_MONITOR | GAUDI_MME_REQ_RESETS |
+                    GAUDI_MME_REQ_REARM | GAUDI_MME_REQ_TPC_FANOUT;
+        m.cast_sod  = 8;
+        m.fence_tpc = { 0, 1 };
+    }
+    ASSERT_EQ(prepared_mme_refusal(grouped), nullptr);
+
+    // Grouped multi-record: refused for L10 store, ineligible for the cache.
+    const char * why = prepared_mme_store_refusal(grouped, /*queue_depth_one=*/true, /*vendor_init_form=*/true);
+    ASSERT_NE(why, nullptr);
+    EXPECT_NE(std::string(why).find("grouped multi-program"), std::string::npos);
+    scal_pass_opts grouped_opts{};
+    grouped_opts.recipe_base_va = 0x10000u;
+    for (uint32_t i = 0; i < 2; i++) {
+        grouped_opts.mmes.push_back(prepared_mme_to_scal(grouped.mmes[i], i));
+    }
+    EXPECT_FALSE(scal_list_cache_mme_eligible(grouped_opts, 4));
+
+    // One record carrying a program chunk range (grouped by prog_first !=
+    // prog_last) is ineligible too.
+    {
+        scal_pass_opts o{};
+        o.recipe_base_va = 0x10000u;
+        o.mmes.push_back(prepared_mme_to_scal(grouped.mmes[0], 0));
+        ASSERT_LT(o.mmes[0].prog_first, o.mmes[0].prog_last);
+        EXPECT_FALSE(scal_list_cache_mme_eligible(o, 4));
+    }
+
+    // A dense single non-grouped, non-deferred record is eligible; the
+    // launcher's deferred flag (set for a cb_deferred record) turns it off.
+    prepared_pass_table::mme_record single = grouped.mmes[0];
+    single.prog_first                       = 0;
+    single.prog_last                        = 0;
+    single.after_chunks                     = 1;
+    single.mme_req = GAUDI_MME_REQ_CAST_MONITORS | GAUDI_MME_REQ_MME_MONITOR | GAUDI_MME_REQ_RESETS |
+                     GAUDI_MME_REQ_REARM;
+    single.fence_tpc.clear();
+    {
+        scal_pass_opts o{};
+        o.recipe_base_va = 0x10000u;
+        o.mmes.push_back(prepared_mme_to_scal(single, 0));
+        EXPECT_TRUE(scal_list_cache_mme_eligible(o, 4));
+        o.mme_cb_deferred = true;
+        EXPECT_FALSE(scal_list_cache_mme_eligible(o, 4));
+    }
+
+    // The batched-MoE shape (grouped records with cb_deferred) stays refused
+    // for L10 storage by the grouped rule.
+    {
+        prepared_pass_table::pass deferred = grouped;
+        for (auto & m : deferred.mmes) {
+            m.cb_deferred = true;
+        }
+        const char * defer_why = prepared_mme_store_refusal(deferred, true, true);
+        ASSERT_NE(defer_why, nullptr);
+        EXPECT_NE(std::string(defer_why).find("grouped multi-program"), std::string::npos);
+    }
+
+    // h1455 rule kept: a cb_deferred record may never carry a resident token.
+    {
+        prepared_pass_table::pass pdef;
+        pdef.chunks.resize(4);
+        prepared_pass_table::mme_record bad = single;
+        bad.cb_deferred                     = true;
+        bad.resident_token                  = 0x55u;
+        bad.resident_digest                 = 0x66u;
+        bad.cb0.assign(776, 0x11);
+        bad.cb1.assign(776, 0x22);
+        pdef.mmes.push_back(bad);
+        const char * resident_why = prepared_mme_refusal(pdef);
+        ASSERT_NE(resident_why, nullptr);
+        EXPECT_NE(std::string(resident_why).find("deferred"), std::string::npos);
+    }
+}
+
+
+// h1457 review: pins the pre-existing admission of a single non-grouped
+// cb_deferred record for L10 storage. See prepared_mme_store_refusal's comment
+// in gaudi-pass-table.h: it is correct today only because the replay's
+// mme_replay_apply republishes cb0/cb1 at the persisted scratch VA AND the
+// launcher flush's deferred publish rewrites the same pair. Any future change
+// that makes a single-record slice honour prog_first/prog_last, or drops
+// either redundant publish, must revisit this test and the gate.
+TEST(GaudiPassTable, SingleNonGroupedDeferredRecordAdmittedForStoreToday) {
+    using namespace ggml::gaudi;
+    prepared_pass_table::pass      p;
+    prepared_pass_table::mme_record m{};
+    p.chunks.resize(4);
+    m.present                               = true;
+    m.raw.present                           = 1;
+    m.raw.cb_bytes                          = 776;
+    m.raw.cb_dev_va                         = 0x90000820ull;
+    m.raw.recipe_base_offset                = 0x820;
+    m.raw.recipe_base_index                 = 0;
+    m.raw.target_value                      = 5;
+    m.raw.cmpt_group_index                  = 0;
+    m.raw.static_chunks                     = 2;
+    m.raw.static_ecb_list_eng_offset_chunks = 1;
+    m.after_chunks                          = 1;
+    m.prog_first                            = 0;
+    m.prog_last                             = 0;
+    m.fenced                                = true;
+    m.mme_req = GAUDI_MME_REQ_CAST_MONITORS | GAUDI_MME_REQ_MME_MONITOR | GAUDI_MME_REQ_RESETS |
+                GAUDI_MME_REQ_REARM;
+    m.cast_sod    = 1;
+    m.cb_deferred = true;
+    m.cb0.assign(776, 0xA1);
+    m.cb1.assign(776, 0xB2);
+    p.mmes.push_back(m);
+
+    // Admitted today by both gates.
+    ASSERT_EQ(prepared_mme_refusal(p), nullptr);
+    ASSERT_EQ(prepared_mme_store_refusal(p, /*queue_depth_one=*/true, /*vendor_init_form=*/true), nullptr);
+
+    // The replay half: mme_replay_apply republishes both stored images to the
+    // persisted scratch VA (publish 1 of 2); the flush's deferred-publish loop
+    // then rewrites the same pair at the same VA (publish 2 of 2). That
+    // redundancy is what makes the admission safe for a K=1 record the pass
+    // builder treats as non-grouped.
+    struct copy_rec {
+        uint64_t             va;
+        std::vector<uint8_t> image;
+    };
+    std::vector<prepared_pass_table::mme_record> pending;
+    std::vector<copy_rec>                        copies;
+    bool                                         cast_armed = true, fence_armed = true;
+    auto copy = [&](uint64_t va, const std::vector<uint8_t> & image) {
+        copies.push_back({ va, image });
+        return true;
+    };
+    std::string err;
+    ASSERT_TRUE(mme_replay_apply(p, pending, cast_armed, fence_armed, copy, &err)) << err;
+    ASSERT_EQ(pending.size(), 1u);
+    EXPECT_TRUE(pending[0].cb_deferred);
+    ASSERT_EQ(copies.size(), 2u);  // publish 1 of 2: replay images for engine 0 and 1
+    EXPECT_EQ(copies[0].va, m.raw.cb_dev_va);
+    EXPECT_EQ(copies[0].image, m.cb0);
+    EXPECT_EQ(copies[1].va, m.raw.cb_dev_va + prepared_mme_engine_stride);
+    EXPECT_EQ(copies[1].image, m.cb1);
+}
+
 // h1417 (FP8 #1): the hoisted F8 MoE pass shares one cast SOB 0x401 across
 // all records: record 0 resets 0x401 and every record's cast monitors watch it
 // at the shared cast's cut target; records ri > 0 reset only their own MME

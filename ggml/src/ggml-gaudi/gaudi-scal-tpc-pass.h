@@ -566,6 +566,10 @@ struct scal_pass_opts {
     // grouping exactly as before; one element is the shipped K=1 program byte
     // for byte; K>1 refuses by name when the one 256-B program cannot hold it.
     std::vector<scal_pass_mme> mmes;
+    // h1457: set by the launcher when any MME record of this pass had its CB
+    // pair stashed and published later (a cb_deferred batched-MoE record). Such
+    // a pass is never list-cached, even with the MME list cache knob on.
+    bool mme_cb_deferred = false;
 };
 
 // The one-chunk scheduler-program contract. 256 B is the firmware's window; a
@@ -830,6 +834,93 @@ inline bool scal_list_cache_active(bool cfg_on, scal_pass_list_home home) {
     return cfg_on && home == scal_pass_list_home::scal_dram;
 }
 
+// h1457: GGML_GAUDI_MME_LIST_CACHE — allow dense single-record MME passes into
+// the scal list cache. OFF by default: unset, empty or exactly "0" is OFF (the
+// pre-h1457 path byte for byte); any other value is ON. Pure so the host test
+// can exercise every arm without the process environment.
+inline bool scal_mme_list_cache_value_on(const char * v) {
+    return v != nullptr && v[0] != '\0' && std::strcmp(v, "0") != 0;
+}
+
+// h1457: may this pass use the list cache when the MME list cache knob is on?
+// Dense single-record passes only: exactly one MME record, non-grouped
+// (prog_first == prog_last), no deferred CB publish, one list slot, and every
+// record field the builder requires. Grouped, multi-record, deferred and
+// depth-2 passes return false and keep the uncached path. Pure and
+// device-free so the host test pins the boundary.
+inline bool scal_list_cache_mme_eligible(const scal_pass_opts & o, size_t n) {
+    if (o.mme_cb_deferred || o.mmes.size() != 1) {
+        return false;
+    }
+    const uint32_t slots = o.list_slots == 0 ? 1u : o.list_slots;
+    if (slots != 1) {
+        return false;
+    }
+    const scal_pass_mme & m = o.mmes[0];
+    if (m.prog_last != m.prog_first) {
+        return false;  // grouped multi-program pass
+    }
+    if (m.static_chunks != 2 || m.cb_size == 0 || m.recipe_base_va == 0 || m.recipe_base_index > 7) {
+        return false;  // incomplete dispatch: the builder refuses it
+    }
+    if (m.after_chunks > n) {
+        return false;
+    }
+    if (m.n_reset > scal_pass_mme::mme_max_lbw || m.n_arm > scal_pass_mme::mme_max_lbw ||
+        m.n_mon > scal_pass_mme::mme_max_mon) {
+        return false;
+    }
+    if ((m.mme_req & ~GAUDI_MME_REQ_KNOWN_MASK) != 0) {
+        return false;
+    }
+    if ((m.mme_req & GAUDI_MME_REQ_CUMULATIVE) != 0) {
+        return false;  // the cumulative-SOB chain needs exactly two records; K=1 is refused
+    }
+    return true;
+}
+
+// h1457: the list-cache worst case for one pass's list area: one TPC list pair
+// per chunk plus one 768-B MME pair per MME record. Both terms are 256-byte
+// multiples, so every entry offset stays 256-byte aligned.
+inline uint32_t scal_list_cache_worst_bytes(size_t n, size_t k_mme) {
+    return (uint32_t) (n * SCAL_PASS_LIST_PAIR_BYTES + k_mme * SCAL_PASS_MME_PAIR_BYTES);
+}
+
+// h1457: whether the list home should be sized for the cache on a pass. This
+// is the process-level decision: the cache is active on this home and either
+// the pass carries no MME or the MME list cache knob is on. It must NOT consult
+// scal_list_cache_mme_eligible: an ineligible MME pass asked first must still
+// reserve the cache's budget, because list_home() refuses a later larger ask.
+inline bool scal_list_cache_home_wanted(bool cfg_on, scal_pass_list_home home, bool has_mme,
+                                        bool mme_list_cache_on) {
+    return scal_list_cache_active(cfg_on, home) && (!has_mme || mme_list_cache_on);
+}
+
+// h1457: the list home's size for one submit. Decided from the process-level
+// cache decision `cache_home` (scal_list_cache_home_wanted), never from one
+// pass's eligibility: an ineligible MME pass asked first must still reserve the
+// cache's budget, because list_home() refuses a later larger ask and a small
+// first ask would silently disable the cache for the process. `*degraded` is
+// set when the budget would overflow the 32-bit home.
+inline uint32_t scal_list_cache_home_bytes(bool cache_home, uint32_t budget, uint32_t list_slots,
+                                           bool * degraded = nullptr) {
+    if (degraded != nullptr) {
+        *degraded = false;
+    }
+    list_slots = list_slots == 0 ? 1u : list_slots;
+    const uint32_t plain_home = (uint32_t) SCAL_PASS_DEFAULT_AREA * list_slots;
+    if (!cache_home) {
+        return plain_home;
+    }
+    if (budget > 0xFFFFFFFFu - plain_home) {
+        if (degraded != nullptr) {
+            *degraded = true;
+        }
+        return plain_home;
+    }
+    return budget + plain_home;
+}
+
 // One cached pass: the slot it was staged into, the list bytes it used, and the
 // scheduler program built for that slot's core address.
 struct scal_list_cache_entry {
@@ -853,6 +944,12 @@ class scal_list_cache {
     // a key collision with differing material is a miss. Counts a hit on success.
     const scal_list_cache_entry * find_fast(uint64_t key, const scal_pass_chunk * chunks, size_t n,
                                             const scal_pass_opts & build_opts, uint64_t recipe_base);
+    // The entry stored under `key`, without a verdict or a hit count (for
+    // diagnostics/tests that need the entry's stored offset).
+    const scal_list_cache_entry * peek(uint64_t key) const {
+        const auto it = entries_.find(key);
+        return it == entries_.end() ? nullptr : &it->second;
+    }
     // Reserve `worst_bytes` at the bump cursor. On a full home the table is
     // cleared and the cursor restarts at 0. Returns false when `worst_bytes`
     // cannot fit an empty home (the caller stages at 0 and does not cache).
@@ -890,7 +987,12 @@ class scal_list_cache {
 // chunk's cb_va/cb_size/qid and its flags). The rounding and the flags are in
 // the material because a merged and a split build of the SAME chunk array
 // produce different lists, and (h1326) because SCAL_PASS_CHUNK_PREFIXED records
-// a per-chunk prefix layout the cached list must match. Pure.
+// a per-chunk prefix layout the cached list must match. h1457: when the pass
+// carries MME records, the record count and every record field that can change
+// the built list or program bytes are appended (never arm_due / mon_arm_mask,
+// which drive the separate uncached arming program); with no MME record nothing
+// is appended, so the material is byte-identical to the pre-h1457 encoding.
+// Pure.
 std::vector<uint8_t> scal_list_cache_key_material(const scal_pass_chunk * chunks, size_t n,
                                                   const scal_pass_opts & build_opts, uint64_t recipe_base);
 
@@ -902,10 +1004,11 @@ void scal_list_cache_key_material_into(std::vector<uint8_t> & m, const scal_pass
 // A word-wise 64-bit hash over the SAME canonical fields as
 // scal_list_cache_key_material_into (n, recipe_base, list_end, effective
 // bracket, skip_recipe_base_update, cpu_all, split, rounding, then per chunk
-// cb_va/cb_size/qid/flags), computed without materialising the byte vector. The
-// mapping from fields to 64-bit words is injective (two u32 fields per word, one
-// u64); only the final hash can collide, and every lookup still verifies a full
-// equality verdict against the stored entry material.
+// cb_va/cb_size/qid/flags, and h1457 the MME records when present), computed
+// without materialising the byte vector. The mapping from fields to 64-bit
+// words is injective (two u32 fields per word, one u64); only the final hash
+// can collide, and every lookup still verifies a full equality verdict against
+// the stored entry material.
 uint64_t scal_list_cache_key_fast_fields(const scal_pass_chunk * chunks, size_t n,
                                          const scal_pass_opts & build_opts, uint64_t recipe_base);
 

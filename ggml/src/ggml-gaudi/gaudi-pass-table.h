@@ -562,6 +562,21 @@ inline const char * prepared_mme_store_refusal(const prepared_pass_table::pass &
         return "mme pass cannot be replayed outside the vendor_init launch form";
     }
     // h1410: the grouped multi-program MME pass is runtime-only.
+    //
+    // For a single record this check does NOT look at prog_first/prog_last, so
+    // a single non-grouped cb_deferred record (prog_first == prog_last) is
+    // ADMITTED for L10 storage today (prepared_mme_refusal refuses cb_deferred
+    // only when it also carries a resident token). It is correct in effect
+    // because the replay's mme_replay_apply republishes the stored cb0/cb1
+    // images to the persisted scratch VA and the flush's deferred publish
+    // (gaudi-launch-hlthunk.cpp scal_pass_submit_chunks) rewrites the same pair
+    // at the same VA before the submit; the pass builder treats K=1 as
+    // non-grouped and ignores the range. That admission breaks if a future
+    // change makes a single-record slice honour prog_first/prog_last, removes
+    // either of the two redundant publishes, or stops persisting the images at
+    // the scratch VA. The test
+    // GaudiPassTable.SingleNonGroupedDeferredRecordAdmittedForStoreToday pins
+    // this reasoning.
     if (p.mmes.size() > 1) {
         for (const prepared_pass_table::mme_record & m : p.mmes) {
             if (m.prog_last > m.prog_first) {

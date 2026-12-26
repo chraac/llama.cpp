@@ -204,6 +204,17 @@ class scal_pass_knobs {
         });
     }
 
+    // h1457: GGML_GAUDI_MME_LIST_CACHE — allow dense single-record MME passes
+    // into the scal list cache. OFF by default: unset, empty or exactly "0" is
+    // OFF (the pre-h1457 path byte for byte); any other value is ON. The parse
+    // is the pure scal_mme_list_cache_value_on so the host test can exercise
+    // every arm; read ONCE here, like every other scal-pass knob.
+    bool mme_list_cache() {
+        return read(mme_list_cache_, []() -> bool {
+            return scal_mme_list_cache_value_on(knob_getenv("GGML_GAUDI_MME_LIST_CACHE"));
+        });
+    }
+
     // h1320 Item 3: GGML_GAUDI_SCAL_PASS_TIMING, the pass's own host cost.
     // OFF when unset, empty or exactly "0" (a string compare, not env_on,
     // which reads "0" as ON).
@@ -257,6 +268,7 @@ class scal_pass_knobs {
         list_end_       = {};
         cpu_all_        = {};
         list_cache_cfg_ = {};
+        mme_list_cache_ = {};
         timing_         = {};
         trace_          = {};
         queue_depth_    = {};
@@ -278,6 +290,7 @@ class scal_pass_knobs {
         (void) list_end();
         (void) cpu_all();
         (void) list_cache_cfg();
+        (void) mme_list_cache();
         (void) timing();
         (void) trace();
         (void) queue_depth();
@@ -305,6 +318,7 @@ class scal_pass_knobs {
     once<scal_pass_list_end>  list_end_;
     once<bool>                cpu_all_;
     once<scal_list_cache_cfg> list_cache_cfg_;
+    once<bool>                mme_list_cache_;
     once<bool>                timing_;
     once<bool>                trace_;
     once<uint32_t>            queue_depth_;

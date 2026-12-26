@@ -8539,8 +8539,11 @@ class hlthunk_launcher final : public launcher {
         // h1337 Item 1: fold the claim's pending MME dispatch into this pass's
         // one scheduler program. The builder emits the MME list pair and one
         // dispatch at the anchor the claim recorded (the chunks queued before
-        // it are its cast; the widen/trim follow it). No cache: scal_tpc_pass_
-        // submit disables the list cache for a pass that carries an MME.
+        // it are its cast; the widen/trim follow it). h1457: scal_tpc_pass_
+        // submit keeps the list cache off for an MME pass unless
+        // GGML_GAUDI_MME_LIST_CACHE is on and the pass is a dense single-record
+        // one; a cb_deferred (batched-MoE) record is flagged below and stays
+        // uncached.
         // h1357: read the flush's captured cursor, not the live pending members
         // -- batch_flush() took ownership of them before the submit, so the
         // store site can still see this pass's dispatch after the submit.
@@ -8589,6 +8592,12 @@ class hlthunk_launcher final : public launcher {
             grouped = !cumulative && k_mme > 1 &&
                       pass_cache_mme_cur_[0].prog_last > pass_cache_mme_cur_[0].prog_first;
             opts.mmes.reserve(k_mme);
+            for (const auto & rec : pass_cache_mme_cur_) {
+                if (rec.cb_deferred) {
+                    opts.mme_cb_deferred = true;  // h1457: deferred CB publish stays uncached
+                    break;
+                }
+            }
             for (uint32_t ri = 0; ri < k_mme; ri++) {
                 // h1391: the record's full scal_pass_mme form (disjoint SOB
                 // pair + monitor triple + cast_sod arm words) is the shared
