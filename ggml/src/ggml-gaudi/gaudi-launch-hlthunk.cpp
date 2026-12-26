@@ -4977,15 +4977,15 @@ class hlthunk_launcher final : public launcher {
     // the SRAM-less CI stub exercise the same launcher path.
     bool per_engine_prefix_active() const { return (batch_ || per_engine_prefix_test_) && launch_form_ == 5; }
 
-    // L10: the prepared-pass cache is opt-in the same way (empty/absent/"0" =
-    // OFF, the shipped path). Unlike the build cache it is not a per-op CB
-    // dedup — the arena already does that — it is the per-graph pass PLAN: on a
-    // hit the launcher skips the whole node loop and the l_pre build and
-    // submits the chunk list the previous token produced. See
-    // decode-optimizations.md §L10 and pass_cache_replay() below.
+    // L10: the prepared-pass cache is default ON (h1459, not_zero form: unset,
+    // empty and any value but exactly "0" are ON; exactly "0" is the same-binary
+    // opt-out). Unlike the build cache it is not a per-op CB dedup — the arena
+    // already does that — it is the per-graph pass PLAN: on a hit the launcher
+    // skips the whole node loop and the l_pre build and submits the chunk list
+    // the previous token produced. See decode-optimizations.md §L10 and
+    // pass_cache_replay() below.
     inline static const bool pass_cache_on_ = [] {
-        const char * v = ggml::gaudi::knob_getenv("GGML_GAUDI_PASS_CACHE");
-        return v != nullptr && v[0] != '\0' && strcmp(v, "0") != 0;
+        return ggml::gaudi::pass_cache_knob_on(ggml::gaudi::knob_getenv("GGML_GAUDI_PASS_CACHE"));
     }();
     // h1294: let the prepared pass coexist with the word-drain wait by carrying
     // each pass's published word list through store and replay. ON unless set:
@@ -5707,7 +5707,7 @@ class hlthunk_launcher final : public launcher {
                         "is forced on every program (GGML_GAUDI_SCAL_PASS_QUEUE=2); the sequence word is "
                         "advanced by the device (seq_advance); L10 %s\n",
                         pass_cache_on_ ? "pass cache ON (one entry per graph)" :
-                                         "pass cache OFF (GGML_GAUDI_PASS_CACHE unset/0)");
+                                         "pass cache OFF (GGML_GAUDI_PASS_CACHE=0)");
             }
         }
         // h1372 candidate C1: resolve the fused closer after every knob parse

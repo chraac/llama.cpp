@@ -3802,6 +3802,19 @@ TEST(GaudiBuildCache, KnobParseOptIn) {
     EXPECT_TRUE(build_cache_knob_on("false"));
 }
 
+// h1459: the GGML_GAUDI_PASS_CACHE parse is default ON (not_zero form):
+// unset, empty and any value but exactly "0" are ON; exactly "0" is OFF.
+TEST(GaudiPassCache, KnobParseDefaultOn) {
+    using ggml::gaudi::pass_cache_knob_on;
+    EXPECT_TRUE(pass_cache_knob_on(nullptr)) << "unset must be ON (default ON)";
+    EXPECT_TRUE(pass_cache_knob_on("")) << "empty (compose forwards unset as \"\") must be ON";
+    EXPECT_TRUE(pass_cache_knob_on("1"));
+    EXPECT_FALSE(pass_cache_knob_on("0")) << "exactly \"0\" is the opt-out";
+    EXPECT_TRUE(pass_cache_knob_on("00"));
+    EXPECT_TRUE(pass_cache_knob_on("on"));
+    EXPECT_TRUE(pass_cache_knob_on("false"));
+}
+
 // (a) default form: first launch = miss, second = hit; the hit bytes and the
 // dump sidecar layout equal a cache-off fresh build; a different tensor
 // address misses and produces different bytes; the original hits again.

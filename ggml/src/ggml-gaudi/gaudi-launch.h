@@ -127,6 +127,15 @@ inline bool build_cache_knob_on(const char * v) {
     return v != nullptr && v[0] != '\0' && std::strcmp(v, "0") != 0;
 }
 
+// h1459: the GGML_GAUDI_PASS_CACHE parse, shared by the hlthunk launcher's
+// inline static (read ONCE per process) and the host test. Default ON, the
+// not_zero form the sibling PASS_CACHE_WORDS / _MULTI / _FILL knobs already
+// use: unset (nullptr), empty and any value but exactly "0" are ON; exactly
+// "0" is the same-binary opt-out. Pure: the caller supplies the knob value.
+inline bool pass_cache_knob_on(const char * v) {
+    return v == nullptr || v[0] == '\0' || std::strcmp(v, "0") != 0;
+}
+
 // h1455: GGML_GAUDI_MME_CB_RESIDENT, the dense MME claim command-block
 // residency knob. Default ON (the same not-zero convention as
 // GGML_GAUDI_MME_MUL_MAT): unset, empty and any value other than exactly "0"
@@ -615,7 +624,7 @@ class launcher {
     virtual int end_graph() { return synchronize(); }
 
     // -----------------------------------------------------------------------
-    // L10 — a prepared pass (GGML_GAUDI_PASS_CACHE, default OFF).
+    // L10 — a prepared pass (GGML_GAUDI_PASS_CACHE, default ON; exactly "0" OFF).
     //
     // In batch mode a graph is (on the shipped decode path) exactly one pass,
     // and the pass a graph produces is a pure function of the graph's node

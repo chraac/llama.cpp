@@ -36607,8 +36607,9 @@ static int rung_unirace() {
         const char * v = getenv(name);
         return (v == nullptr || v[0] == '\0') ? "-" : v;
     };
-    // the launcher's own parse of GGML_GAUDI_PASS_CACHE: non-empty and not "0"
-    const bool cache_req = env_flag("GGML_GAUDI_PASS_CACHE");
+    // the launcher's own parse of GGML_GAUDI_PASS_CACHE: default ON (h1459,
+    // not_zero form: unset, empty and any value but exactly "0" are ON)
+    const bool cache_req = env_flag_default_on("GGML_GAUDI_PASS_CACHE");
     printf("[UNIRACE] knobs n=%u items=%u parts_hint=%u reps=%u layouts=%s combos=%s | GGML_GAUDI_BATCH=%s "
            "GGML_GAUDI_PASS_CACHE=%s GGML_GAUDI_TPC_PARTS=%s GGML_GAUDI_MIN_ITEMS_PER_PART=%s "
            "GGML_GAUDI_BATCH_PREVDEP=%s GGML_GAUDI_BATCH_PIPE=%s GGML_GAUDI_BATCH_WAIT=%s\n",
