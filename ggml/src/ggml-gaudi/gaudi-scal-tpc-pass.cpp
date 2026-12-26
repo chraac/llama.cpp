@@ -1486,12 +1486,28 @@ void scal_list_cache::configure(bool on, uint32_t budget_bytes) {
     if (on_ != on || budget_ != budget_bytes) {
         // A different home budget is a different cache: drop every entry and
         // restart the cursor. (The submit calls this every pass with the same
-        // arguments, so the reset happens only on a real change.)
+        // arguments, so the reset happens only on a real change.) The seen-once
+        // admission set belongs to the cache instance, so it resets with it.
         entries_.clear();
+        mme_seen_.clear();
         cursor_ = 0;
     }
     on_     = on;
     budget_ = budget_bytes;
+}
+
+bool scal_list_cache::mme_second_sighting(uint64_t key) {
+    if (mme_seen_.find(key) != mme_seen_.end()) {
+        return true;  // already seen once: admit
+    }
+    if (mme_seen_.size() >= SCAL_LIST_CACHE_MME_SEEN_CAP) {
+        // Full: a generation wipe, like the cache's own all-or-nothing eviction.
+        // Committed entries are untouched; the old seen-once keys must be seen
+        // twice again before admission (the new key becomes the set's first).
+        mme_seen_.clear();
+    }
+    mme_seen_.insert(key);
+    return false;  // first sighting: stage plain, do not admit
 }
 
 const scal_list_cache_entry * scal_list_cache::find_fast(uint64_t key, const scal_pass_chunk * chunks, size_t n,
@@ -1786,7 +1802,7 @@ bool scal_list_cache_material_matches_fields(const std::vector<uint8_t> & materi
 }
 
 bool scal_tpc_pass_cache_select(scal_list_cache & cache, const scal_pass_chunk * chunks, size_t n,
-                                const scal_pass_opts & build_opts, uint64_t recipe_base,
+                                const scal_pass_opts & build_opts, uint64_t recipe_base, uint32_t plain_off,
                                 scal_tpc_pass_plan * plan_out, const uint8_t ** program_ptr,
                                 std::vector<uint8_t> * built_program, const scal_cache_build_stage_fn & build_stage,
                                 std::string * err) {
@@ -1827,6 +1843,26 @@ bool scal_tpc_pass_cache_select(scal_list_cache & cache, const scal_pass_chunk *
     }
 
     cache.note_miss();
+    // h1457: second-sighting admission for MME-bearing passes. The first time an
+    // eligible MME pass's key is seen it is NOT reserved or committed: it is
+    // built and staged through the plain (uncached) region at `plain_off`,
+    // exactly where an ineligible pass stages today, and the cache's cursor,
+    // entries and staged bytes stay untouched. Only a key seen a second time is
+    // admitted (reserve + commit below). A hit returned above, and every
+    // TPC-only pass, never reach this check; the only new cost is this call's
+    // hash lookup on a miss of an MME-bearing pass.
+    if (scal_list_cache_mme_second_sighting_rule(build_opts, n) && !cache.mme_second_sighting(fast_key)) {
+        if (!build_stage(plain_off, &plan, built_program, err)) {
+            return false;
+        }
+        if (plan_out != nullptr) {
+            *plan_out = plan;
+        }
+        if (program_ptr != nullptr) {
+            *program_ptr = built_program->data();
+        }
+        return true;  // first sighting: staged plain, nothing committed
+    }
     material.clear();
     scal_list_cache_key_material_into(material, chunks, n, build_opts, recipe_base);
     // The worst case for this pass's list area is one list pair per chunk plus
@@ -2019,6 +2055,11 @@ bool scal_tpc_pass_submit(int fd, const scal_pass_chunk * chunks, size_t n, cons
     uint32_t slot_home_bytes = 0;
     uint64_t slot_va         = 0;  // list_area_va + slot_off (scal_dram)
     uint32_t slot_core       = 0;  // list_area_core + slot_off
+    // h1457: the plain (uncached) staging region's offset in this slot when the
+    // cache is active. Set only for passes that can reach the cache miss path
+    // with an MME record (an eligible first-sighting pass stages there), so a
+    // TPC-only pass executes none of this.
+    uint32_t plain_off       = 0;
 
     if (home == scal_pass_list_home::ecb_area) {
         const uint32_t ecb_bytes = ss->ecb_area_size();
@@ -2097,7 +2138,7 @@ bool scal_tpc_pass_submit(int fd, const scal_pass_chunk * chunks, size_t n, cons
             // also reserves the cache's budget, the plain path takes the last
             // SCAL_PASS_DEFAULT_AREA bytes of this slot; with a plain-only home
             // the offset is 0 and today's addresses are unchanged.
-            const uint32_t plain_off = scal_pass_plain_slot_off(held, list_slots);
+            plain_off = scal_pass_plain_slot_off(held, list_slots);
             slot_va   += plain_off;
             slot_core += plain_off;
             // The plain path stages one pass's lists into its slot. Cap the host
@@ -2107,6 +2148,10 @@ bool scal_tpc_pass_submit(int fd, const scal_pass_chunk * chunks, size_t n, cons
             list_stage.assign(stage_bytes, 0);
             list_area       = list_stage.data();
             list_area_bytes = stage_bytes;
+        } else if (!o.mmes.empty()) {
+            // h1457: a first-sighting eligible MME pass stages through the same
+            // plain region an ineligible pass uses (past the cache's entries).
+            plain_off = scal_pass_plain_slot_off(held, list_slots);
         }
     }
 
@@ -2184,8 +2229,17 @@ bool scal_tpc_pass_submit(int fd, const scal_pass_chunk * chunks, size_t n, cons
                                std::string * e) -> bool {
             // Worst case for this pass's list area: one pair per chunk plus
             // one 768-B pair per MME record (h1457).
-            const uint32_t       worst = scal_list_cache_worst_bytes(n, build_opts.mmes.size());
-            std::vector<uint8_t> stage(worst, 0);
+            const uint32_t worst = scal_list_cache_worst_bytes(n, build_opts.mmes.size());
+            // h1457: a first-sighting eligible MME pass is built and staged in
+            // the plain region (off == plain_off, past the cache), with the plain
+            // path's 64 KiB area ceiling; a cached pass stages inside the cache
+            // region with its own worst-case stage. The destination VA and core
+            // address are slot_va/slot_core + off in both cases.
+            const uint32_t plain_cap = slot_home_bytes < SCAL_PASS_DEFAULT_AREA ? slot_home_bytes
+                                                                                 : SCAL_PASS_DEFAULT_AREA;
+            const uint32_t stage_cap =
+                (plain_off != 0 && off == plain_off) ? (worst < plain_cap ? worst : plain_cap) : worst;
+            std::vector<uint8_t> stage(stage_cap, 0);
             prog->assign(SCAL_PASS_MAX_PROGRAM_STAGE, 0);
             std::chrono::steady_clock::time_point b0;
             if (timing) {
@@ -2220,7 +2274,7 @@ bool scal_tpc_pass_submit(int fd, const scal_pass_chunk * chunks, size_t n, cons
             p->staged_bytes = p->area_bytes;
             return true;
         };
-        if (!scal_tpc_pass_cache_select(cache, chunks, n, build_opts, build_opts.recipe_base_va, &plan,
+        if (!scal_tpc_pass_cache_select(cache, chunks, n, build_opts, build_opts.recipe_base_va, plain_off, &plan,
                                         &program_ptr, &built_program, build_stage, err)) {
             return false;
         }

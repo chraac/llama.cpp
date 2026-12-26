@@ -1830,7 +1830,7 @@ struct list_cache_probe {
 
 static bool run_cache_pass(scal_list_cache & cache, const scal_pass_chunk * chunks, size_t n,
                            const scal_pass_opts & opts, uint64_t recipe_base, list_cache_probe * probe,
-                           scal_tpc_pass_plan * plan_out, std::string * err) {
+                           scal_tpc_pass_plan * plan_out, std::string * err, uint32_t plain_off = 0) {
     std::vector<uint8_t> built_program;
     const uint8_t *      program_ptr = nullptr;
     scal_tpc_pass_plan   plan;
@@ -1844,8 +1844,8 @@ static bool run_cache_pass(scal_list_cache & cache, const scal_pass_chunk * chun
                                    probe->core_base + off, prog->data(), (uint32_t) prog->size(), p, e);
     };
     const uint64_t hits_before = cache.hits();
-    if (!scal_tpc_pass_cache_select(cache, chunks, n, opts, recipe_base, &plan, &program_ptr, &built_program,
-                                    build_stage, err)) {
+    if (!scal_tpc_pass_cache_select(cache, chunks, n, opts, recipe_base, plain_off, &plan, &program_ptr,
+                                    &built_program, build_stage, err)) {
         return false;
     }
     if (cache.hits() > hits_before) {
@@ -2529,34 +2529,70 @@ TEST(ScalListCacheHost, FastKeyHitMissAndAllOrNothingEvictionOutcomes) {
 // h1457: the list cache for dense single-record MME passes (GGML_GAUDI_MME_LIST_CACHE).
 // ---------------------------------------------------------------------------
 
-// (1) a dense single-record MME pass hits and skips the stage; the arming-only
-// fields (arm_due, mon_arm_mask, the monitor payloads) are not in the key, so
-// the arming program stays a separate uncached submission before the pass.
+// h1457: the plain-region offset the submit hands the cache select when the
+// cache is active (the last 64 KiB of the slot: the cache budget for depth 1).
+static uint32_t mme_test_plain_off(uint32_t budget) {
+    return scal_pass_plain_slot_off(budget + SCAL_PASS_DEFAULT_AREA, 1);
+}
+
+// (1) a dense single-record MME pass is admitted on its SECOND sighting: the
+// first stages through the plain path and commits nothing, the second commits,
+// and the third hits and skips the stage. The arming-only fields (arm_due,
+// mon_arm_mask, the monitor payloads) are not in the key, so the arming program
+// stays a separate uncached submission before the pass.
 TEST(ScalListCacheHost, MmeHitSkipsTheStageAndKeepsTheBytes) {
     scal_pass_chunk chunks[3] = {
         { 0x10040u, 24u, tpc_qid(0) }, { 0x10080u, 24u, tpc_qid(0) }, { 0x100C0u, 24u, tpc_qid(0) } };
     scal_pass_opts opts{};
     opts.recipe_base_va = 0x10000u;
     opts.mmes.push_back(dense_mme_test_record(1));
+    const uint32_t budget    = SCAL_PASS_LIST_CACHE_DEFAULT_BUDGET;
+    const uint32_t plain_off = mme_test_plain_off(budget);
     scal_list_cache cache;
-    cache.configure(true, SCAL_PASS_LIST_CACHE_DEFAULT_BUDGET);
+    cache.configure(true, budget);
     list_cache_probe probe;
     std::string      err;
     scal_tpc_pass_plan first_plan;
-    ASSERT_TRUE(run_cache_pass(cache, chunks, 3, opts, opts.recipe_base_va, &probe, &first_plan, &err)) << err;
+    // First sighting: staged plain, nothing committed.
+    ASSERT_TRUE(run_cache_pass(cache, chunks, 3, opts, opts.recipe_base_va, &probe, &first_plan, &err, plain_off))
+        << err;
     EXPECT_EQ(probe.stage_calls, 1u);
     EXPECT_EQ(probe.submit_calls, 1u);
-    EXPECT_EQ(cache.entries(), 1u);
+    EXPECT_EQ(probe.last_off, plain_off);
+    EXPECT_EQ(cache.entries(), 0u);
+    EXPECT_EQ(cache.staged_bytes(), 0u);
+    EXPECT_EQ(cache.hits(), 0u);
+    EXPECT_EQ(cache.misses(), 1u);
+    EXPECT_EQ(cache.mme_seen_once(), 1u);
     EXPECT_EQ(first_plan.n_lists, 4u);  // 3 TPC lists + 1 MME dispatch
     EXPECT_EQ(first_plan.area_bytes, 3u * SCAL_PASS_LIST_PAIR_BYTES + SCAL_PASS_MME_PAIR_BYTES);
+    const std::vector<uint8_t> plain_program = probe.last_program;
+    ASSERT_FALSE(plain_program.empty());
+
+    // Second sighting: admitted, committed at the cache cursor (offset 0).
+    ASSERT_TRUE(run_cache_pass(cache, chunks, 3, opts, opts.recipe_base_va, &probe, nullptr, &err, plain_off))
+        << err;
+    EXPECT_EQ(probe.stage_calls, 2u);
+    EXPECT_EQ(probe.submit_calls, 2u);
+    EXPECT_EQ(probe.last_off, 0u);
+    EXPECT_EQ(cache.entries(), 1u);
+    EXPECT_EQ(cache.staged_bytes(), first_plan.area_bytes);
+    EXPECT_EQ(cache.hits(), 0u);
+    EXPECT_EQ(cache.misses(), 2u);
+    EXPECT_EQ(cache.mme_seen_once(), 1u);
     const std::vector<uint8_t> first     = probe.last_program;
     const uint32_t             first_off = probe.last_off;
     EXPECT_EQ(first_off % 256u, 0u);
     ASSERT_FALSE(first.empty());
+    // The plain staging builds for the plain slot's core address, the cached
+    // entry for its own slot, so the two programs differ by that address.
+    EXPECT_NE(plain_program, first);
 
-    ASSERT_TRUE(run_cache_pass(cache, chunks, 3, opts, opts.recipe_base_va, &probe, nullptr, &err)) << err;
-    EXPECT_EQ(probe.stage_calls, 1u);   // the hit skipped the build and the stage
-    EXPECT_EQ(probe.submit_calls, 2u);
+    // Third sighting: a hit re-submits the committed bytes and stages nothing.
+    ASSERT_TRUE(run_cache_pass(cache, chunks, 3, opts, opts.recipe_base_va, &probe, nullptr, &err, plain_off))
+        << err;
+    EXPECT_EQ(probe.stage_calls, 2u);   // the hit skipped the build and the stage
+    EXPECT_EQ(probe.submit_calls, 3u);
     EXPECT_EQ(cache.hits(), 1u);
     EXPECT_EQ(probe.last_off, first_off);
     EXPECT_EQ(probe.last_program, first);  // identical program bytes on the hit
@@ -2568,8 +2604,10 @@ TEST(ScalListCacheHost, MmeHitSkipsTheStageAndKeepsTheBytes) {
     armed.mmes[0].mon_arm_mask  = 1u;
     armed.mmes[0].n_mon         = 1;
     armed.mmes[0].mon[0]        = { 1300u, 0x1000007ffc0ca2dcull, 0x2FD80u, 0u };
-    ASSERT_TRUE(run_cache_pass(cache, chunks, 3, armed, armed.recipe_base_va, &probe, nullptr, &err)) << err;
-    EXPECT_EQ(probe.stage_calls, 1u);
+    ASSERT_TRUE(
+        run_cache_pass(cache, chunks, 3, armed, armed.recipe_base_va, &probe, nullptr, &err, plain_off))
+        << err;
+    EXPECT_EQ(probe.stage_calls, 2u);
     EXPECT_EQ(cache.hits(), 2u);
     EXPECT_EQ(probe.last_program, first);
 }
@@ -2742,37 +2780,67 @@ TEST(ScalListCacheHost, MmeWorstCaseIncludesThePairAndEntriesDoNotOverlap) {
     opts.mmes.push_back(dense_mme_test_record(1));
 
     // A budget that fits the TPC lists alone (3 * 512) does NOT fit the MME
-    // pass: the worst case includes the 768-B pair, so the pass is staged at 0
-    // and never cached.
+    // pass: the worst case includes the 768-B pair. The first sighting stages
+    // plain; the second is admitted but the reserve refuses, so it stages at 0
+    // and is never cached.
     {
-        scal_list_cache   cache;
-        list_cache_probe  probe;
-        std::string       err;
+        scal_list_cache             cache;
+        list_cache_probe            probe;
+        std::string                 err;
+        const uint32_t              plain_off = mme_test_plain_off(tpc_only);
         cache.configure(true, tpc_only);
-        ASSERT_TRUE(run_cache_pass(cache, chunks, 3, opts, opts.recipe_base_va, &probe, nullptr, &err)) << err;
+        ASSERT_TRUE(run_cache_pass(cache, chunks, 3, opts, opts.recipe_base_va, &probe, nullptr, &err, plain_off))
+            << err;
         EXPECT_EQ(probe.stage_calls, 1u);
+        EXPECT_EQ(probe.last_off, plain_off);
+        EXPECT_EQ(cache.entries(), 0u);
+        EXPECT_EQ(cache.mme_seen_once(), 1u);
+        ASSERT_TRUE(run_cache_pass(cache, chunks, 3, opts, opts.recipe_base_va, &probe, nullptr, &err, plain_off))
+            << err;
+        EXPECT_EQ(probe.stage_calls, 2u);  // admitted, but the worst case does not fit the home
         EXPECT_EQ(probe.last_off, 0u);
         EXPECT_EQ(cache.entries(), 0u);
-        ASSERT_TRUE(run_cache_pass(cache, chunks, 3, opts, opts.recipe_base_va, &probe, nullptr, &err)) << err;
-        EXPECT_EQ(probe.stage_calls, 2u);  // still uncached
+        ASSERT_TRUE(run_cache_pass(cache, chunks, 3, opts, opts.recipe_base_va, &probe, nullptr, &err, plain_off))
+            << err;
+        EXPECT_EQ(probe.stage_calls, 3u);  // still uncached
+        EXPECT_EQ(probe.last_off, 0u);
         EXPECT_EQ(cache.entries(), 0u);
+        EXPECT_EQ(cache.hits(), 0u);
     }
 
-    // Two distinct MME passes in a large cache: the second starts exactly after
-    // the first's full TPC + MME area, and offsets stay 256-byte aligned.
+    // Two distinct MME passes in a large cache: each is admitted on its second
+    // sighting, the second starts exactly after the first's full TPC + MME
+    // area, and offsets stay 256-byte aligned.
     {
-        scal_list_cache   cache;
-        list_cache_probe  probe;
-        std::string       err;
+        scal_list_cache    cache;
+        list_cache_probe   probe;
+        std::string        err;
         scal_tpc_pass_plan plan_a, plan_b;
-        cache.configure(true, 64u * 1024u);
-        ASSERT_TRUE(run_cache_pass(cache, chunks, 3, opts, opts.recipe_base_va, &probe, &plan_a, &err)) << err;
+        const uint32_t     budget    = 64u * 1024u;
+        const uint32_t     plain_off = mme_test_plain_off(budget);
+        cache.configure(true, budget);
+        // a: first sighting (plain), then admission (committed at 0).
+        ASSERT_TRUE(run_cache_pass(cache, chunks, 3, opts, opts.recipe_base_va, &probe, &plan_a, &err, plain_off))
+            << err;
         EXPECT_EQ(plan_a.area_bytes, mme_worst);
+        EXPECT_EQ(probe.last_off, plain_off);
+        EXPECT_EQ(cache.entries(), 0u);
+        ASSERT_TRUE(run_cache_pass(cache, chunks, 3, opts, opts.recipe_base_va, &probe, nullptr, &err, plain_off))
+            << err;
         EXPECT_EQ(probe.last_off, 0u);
+        EXPECT_EQ(cache.entries(), 1u);
+        const std::vector<uint8_t> program_a = probe.last_program;
+
         scal_pass_opts bopts = opts;
         bopts.mmes[0].recipe_base_va += 0x1000u;
-        ASSERT_TRUE(run_cache_pass(cache, chunks, 3, bopts, bopts.recipe_base_va, &probe, &plan_b, &err)) << err;
+        // b: first sighting (plain), then admission after a's area.
+        ASSERT_TRUE(run_cache_pass(cache, chunks, 3, bopts, bopts.recipe_base_va, &probe, &plan_b, &err, plain_off))
+            << err;
         EXPECT_EQ(plan_b.area_bytes, mme_worst);
+        EXPECT_EQ(probe.last_off, plain_off);
+        EXPECT_EQ(cache.entries(), 1u);
+        ASSERT_TRUE(run_cache_pass(cache, chunks, 3, bopts, bopts.recipe_base_va, &probe, nullptr, &err, plain_off))
+            << err;
         EXPECT_EQ(probe.last_off, plan_a.area_bytes);
         EXPECT_GE(probe.last_off, mme_worst);  // not the old TPC-only 1536
         EXPECT_EQ(probe.last_off % 256u, 0u);
@@ -2787,10 +2855,15 @@ TEST(ScalListCacheHost, MmeWorstCaseIncludesThePairAndEntriesDoNotOverlap) {
         EXPECT_LE(probe.last_off + plan_b.area_bytes, 64u * 1024u);
         EXPECT_EQ(cache.entries(), 2u);
         EXPECT_EQ(cache.staged_bytes(), plan_a.area_bytes + plan_b.area_bytes);
-        // Both still hit.
-        ASSERT_TRUE(run_cache_pass(cache, chunks, 3, opts, opts.recipe_base_va, &probe, nullptr, &err)) << err;
-        ASSERT_TRUE(run_cache_pass(cache, chunks, 3, bopts, bopts.recipe_base_va, &probe, nullptr, &err)) << err;
-        EXPECT_EQ(probe.stage_calls, 2u);
+        const std::vector<uint8_t> program_b = probe.last_program;
+        // Both still hit, serving their committed programs.
+        ASSERT_TRUE(run_cache_pass(cache, chunks, 3, opts, opts.recipe_base_va, &probe, nullptr, &err, plain_off))
+            << err;
+        EXPECT_EQ(probe.last_program, program_a);
+        ASSERT_TRUE(run_cache_pass(cache, chunks, 3, bopts, bopts.recipe_base_va, &probe, nullptr, &err, plain_off))
+            << err;
+        EXPECT_EQ(probe.last_program, program_b);
+        EXPECT_EQ(probe.stage_calls, 4u);  // two plain first sightings + two admissions
         EXPECT_EQ(cache.hits(), 2u);
     }
 }
@@ -3058,20 +3131,334 @@ TEST(ScalListCacheHost, MmeReplayedRecordYieldsTheBuildKey) {
         EXPECT_NE(scal_list_cache_key_material(chunks, 3, s3, s3.recipe_base_va), mat_build);
     }
 
-    // Through the cache: the build stages once; the replayed record hits.
-    scal_list_cache   cache;
-    list_cache_probe  probe;
-    std::string       err;
-    cache.configure(true, SCAL_PASS_LIST_CACHE_DEFAULT_BUDGET);
-    ASSERT_TRUE(run_cache_pass(cache, chunks, 3, build_opts, build_opts.recipe_base_va, &probe, nullptr, &err))
-        << err;
-    const std::vector<uint8_t> built = probe.last_program;
-    ASSERT_TRUE(run_cache_pass(cache, chunks, 3, replay_opts, replay_opts.recipe_base_va, &probe, nullptr, &err))
+    // Through the cache: the build pass is admitted on its second sighting (the
+    // first stages plain), and the replayed record then hits the committed entry.
+    scal_list_cache    cache;
+    list_cache_probe   probe;
+    std::string        err;
+    const uint32_t     budget    = SCAL_PASS_LIST_CACHE_DEFAULT_BUDGET;
+    const uint32_t     plain_off = mme_test_plain_off(budget);
+    cache.configure(true, budget);
+    ASSERT_TRUE(run_cache_pass(cache, chunks, 3, build_opts, build_opts.recipe_base_va, &probe, nullptr, &err,
+                               plain_off))
         << err;
     EXPECT_EQ(probe.stage_calls, 1u);
+    EXPECT_EQ(cache.entries(), 0u);
+    ASSERT_TRUE(run_cache_pass(cache, chunks, 3, build_opts, build_opts.recipe_base_va, &probe, nullptr, &err,
+                               plain_off))
+        << err;
+    EXPECT_EQ(probe.stage_calls, 2u);
+    EXPECT_EQ(cache.entries(), 1u);
+    const std::vector<uint8_t> built = probe.last_program;
+    ASSERT_TRUE(run_cache_pass(cache, chunks, 3, replay_opts, replay_opts.recipe_base_va, &probe, nullptr, &err,
+                               plain_off))
+        << err;
+    EXPECT_EQ(probe.stage_calls, 2u);
     EXPECT_EQ(cache.hits(), 1u);
     EXPECT_EQ(probe.last_program, built);
 }
+
+// h1457: second-sighting admission for MME passes (the Q4-MoE-fixture defect).
+// An eligible MME key is admitted to the list cache only on its second
+// sighting: the first stages through the plain region and commits nothing, the
+// second commits, the third hits.
+TEST(ScalListCacheHost, MmeFirstSightingStagesPlainSecondCommitsThirdHits) {
+    scal_pass_chunk chunks[2] = { { 0x10040u, 24u, tpc_qid(0) }, { 0x10080u, 24u, tpc_qid(0) } };
+    scal_pass_opts opts{};
+    opts.recipe_base_va = 0x10000u;
+    opts.mmes.push_back(dense_mme_test_record(1));
+    const uint32_t budget    = SCAL_PASS_LIST_CACHE_DEFAULT_BUDGET;
+    const uint32_t plain_off = mme_test_plain_off(budget);
+    EXPECT_EQ(plain_off, budget);  // depth 1: the plain region sits past the whole cache budget
+    scal_list_cache cache;
+    cache.configure(true, budget);
+    list_cache_probe probe;
+    std::string      err;
+
+    // 1st sighting: plain stage, no reserve, no commit, no cached bytes.
+    ASSERT_TRUE(run_cache_pass(cache, chunks, 2, opts, opts.recipe_base_va, &probe, nullptr, &err, plain_off))
+        << err;
+    EXPECT_EQ(probe.stage_calls, 1u);
+    EXPECT_EQ(probe.submit_calls, 1u);
+    EXPECT_EQ(probe.last_off, plain_off);
+    EXPECT_EQ(cache.entries(), 0u);
+    EXPECT_EQ(cache.staged_bytes(), 0u);
+    EXPECT_EQ(cache.hits(), 0u);
+    EXPECT_EQ(cache.misses(), 1u);
+    EXPECT_EQ(cache.mme_seen_once(), 1u);
+    const std::vector<uint8_t> plain_program = probe.last_program;
+
+    // 2nd sighting: admitted, committed at the cache cursor.
+    ASSERT_TRUE(run_cache_pass(cache, chunks, 2, opts, opts.recipe_base_va, &probe, nullptr, &err, plain_off))
+        << err;
+    EXPECT_EQ(probe.stage_calls, 2u);
+    EXPECT_EQ(probe.submit_calls, 2u);
+    EXPECT_EQ(probe.last_off, 0u);
+    EXPECT_EQ(cache.entries(), 1u);
+    EXPECT_EQ(cache.staged_bytes(), 2u * SCAL_PASS_LIST_PAIR_BYTES + SCAL_PASS_MME_PAIR_BYTES);
+    EXPECT_EQ(cache.hits(), 0u);
+    EXPECT_EQ(cache.misses(), 2u);
+    const std::vector<uint8_t> committed_program = probe.last_program;
+    EXPECT_NE(plain_program, committed_program);  // built for the plain slot vs the cache slot
+
+    // 3rd sighting: a hit, no stage, the committed program is served.
+    ASSERT_TRUE(run_cache_pass(cache, chunks, 2, opts, opts.recipe_base_va, &probe, nullptr, &err, plain_off))
+        << err;
+    EXPECT_EQ(probe.stage_calls, 2u);
+    EXPECT_EQ(probe.submit_calls, 3u);
+    EXPECT_EQ(probe.last_off, 0u);
+    EXPECT_EQ(cache.entries(), 1u);
+    EXPECT_EQ(cache.hits(), 1u);
+    EXPECT_EQ(cache.misses(), 2u);
+    EXPECT_EQ(probe.last_program, committed_program);
+}
+
+// h1457: a never-repeating MME key is seen once, staged through the plain path
+// every time, and never commits: entries, cached bytes and hits stay zero.
+TEST(ScalListCacheHost, MmeNeverRepeatingKeyNeverCommits) {
+    const uint32_t budget    = SCAL_PASS_LIST_CACHE_DEFAULT_BUDGET;
+    const uint32_t plain_off = mme_test_plain_off(budget);
+    scal_list_cache cache;
+    cache.configure(true, budget);
+    list_cache_probe probe;
+    std::string      err;
+    scal_pass_chunk  chunks[2] = { { 0x10040u, 24u, tpc_qid(0) }, { 0x10080u, 24u, tpc_qid(0) } };
+    const uint32_t   kKeys     = 32;
+    for (uint32_t i = 0; i < kKeys; i++) {
+        scal_pass_opts o{};
+        o.recipe_base_va = 0x10000u;
+        scal_pass_mme m  = dense_mme_test_record(1);
+        m.recipe_base_va += 0x1000u * i;  // a key seen exactly this once
+        o.mmes.push_back(m);
+        ASSERT_TRUE(run_cache_pass(cache, chunks, 2, o, o.recipe_base_va, &probe, nullptr, &err, plain_off))
+            << err;
+        EXPECT_EQ(probe.last_off, plain_off) << i;
+        EXPECT_EQ(cache.entries(), 0u) << i;
+        EXPECT_EQ(cache.staged_bytes(), 0u) << i;
+        EXPECT_EQ(cache.hits(), 0u) << i;
+        EXPECT_EQ(cache.mme_seen_once(), (size_t) (i + 1)) << i;
+    }
+    EXPECT_EQ(cache.misses(), (uint64_t) kKeys);
+    EXPECT_EQ(probe.stage_calls, kKeys);   // every pass still built and staged (plain)
+    EXPECT_EQ(probe.submit_calls, kKeys);  // ... and submitted, nothing skipped
+}
+
+// h1457: the q4s-shaped regression. A hot TPC key set repeats every "token"
+// with one unique, never-repeated MME-eligible pass interleaved per token in a
+// small cache. On the base, each unique MME pass reserved and committed its
+// worst case, overflowing the cache and wiping the hot TPC entries; with
+// second-sighting admission the MME passes stage plain and the hot keys keep
+// hitting with no whole-table wipe. Fails on the base.
+TEST(ScalListCacheHost, MmeUniqueKeysDoNotWipeHotTpcEntries) {
+    scal_pass_opts tpc{};
+    tpc.recipe_base_va = 0x10000u;
+    const uint32_t budget    = 4u * SCAL_PASS_LIST_PAIR_BYTES;  // 2048 B: four 1-chunk TPC entries
+    const uint32_t plain_off = mme_test_plain_off(budget);
+    scal_list_cache cache;
+    cache.configure(true, budget);
+    list_cache_probe probe;
+    std::string      err;
+    scal_pass_chunk  hot[3] = { { 0x10200u, 24u, tpc_qid(0) },
+                                { 0x10400u, 24u, tpc_qid(0) },
+                                { 0x10600u, 24u, tpc_qid(0) } };
+    for (int i = 0; i < 3; i++) {
+        ASSERT_TRUE(run_cache_pass(cache, &hot[i], 1, tpc, tpc.recipe_base_va, &probe, nullptr, &err)) << err;
+    }
+    ASSERT_EQ(cache.entries(), 3u);
+    ASSERT_EQ(cache.staged_bytes(), 3u * SCAL_PASS_LIST_PAIR_BYTES);  // 1536 of 2048
+    ASSERT_EQ(probe.stage_calls, 3u);
+    ASSERT_EQ(cache.hits(), 0u);
+
+    const int      kTokens = 8;
+    scal_pass_chunk one[1] = { { 0x10200u, 24u, tpc_qid(0) } };
+    scal_pass_mme   mme    = dense_mme_test_record(0);  // 1 TPC chunk + MME pair: worst 1280 B
+    ASSERT_GT(scal_list_cache_worst_bytes(1, 1), budget - 3u * SCAL_PASS_LIST_PAIR_BYTES);  // would wipe
+    for (int t = 0; t < kTokens; t++) {
+        for (int i = 0; i < 3; i++) {
+            ASSERT_TRUE(run_cache_pass(cache, &hot[i], 1, tpc, tpc.recipe_base_va, &probe, nullptr, &err)) << err;
+        }
+        scal_pass_opts o = tpc;
+        mme.recipe_base_va = kMmeCacheBase + 0x1000u * (uint32_t) (t + 1);  // unique key per token
+        o.mmes.push_back(mme);
+        ASSERT_TRUE(run_cache_pass(cache, one, 1, o, o.recipe_base_va, &probe, nullptr, &err, plain_off)) << err;
+        EXPECT_EQ(probe.last_off, plain_off) << t;  // staged plain, never reserved or committed
+        EXPECT_EQ(cache.entries(), 3u) << t;        // no whole-table wipe
+        EXPECT_EQ(cache.staged_bytes(), 3u * SCAL_PASS_LIST_PAIR_BYTES) << t;
+        EXPECT_EQ(cache.hits(), 3u * (uint32_t) (t + 1)) << t;  // every hot key hit every token
+        EXPECT_EQ(cache.mme_seen_once(), (size_t) (t + 1)) << t;
+    }
+    EXPECT_EQ(probe.stage_calls, 3u + (uint32_t) kTokens);  // warm-up + one plain MME stage per token
+    EXPECT_EQ(cache.misses(), 3u + (uint32_t) kTokens);
+}
+
+// h1457: the seen-once set is bounded by a fixed compile-time cap, never grows
+// past it, and a generation wipe on a full set leaves committed entries alone.
+TEST(ScalListCacheHost, MmeSeenOnceSetIsBoundedAndClearsWhenFull) {
+    const size_t cap = scal_list_cache::mme_seen_cap();
+    EXPECT_EQ(cap, SCAL_LIST_CACHE_MME_SEEN_CAP);
+    EXPECT_EQ(cap, 4096u);  // fixed compile-time cap (> the Q4 fixture's 1,588 unique keys)
+
+    scal_pass_chunk chunks[1] = { { 0x10040u, 24u, tpc_qid(0) } };
+    scal_pass_opts  opts{};
+    opts.recipe_base_va = 0x10000u;
+    opts.mmes.push_back(dense_mme_test_record(0));
+    const uint32_t budget    = SCAL_PASS_LIST_CACHE_DEFAULT_BUDGET;
+    const uint32_t plain_off = mme_test_plain_off(budget);
+    scal_list_cache cache;
+    cache.configure(true, budget);
+    EXPECT_EQ(cache.mme_seen_once(), 0u);
+    list_cache_probe probe;
+    std::string      err;
+
+    // Commit one MME entry: first sighting records the key, second admits.
+    ASSERT_TRUE(run_cache_pass(cache, chunks, 1, opts, opts.recipe_base_va, &probe, nullptr, &err, plain_off))
+        << err;
+    ASSERT_TRUE(run_cache_pass(cache, chunks, 1, opts, opts.recipe_base_va, &probe, nullptr, &err, plain_off))
+        << err;
+    ASSERT_EQ(cache.entries(), 1u);
+    ASSERT_EQ(cache.staged_bytes(), scal_list_cache_worst_bytes(1, 1));
+    ASSERT_EQ(cache.mme_seen_once(), 1u);
+    const uint64_t committed_key = scal_list_cache_key_fast_fields(chunks, 1, opts, opts.recipe_base_va);
+    const uint32_t stage_calls_committed = probe.stage_calls;
+    ASSERT_EQ(stage_calls_committed, 2u);
+
+    // Fill the set to its cap with distinct keys; no growth past the cap.
+    const uint64_t base_key = 0xA000000000000000ull;
+    for (size_t i = 1; i < cap; i++) {
+        EXPECT_FALSE(cache.mme_second_sighting(base_key + i));  // first sighting: +1 entry
+        ASSERT_EQ(cache.mme_seen_once(), i + 1) << i;
+    }
+    ASSERT_EQ(cache.mme_seen_once(), cap);  // exactly the cap, no growth past it
+
+    // While full, a key already in the set still admits and does not grow it.
+    EXPECT_TRUE(cache.mme_second_sighting(committed_key));
+    EXPECT_TRUE(cache.mme_second_sighting(base_key + 1));
+    EXPECT_EQ(cache.mme_seen_once(), cap);
+
+    // A NEW key while full: the set is cleared and restarts with that key. The
+    // new key is a first sighting (staged plain), old keys are forgotten, and
+    // the committed cache entry is untouched.
+    const uint64_t fresh_key = 0xBEEF000000000001ull;
+    EXPECT_FALSE(cache.mme_second_sighting(fresh_key));
+    EXPECT_EQ(cache.mme_seen_once(), 1u);
+    EXPECT_FALSE(cache.mme_second_sighting(base_key + 2));  // forgotten by the wipe: first sighting again
+    EXPECT_EQ(cache.mme_seen_once(), 2u);
+    EXPECT_TRUE(cache.mme_second_sighting(fresh_key));      // second sighting now admits
+    EXPECT_EQ(cache.mme_seen_once(), 2u);
+    EXPECT_LE(cache.mme_seen_once(), cap);
+
+    // The committed entry survived the set wipe and still hits.
+    ASSERT_EQ(cache.entries(), 1u);
+    ASSERT_EQ(cache.staged_bytes(), scal_list_cache_worst_bytes(1, 1));
+    ASSERT_TRUE(run_cache_pass(cache, chunks, 1, opts, opts.recipe_base_va, &probe, nullptr, &err, plain_off))
+        << err;
+    EXPECT_EQ(cache.hits(), 1u);
+    EXPECT_EQ(probe.stage_calls, stage_calls_committed);
+    EXPECT_EQ(cache.mme_seen_once(), 2u);  // a hit never touches the seen-once set
+}
+
+// h1457: TPC-only passes pay nothing new: the admission rule does not apply,
+// the seen-once set stays empty, and the stage/hit/eviction outcome is
+// byte-identical to the base (the same pinned sequence as
+// FastKeyHitMissAndAllOrNothingEvictionOutcomes).
+TEST(ScalListCacheHost, TpcOnlyBehaviourIsUnchangedByMmeAdmission) {
+    scal_pass_opts opts{};
+    opts.recipe_base_va = 0x10000u;
+    scal_list_cache cache;
+    cache.configure(true, 1024);  // exactly two 512-B list slots
+    list_cache_probe probe;
+    std::string      err;
+    scal_pass_chunk  a = { 0x10000u, 24u, tpc_qid(0) };
+    scal_pass_chunk  b = { 0x10100u, 24u, tpc_qid(0) };
+    scal_pass_chunk  c = { 0x10200u, 24u, tpc_qid(0) };
+    EXPECT_FALSE(scal_list_cache_mme_second_sighting_rule(opts, 1));  // no MME record
+
+    ASSERT_TRUE(run_cache_pass(cache, &a, 1, opts, opts.recipe_base_va, &probe, nullptr, &err)) << err;
+    EXPECT_EQ(probe.stage_calls, 1u);
+    EXPECT_EQ(probe.last_off, 0u);
+    const std::vector<uint8_t> first_program = probe.last_program;
+    EXPECT_EQ(cache.entries(), 1u);
+    EXPECT_EQ(cache.misses(), 1u);
+    EXPECT_EQ(cache.hits(), 0u);
+    EXPECT_EQ(cache.mme_seen_once(), 0u);
+
+    ASSERT_TRUE(run_cache_pass(cache, &a, 1, opts, opts.recipe_base_va, &probe, nullptr, &err)) << err;
+    EXPECT_EQ(probe.stage_calls, 1u);
+    EXPECT_EQ(probe.last_off, 0u);
+    EXPECT_EQ(probe.last_program, first_program);
+    EXPECT_EQ(cache.hits(), 1u);
+    EXPECT_EQ(cache.mme_seen_once(), 0u);
+
+    ASSERT_TRUE(run_cache_pass(cache, &b, 1, opts, opts.recipe_base_va, &probe, nullptr, &err)) << err;
+    EXPECT_EQ(probe.stage_calls, 2u);
+    EXPECT_EQ(probe.last_off, SCAL_PASS_LIST_PAIR_BYTES);
+    EXPECT_EQ(cache.entries(), 2u);
+    EXPECT_EQ(cache.misses(), 2u);
+    EXPECT_EQ(cache.mme_seen_once(), 0u);
+
+    // c does not fit: the all-or-nothing wipe still clears and restarts at 0.
+    ASSERT_TRUE(run_cache_pass(cache, &c, 1, opts, opts.recipe_base_va, &probe, nullptr, &err)) << err;
+    EXPECT_EQ(probe.stage_calls, 3u);
+    EXPECT_EQ(probe.last_off, 0u);
+    EXPECT_EQ(cache.entries(), 1u);
+    EXPECT_EQ(cache.misses(), 3u);
+    EXPECT_EQ(cache.mme_seen_once(), 0u);
+
+    ASSERT_TRUE(run_cache_pass(cache, &a, 1, opts, opts.recipe_base_va, &probe, nullptr, &err)) << err;
+    EXPECT_EQ(probe.stage_calls, 4u);
+    EXPECT_EQ(probe.last_off, SCAL_PASS_LIST_PAIR_BYTES);
+    EXPECT_EQ(cache.hits(), 1u);
+    EXPECT_EQ(cache.misses(), 4u);
+    EXPECT_EQ(cache.entries(), 2u);
+    EXPECT_EQ(cache.staged_bytes(), 4u * SCAL_PASS_LIST_PAIR_BYTES);
+    EXPECT_EQ(cache.mme_seen_once(), 0u);
+}
+
+// h1457: with GGML_GAUDI_MME_LIST_CACHE unset (or "0") an MME pass never wants
+// the cache's home and is never cache active, so it stays on the base plain
+// path byte for byte; a TPC-only pass's decision is identical for either knob
+// value, and the admission rule applies only to an eligible MME pass.
+TEST(ScalListCacheHost, KnobUnsetLeavesMmePassesOnTheBasePlainPath) {
+    scal_pass_opts mme{};
+    mme.recipe_base_va = 0x10000u;
+    mme.mmes.push_back(dense_mme_test_record(1));
+    scal_pass_opts tpc{};
+    tpc.recipe_base_va = 0x10000u;
+    EXPECT_TRUE(scal_list_cache_mme_second_sighting_rule(mme, 3));
+    EXPECT_FALSE(scal_list_cache_mme_second_sighting_rule(tpc, 3));
+
+    const scal_list_cache_cfg cfg = scal_list_cache_parse(nullptr);  // cache default ON
+    EXPECT_TRUE(cfg.on);
+    // Knob OFF: an MME pass never wants the cache home -> never cache active
+    // (the submit's `cache_active = cache_home && ...` is false: base path).
+    const bool cache_home_knob_off = scal_list_cache_home_wanted(cfg.on, scal_pass_list_home::scal_dram, true, false);
+    EXPECT_FALSE(cache_home_knob_off);
+    EXPECT_FALSE(cache_home_knob_off && (!mme.mmes.empty() || scal_list_cache_mme_eligible(mme, 3)));
+    EXPECT_TRUE(scal_list_cache_mme_eligible(mme, 3));  // eligible, yet the knob keeps it off
+    // A TPC-only pass wants the cache home identically for either knob value.
+    EXPECT_TRUE(scal_list_cache_home_wanted(cfg.on, scal_pass_list_home::scal_dram, false, false));
+    EXPECT_EQ(scal_list_cache_home_wanted(cfg.on, scal_pass_list_home::scal_dram, false, false),
+              scal_list_cache_home_wanted(cfg.on, scal_pass_list_home::scal_dram, false, true));
+    // Knob ON: an eligible MME pass wants the home and can become cache active.
+    EXPECT_TRUE(scal_list_cache_home_wanted(cfg.on, scal_pass_list_home::scal_dram, true, true));
+
+    // The process knob read: unset and "0" are OFF, any other value is ON.
+    const char *      orig  = knob_getenv("GGML_GAUDI_MME_LIST_CACHE");
+    const bool        had   = orig != nullptr;
+    const std::string saved = had ? std::string(orig) : std::string();
+    env_writer::unsetenv("GGML_GAUDI_MME_LIST_CACHE");
+    EXPECT_FALSE(scal_pass_knobs::instance().mme_list_cache());
+    env_writer::setenv("GGML_GAUDI_MME_LIST_CACHE", "0", 1);
+    EXPECT_FALSE(scal_pass_knobs::instance().mme_list_cache());
+    env_writer::setenv("GGML_GAUDI_MME_LIST_CACHE", "1", 1);
+    EXPECT_TRUE(scal_pass_knobs::instance().mme_list_cache());
+    if (had) {
+        env_writer::setenv("GGML_GAUDI_MME_LIST_CACHE", saved.c_str(), 1);
+    } else {
+        env_writer::unsetenv("GGML_GAUDI_MME_LIST_CACHE");
+    }
+}
+
 
 // ---------------------------------------------------------------------------
 // R11: the pending-pass bookkeeping, device-free. Depth 1 is the shipped

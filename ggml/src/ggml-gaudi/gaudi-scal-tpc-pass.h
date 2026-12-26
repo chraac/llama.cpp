@@ -63,6 +63,7 @@
 #include <functional>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "gaudi-launch.h"  // h1391: GAUDI_MME_REQ_* / per-record handshake geometry
@@ -879,6 +880,15 @@ inline bool scal_list_cache_mme_eligible(const scal_pass_opts & o, size_t n) {
     return true;
 }
 
+// h1457: whether the second-sighting admission rule applies to this pass on a
+// cache miss. Only an MME-bearing pass the cache is eligible to hold is gated;
+// with the MME list cache knob off such a pass never reaches the cache select
+// at all (the submit's cache_active is false), so the rule cannot change the
+// knob-unset path. Pure and device-free.
+inline bool scal_list_cache_mme_second_sighting_rule(const scal_pass_opts & o, size_t n) {
+    return !o.mmes.empty() && scal_list_cache_mme_eligible(o, n);
+}
+
 // h1457: the list-cache worst case for one pass's list area: one TPC list pair
 // per chunk plus one 768-B MME pair per MME record. Both terms are 256-byte
 // multiples, so every entry offset stays 256-byte aligned.
@@ -931,6 +941,35 @@ struct scal_list_cache_entry {
     std::vector<uint8_t> material;  // the exact key material (the verdict)
 };
 
+// h1457: second-sighting admission for MME-bearing passes. The defect: on a
+// workload whose MME keys never repeat (the Q4 MoE fixture's ~1,588 dense MME
+// passes), each first-time MME key was committed and its ~2.8 KB of list bytes
+// tipped the bump allocator into an extra whole-table wipe, costing 794 hits on
+// hot TPC entries. An eligible MME pass is therefore admitted only on the
+// SECOND time its key is seen: the first sighting stages through the plain
+// (uncached) region and commits nothing; the second admits it (reserve +
+// commit); any later sighting hits. A key that never repeats never commits.
+//
+// The seen-once set is a bounded `std::unordered_set<uint64_t>` of fast keys
+// held by the cache instance itself (no file-scope mutable global, no
+// environment read). It costs one hash lookup on a MISS of an MME-bearing pass
+// and nothing on a hit or a TPC-only pass.
+//
+// Cap: 4,096 entries. That is larger than the 1,588 never-repeating keys the
+// Q4 fixture produces (so it never fills on that workload) and comfortably
+// above the few dozen to few hundred distinct repeating MME keys of a model's
+// decode/prefill layers, while staying tiny beside the 32 MiB default cache
+// budget (about 170 KB of set nodes + buckets in libstdc++).
+//
+// When the set is FULL and a new key arrives, the set is cleared and restarts
+// with that key (a generation wipe, like the cache's own all-or-nothing
+// eviction). Keys from the old generation must be seen twice again before
+// admission; committed cache entries are untouched. Clear-on-full rather than
+// refuse-new matters for long runs: a long prefill of unique MME keys must not
+// freeze the set full of keys that never repeat and lock out the repeating
+// decode keys that follow.
+constexpr size_t SCAL_LIST_CACHE_MME_SEEN_CAP = 4096u;
+
 // The bounded host cache. One instance per fd (the submit owns it); the host
 // test constructs one directly. Device-free: it only decides hit/miss and where
 // a miss stages; the caller does the build and the copy.
@@ -966,6 +1005,15 @@ class scal_list_cache {
     uint64_t misses() const { return misses_; }
     uint64_t staged_bytes() const { return staged_bytes_; }
     size_t   entries() const { return entries_.size(); }
+    // h1457: the second-sighting admission decision for an eligible MME pass.
+    // Called on a cache MISS with the pass's fast key. Returns true when the
+    // key was already seen once (the caller may now reserve and commit). Returns
+    // false on the first sighting after recording the key, so the caller stages
+    // the pass through the plain region and commits nothing. Bounded by
+    // SCAL_LIST_CACHE_MME_SEEN_CAP; when full a new key clears the set first.
+    bool   mme_second_sighting(uint64_t key);
+    size_t mme_seen_once() const { return mme_seen_.size(); }
+    static constexpr size_t mme_seen_cap() { return SCAL_LIST_CACHE_MME_SEEN_CAP; }
     // h1327: the buffer the per-pass key material is built into. Reused, so a
     // pass allocates nothing; its contents are valid until the next call.
     std::vector<uint8_t> & key_scratch() { return key_scratch_; }
@@ -978,6 +1026,9 @@ class scal_list_cache {
     uint32_t                               cursor_ = 0;
     uint64_t                               hits_ = 0, misses_ = 0, staged_bytes_ = 0;
     std::unordered_map<uint64_t, scal_list_cache_entry> entries_;  // 64-bit key -> entry
+    // h1457: MME fast keys seen exactly once (second sighting admits). Empty
+    // until the first eligible MME miss, so it costs nothing on TPC-only runs.
+    std::unordered_set<uint64_t>            mme_seen_;
     std::vector<uint8_t>                     key_scratch_;
 };
 
@@ -1024,13 +1075,17 @@ bool scal_list_cache_material_matches_fields(const std::vector<uint8_t> & materi
 // that fits the home, records the entry; on a hit it builds and stages nothing.
 // `*program_ptr` points into `*built_program` on a miss and into the cache entry
 // on a hit (valid until the next commit/eviction; the caller submits at once).
+// h1457: `plain_off` is the byte offset of the slot's plain (uncached) staging
+// region, past the cache region, exactly what scal_pass_plain_slot_off computes
+// for an ineligible pass. A first-sighting eligible MME pass (second-sighting
+// admission) is built and staged at `plain_off` and records nothing.
 // The real submit wires `build_stage` to the builder + scal copy; the host test
 // wires it to counters. Returns false on a build/stage failure.
 using scal_cache_build_stage_fn =
     std::function<bool(uint32_t off, scal_tpc_pass_plan * plan, std::vector<uint8_t> * program, std::string * err)>;
 
 bool scal_tpc_pass_cache_select(scal_list_cache & cache, const scal_pass_chunk * chunks, size_t n,
-                                const scal_pass_opts & build_opts, uint64_t recipe_base,
+                                const scal_pass_opts & build_opts, uint64_t recipe_base, uint32_t plain_off,
                                 scal_tpc_pass_plan * plan_out, const uint8_t ** program_ptr,
                                 std::vector<uint8_t> * built_program, const scal_cache_build_stage_fn & build_stage,
                                 std::string * err);
