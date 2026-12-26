@@ -228,7 +228,10 @@ bool bind_seam_operands(seam_plan * plan, const seam_operands & ops, std::string
 // passes the default at about 44.5 MB. The threshold is the smallest measured
 // win (m = 4096, k = 6144), which keeps a margin over both crossovers. Above
 // one token the TPC has no f16 GEMM, so those stay engaged at any weight size.
-constexpr size_t mme_min_weight_bytes = (size_t) 48 << 20;
+// h1454 PROBE (temporary, revert after the measurement): 1 MiB, so every dense
+// BF16 shape >= 1 MiB claims the MME and the replayed crossover can be measured
+// per shape in the one-op carrier.
+constexpr size_t mme_min_weight_bytes = (size_t) 1 << 20;
 
 constexpr bool mme_weight_worth_it(uint32_t n, uint32_t k, uint32_t n_tok) {
     return n_tok > 1 || (size_t) n * k * 2u >= mme_min_weight_bytes;
