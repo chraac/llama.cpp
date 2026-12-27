@@ -2919,9 +2919,11 @@ TEST(knobs, h1458_moe_slot_quant_predicate_shared_and_arena_invalidation) {
 
     const std::string gate = read_file(std::string(GAUDI_SOURCE_DIR) + "/gaudi-moe-slot-gate.h");
     ASSERT_FALSE(gate.empty());
+    EXPECT_NE(gate.find("inline bool moe_slot_quant_shape_ok(const ggml_tensor * node)"), std::string::npos);
     EXPECT_NE(gate.find("inline bool moe_slot_quant_node(const ggml_tensor * node)"), std::string::npos);
     EXPECT_NE(gate.find("backend_knobs::instance().moe_slot_quant()"), std::string::npos);
     EXPECT_NE(gate.find("inline bool moe_slot_quant_arena_present(const ggml_tensor * w)"), std::string::npos);
+    EXPECT_NE(gate.find("inline bool moe_slot_quant_dispatch_ready("), std::string::npos);
 
     const std::string fold = read_file(std::string(GAUDI_SOURCE_DIR) + "/gaudi-pass-fold.h");
     ASSERT_FALSE(fold.empty());
@@ -2940,8 +2942,16 @@ TEST(knobs, h1458_moe_slot_quant_predicate_shared_and_arena_invalidation) {
     const size_t      q1             = ops.find("static bool gaudi_compute_mul_mat_id(", q0);
     ASSERT_NE(q1, std::string::npos);
     const std::string quant_dispatch = strip_cc_comments(ops.substr(q0, q1 - q0));
+    EXPECT_NE(quant_dispatch.find("moe_slot_quant_shape_ok(dst)"), std::string::npos)
+        << "the dispatch must first check the shared shape conditions";
+    EXPECT_NE(quant_dispatch.find("moe_slot_quant_dispatch_ready(dst"), std::string::npos)
+        << "the dispatch must go through the on-demand arena gate";
+    EXPECT_NE(quant_dispatch.find("gaudi_moe_slot_quant_arena_ensure("), std::string::npos)
+        << "the dispatch must fill the arena on demand when it is absent";
+    EXPECT_NE(quant_dispatch.find("ggml_backend_buffer_is_host(as->buffer)"), std::string::npos)
+        << "the dispatch must require a device-resident weight before filling";
     EXPECT_NE(quant_dispatch.find("moe_slot_quant_node(dst)"), std::string::npos)
-        << "the dispatch must call the shared quantized slot predicate";
+        << "the dispatch must call the shared quantized slot predicate after the fill";
     for (const char * forbidden :
          { "group_rows", "ids->data", "moe_read_bytes", "memcpy", "gaudi_session_copy_h2d",
            "set_rows_f32", "synchronize()" }) {
@@ -2988,4 +2998,7 @@ TEST(knobs, h1458_moe_slot_quant_predicate_shared_and_arena_invalidation) {
     EXPECT_NE(clear_body.find("entry_clear(ar, ex.moe_slot_arena.entry, ex.moe_slot_arena.has, -1)"),
               std::string::npos);
     EXPECT_NE(clear_body.find("ex.moe_slot_arena.clear()"), std::string::npos);
+    EXPECT_NE(repack_code.find("bool gaudi_moe_slot_quant_arena_ensure(gaudi_arena & ar, int fd, const struct ggml_tensor * as)"),
+              std::string::npos)
+        << "the on-demand arena entry must exist in gaudi-repack.cpp";
 }

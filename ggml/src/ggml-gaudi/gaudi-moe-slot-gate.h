@@ -207,8 +207,9 @@ inline bool moe_slot_quant_weight_form(const ggml_tensor * w) {
     return true;
 }
 
-// The tensor-level plane arena present and complete for w. The arena is filled
-// eagerly for every expert before any slot pass can be stored, so a valid
+// The tensor-level plane arena present and complete for w. It is built for all
+// experts either eagerly by the host-grouped route's first expert repack or on
+// demand by the slot dispatch (gaudi_moe_slot_quant_arena_ensure), so a valid
 // arena is all the kernel needs; completeness is a tensor property, never
 // dependent on the token's ids.
 inline bool moe_slot_quant_arena_present(const ggml_tensor * w) {
@@ -233,14 +234,17 @@ inline bool moe_slot_quant_arena_present(const ggml_tensor * w) {
     return st.k == spec.k && st.n == spec.n && st.n_as == spec.n_as;
 }
 
-// The shared MUL_MAT_ID Q4_0 slot-path predicate. True iff `node` takes the
-// quantized device-routed slot path. Called by the dispatch and the pass-cache
-// content-dependence rule; pure, no device access and no environment read.
+// The shape half of the Q4_0 slot-path predicate. True iff `node` has the
+// geometry, types and knob state the Q4_0 slot kernel can serve, ignoring
+// whether the tensor-level arena exists yet. The dispatch uses this first and
+// fills the arena on demand (gaudi_moe_slot_quant_arena_ensure) when the
+// weight is device-resident; the full predicate below still requires the
+// completed arena. Pure, no device access and no environment read.
 // Conditions: the strict opt-in knob on; Q4_0 [K, N, n_as] with the quantized
 // dense-row form and N % 256 == 0; n_tok == 1; b dense F32 [K, b_rows, 1]; ids
 // I32 [n_used, 1] whole-int32 strides, n_used % b_rows == 0; dst dense F32
-// [N, n_used, 1]; no scale side tensors; the tensor-level plane arena present.
-inline bool moe_slot_quant_node(const ggml_tensor * node) {
+// [N, n_used, 1]; no scale side tensors.
+inline bool moe_slot_quant_shape_ok(const ggml_tensor * node) {
     if (node == nullptr || node->op != GGML_OP_MUL_MAT_ID) {
         return false;
     }
@@ -280,11 +284,43 @@ inline bool moe_slot_quant_node(const ggml_tensor * node) {
         return false;
     }
     moe_slot_quant_arena_spec spec;
-    if (!moe_slot_quant_arena_spec_of(as->type, static_cast<uint32_t>(K), static_cast<uint32_t>(N),
-                                      static_cast<uint32_t>(n_as), &spec)) {
+    return moe_slot_quant_arena_spec_of(as->type, static_cast<uint32_t>(K),
+                                        static_cast<uint32_t>(N), static_cast<uint32_t>(n_as), &spec);
+}
+
+// The shared MUL_MAT_ID Q4_0 slot-path predicate. True iff `node` takes the
+// quantized device-routed slot path: the shape conditions above plus the
+// completed tensor-level plane arena. Called by the pass-cache
+// content-dependence rule and re-checked by the dispatch after the on-demand
+// arena fill; pure, no device access and no environment read.
+inline bool moe_slot_quant_node(const ggml_tensor * node) {
+    if (!moe_slot_quant_shape_ok(node)) {
         return false;
     }
-    return moe_slot_quant_arena_present(as);
+    return moe_slot_quant_arena_present(node->src[0]);
+}
+
+// The dispatch attempt's on-demand arena gate. Shape conditions and
+// device-residency must already have passed (the caller checks the weight is in
+// a device buffer and the launcher is a real device). An existing arena takes
+// the slot path; an absent arena invokes ensure_arena() once, and the slot path
+// is taken only if the arena is present afterwards. Every refusal or failure
+// returns false so the caller runs the shipped host-grouped route; this helper
+// performs no device access itself and leaves no state behind. Header-only and
+// host-testable.
+template <typename EnsureArena>
+inline bool moe_slot_quant_dispatch_ready(const ggml_tensor * node, bool real_device, bool device_resident,
+                                          EnsureArena && ensure_arena) {
+    if (!real_device || !device_resident || !moe_slot_quant_shape_ok(node)) {
+        return false;
+    }
+    if (moe_slot_quant_arena_present(node->src[0])) {
+        return true;
+    }
+    if (!ensure_arena()) {
+        return false;
+    }
+    return moe_slot_quant_arena_present(node->src[0]);
 }
 
 }  // namespace ggml::gaudi

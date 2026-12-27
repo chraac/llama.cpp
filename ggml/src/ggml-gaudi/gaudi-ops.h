@@ -554,6 +554,13 @@ bool moe_expert_repack_host(ggml_type type, const void * src_base, size_t expert
 bool gaudi_moe_expert_repack(gaudi_arena & ar, int fd, const struct ggml_tensor * as, uint32_t expert,
                              gaudi_tensor_extra * out);
 
+// h1458: create-or-get the complete Q4_0 slot arena for a shape-qualified,
+// device-resident expert weight `as` on the slot dispatch's first pass (no
+// prefill required). Reuses the same arena cache/stale check as the host-grouped
+// route's eager fill; returns false on refusal or any allocation/repack/upload
+// failure so the caller falls back to the host-grouped route. Never reads ids.
+bool gaudi_moe_slot_quant_arena_ensure(gaudi_arena & ar, int fd, const struct ggml_tensor * as);
+
 // h275: the seam half of the decode blk128 predicate — real device, not a
 // D4-held ffn half, and GGML_GAUDI_Q4_KERNEL naming gemv_q4_0_blk128shuf. The
 // lazy dispatch adds its `n_tok == 1` term (q4_blk128_selected in

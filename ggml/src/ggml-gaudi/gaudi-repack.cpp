@@ -1951,6 +1951,34 @@ static bool moe_slot_arena_ensure_locked(gaudi_arena & ar, int fd, const struct 
     return true;
 }
 
+// h1458: on-demand entry for the slot dispatch's first pass. Same fill and
+// stale-check path as the host-grouped route's eager first-expert fill; the
+// caller has already checked the shape predicate and device residency. Returns
+// true iff the complete arena is presented after the call.
+bool gaudi_moe_slot_quant_arena_ensure(gaudi_arena & ar, int fd, const struct ggml_tensor * as) {
+    if (as == nullptr || fd < 0 || as->data == nullptr || as->ne[0] <= 0 || as->ne[1] <= 0 ||
+        as->ne[2] <= 0) {
+        return false;
+    }
+    const int64_t K = as->ne[0], N = as->ne[1], n_as = as->ne[2];
+    if (as->nb[0] != ggml_type_size(as->type) || as->nb[1] != ggml_row_size(as->type, K) ||
+        as->nb[2] < static_cast<size_t>(N) * static_cast<size_t>(as->nb[1])) {
+        return false;
+    }
+    moe_slot_quant_arena_spec spec;
+    if (!moe_slot_quant_arena_spec_of(as->type, static_cast<uint32_t>(K), static_cast<uint32_t>(N),
+                                      static_cast<uint32_t>(n_as), &spec)) {
+        return false;
+    }
+    std::lock_guard<std::mutex> lock(ar.mu);
+    gaudi_tensor_extra * ex = tensor_extra(as);
+    if (ex == nullptr) {
+        return false;
+    }
+    gaudi_tensor_extra out{};
+    return moe_slot_arena_ensure_locked(ar, fd, as, /*expert=*/0u, spec, ex, &out);
+}
+
 // h1408: per-expert natural-plane repack of a 3-D quantized expert weight.
 // Keyed on the whole tensor's extra (one moe_experts entry per expert, stale
 // check = the slice VA as->data + e*nb[2]) and copied into `out` so a
@@ -1981,10 +2009,11 @@ bool gaudi_moe_expert_repack(gaudi_arena & ar, int fd, const struct ggml_tensor 
         no_repack_slot(as);
         return false;
     }
-    // h1458: under the strict opt-in slot knob, a slot-eligible Q4_0 expert
-    // tensor gets its full contiguous arena eagerly on the first expert
-    // repack; the dense host-grouped route still executes on the returned
-    // slice until the predicate sees the complete arena.
+    // h1458: under the slot knob, a slot-eligible Q4_0 expert tensor gets its
+    // full contiguous arena on the first expert repack; the dense
+    // host-grouped route still executes on the returned slice until the
+    // predicate sees the complete arena. The slot dispatch also calls the same
+    // fill on demand when it runs before any host-grouped repack.
     if (as->type == GGML_TYPE_Q4_0 && backend_knobs::instance().moe_slot_quant()) {
         moe_slot_quant_arena_spec aspec;
         if (moe_slot_quant_arena_spec_of(as->type, k, n, static_cast<uint32_t>(as->ne[2]), &aspec)) {
@@ -2145,6 +2174,13 @@ bool gaudi_moe_expert_repack(gaudi_arena & ar, int fd, const struct ggml_tensor 
     GGML_UNUSED(as);
     GGML_UNUSED(expert);
     GGML_UNUSED(out);
+    return false;
+}
+
+bool gaudi_moe_slot_quant_arena_ensure(gaudi_arena & ar, int fd, const struct ggml_tensor * as) {
+    GGML_UNUSED(ar);
+    GGML_UNUSED(fd);
+    GGML_UNUSED(as);
     return false;
 }
 

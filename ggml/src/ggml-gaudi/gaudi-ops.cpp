@@ -7188,13 +7188,16 @@ static int moe_slot_tpc_dispatch(ggml::gaudi::launcher & l, ggml_tensor * dst) {
 // not WAR-serialize in one pass.
 //
 // Returns 1 handled, 0 not engaged (keep the shipped route), -1 engaged and
-// failed. `dst` must pass moe_slot_quant_node.
+// failed. `dst` must pass moe_slot_quant_shape_ok; when the weight is in a
+// device buffer and the arena is not built yet (a decode-only first pass, or
+// test-backend-ops), the dispatch attempts the on-demand arena fill and falls
+// back to the host-grouped route on any refusal or fill failure.
 // ---------------------------------------------------------------------------
 static int moe_slot_quant_dispatch(ggml::gaudi::launcher & l, ggml::gaudi::gaudi_dispatch_state & state,
                                    ggml_tensor * dst) {
     using namespace ggml::gaudi;
     const ops_knobs & ok = ops_knobs::instance();
-    if (!moe_slot_quant_node(dst)) {
+    if (dst == nullptr) {
         return 0;
     }
     if (!l.real_device()) {
@@ -7203,11 +7206,24 @@ static int moe_slot_quant_dispatch(ggml::gaudi::launcher & l, ggml::gaudi::gaudi
     if (!ok.mul_mat_id()) {
         return 0;
     }
+    if (!moe_slot_quant_shape_ok(dst)) {
+        return 0;
+    }
     const int fd = l.device_fd();
     if (fd < 0) {
         return -1;
     }
-    const ggml_tensor * as  = dst->src[0];
+    const ggml_tensor * as              = dst->src[0];
+    const bool          device_resident = as->data != nullptr && as->buffer != nullptr &&
+                                          !ggml_backend_buffer_is_host(as->buffer);
+    if (!moe_slot_quant_dispatch_ready(dst, l.real_device(), device_resident, [&]() {
+            return state.arena != nullptr && gaudi_moe_slot_quant_arena_ensure(*state.arena, fd, as);
+        })) {
+        return 0;  // fallback to the shipped host-grouped route
+    }
+    if (!moe_slot_quant_node(dst)) {
+        return 0;  // fallback: the on-demand fill did not produce a usable arena
+    }
     const ggml_tensor * b   = dst->src[1];
     const ggml_tensor * ids = dst->src[2];
     const int64_t       K      = as->ne[0];
@@ -7219,7 +7235,7 @@ static int moe_slot_quant_dispatch(ggml::gaudi::launcher & l, ggml::gaudi::gaudi
     if (!moe_slot_quant_arena_spec_of(as->type, static_cast<uint32_t>(K), static_cast<uint32_t>(N),
                                       static_cast<uint32_t>(n_as), &spec)) {
         GGML_LOG_ERROR("ggml-gaudi: moe-id slot-q4: shape refused by arena spec\n");
-        return -1;
+        return 0;  // fallback to the shipped host-grouped route
     }
     const gaudi_tensor_extra * ex = static_cast<const gaudi_tensor_extra *>(as->extra);
     if (ex == nullptr || !ex->moe_slot_arena.has || ex->moe_slot_arena.entry.src !=
@@ -7228,7 +7244,7 @@ static int moe_slot_quant_dispatch(ggml::gaudi::launcher & l, ggml::gaudi::gaudi
         ex->moe_slot_arena.entry.allocs[1].va == 0 || ex->moe_slot_arena.k != spec.k ||
         ex->moe_slot_arena.n != spec.n || ex->moe_slot_arena.n_as != spec.n_as) {
         GGML_LOG_ERROR("ggml-gaudi: moe-id slot-q4: plane arena unavailable\n");
-        return -1;
+        return 0;  // fallback to the shipped host-grouped route
     }
     const uint64_t wq_va  = ex->moe_slot_arena.entry.allocs[0].va;
     const uint64_t wd_va  = ex->moe_slot_arena.entry.allocs[1].va;
