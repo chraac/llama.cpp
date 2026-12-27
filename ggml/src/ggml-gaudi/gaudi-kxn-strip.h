@@ -24,9 +24,10 @@
 // (GGML_GAUDI_Q4_KXN, default AUTO: strips at n_tok >= kKxnAutoMinTok). The
 // knob is three-state:
 //   auto_ — unset, empty or exactly "auto": the strip claim is tried only when
-//           n_tok >= kKxnAutoMinTok (256; h1397e: the card crossing where the
-//           single-strip route beats the resident copy on both 27B shapes —
-//           n=256 790.4 vs 1184.8 and 569.1 vs 649.2 us); below it the claim
+//           n_tok >= kKxnAutoMinTok (128; h1397e measured the crossing at
+//           256 — n=256 790.4 vs 1184.8 and 569.1 vs 649.2 us — and h1457
+//           moved the auto floor down to 128 after a 27B sweep found the
+//           strip route faster at 128..224 tokens); below it the claim
 //           refuses before any side effect and the op falls through to the
 //           copy / TPC path unchanged.
 //   off   — exactly "0": the strip claim is never tried.
@@ -62,11 +63,12 @@
 #pragma once
 
 #include <cstdint>
+#include <string>
 #include <vector>
 
 namespace ggml::gaudi {
 
-inline constexpr uint32_t kKxnAutoMinTok         = 256u;   // AUTO engages the strip route from this n_tok
+inline constexpr uint32_t kKxnAutoMinTok         = 128u;   // AUTO engages the strip route from this n_tok
 // The legacy fixed split width (the h1392-h1396 5-strip 27B decomposition);
 // GGML_GAUDI_Q4_KXN_STRIP_ROWS=4096 selects it. The default is 0 = one
 // full-M strip (kxn_strip_decompose's strip_rows == 0).
@@ -181,8 +183,11 @@ inline const char * kxn_refusal_name(kxn_refusal r) {
             return "ok";
         case kxn_refusal::knob_off:
             return "knob off";
-        case kxn_refusal::n_tok_below_auto:
-            return "n_tok below the auto threshold (256)";
+        case kxn_refusal::n_tok_below_auto: {
+            static const std::string s =
+                "n_tok below the auto threshold (" + std::to_string(kKxnAutoMinTok) + ")";
+            return s.c_str();
+        }
         case kxn_refusal::n_tok_le_1:
             return "n_tok <= 1";
         case kxn_refusal::weight_type:

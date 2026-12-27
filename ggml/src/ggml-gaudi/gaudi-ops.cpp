@@ -4237,7 +4237,7 @@ static bool kxn_blk128_planes(const ggml_tensor * w, uint32_t n, uint32_t k, uin
 // h1392 Item 1 — the Q4_0 multi-token KxN on-the-fly strip claim, a sibling of
 // mme_mul_mat_claim tried BEFORE it when GGML_GAUDI_Q4_KXN permits (three-state
 // kxn_mode in gaudi-kxn-strip.h: default AUTO tries the strips only when
-// n_tok >= kKxnAutoMinTok = 256, exact "0" is off, any other value forces for
+// n_tok >= kKxnAutoMinTok = 128, exact "0" is off, any other value forces for
 // all n_tok > 1). It dequantizes the weight N output rows per strip into one
 // scratch f16 plane (the MME `ab` B sense) and runs a serial strip-per-pass
 // program (dequant -> MME -> strip store -> flush) exactly as the card-proven
@@ -5221,7 +5221,7 @@ static bool gaudi_compute_mul_mat(ggml::gaudi::launcher &             l,
     // When it engages it owns the op (returns handled), else the shipped TPC
     // GEMV/GEMM path below runs unchanged.
     // h1392: the Q4_0 multi-token KxN strip route is tried FIRST, when its
-    // three-state knob permits (default AUTO: n_tok >= kKxnAutoMinTok = 256;
+    // three-state knob permits (default AUTO: n_tok >= kKxnAutoMinTok = 128;
     // "0" off; any other value force for all n_tok > 1), so one binary A/Bs
     // strips / resident copy / TPC. An auto threshold refusal or any other
     // guard refusal happens before side effects and falls through to the copy

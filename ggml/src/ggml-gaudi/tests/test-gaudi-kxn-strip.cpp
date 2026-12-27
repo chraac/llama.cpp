@@ -377,7 +377,7 @@ TEST(GaudiKxnStrip, GuardFunctionRefusesEachGuardByName) {
     };
     const std::vector<one_off> cases = {
         { with([](kxn_guard_inputs & g) { g.mode = kxn_mode::off; }), kxn_refusal::knob_off },
-        { with([](kxn_guard_inputs & g) { g.mode = kxn_mode::auto_; g.n_tok = 255; }),
+        { with([](kxn_guard_inputs & g) { g.mode = kxn_mode::auto_; g.n_tok = kKxnAutoMinTok - 1u; }),
           kxn_refusal::n_tok_below_auto },
         { with([](kxn_guard_inputs & g) { g.n_tok = 1; }), kxn_refusal::n_tok_le_1 },
         { with([](kxn_guard_inputs & g) { g.weight_q4_0 = false; }), kxn_refusal::weight_type },
@@ -425,7 +425,7 @@ TEST(GaudiKxnStrip, GuardFunctionRefusesEachGuardByName) {
     {
         kxn_guard_inputs g = base;
         g.mode = kxn_mode::auto_;
-        g.n_tok = 255;
+        g.n_tok = kKxnAutoMinTok - 1u;
         g.weight_q4_0 = false;
         EXPECT_EQ(kxn_claim_guards(g), kxn_refusal::n_tok_below_auto);
     }
@@ -543,9 +543,9 @@ TEST(GaudiKxnStrip, KnobStripRowsHalfSentinel) {
 TEST(GaudiKxnStrip, GuardAutoThresholdAndForceModes) {
     kxn_guard_inputs g = base_guards();
 
-    EXPECT_EQ(kKxnAutoMinTok, 256u);
+    EXPECT_EQ(kKxnAutoMinTok, 128u);
     g.mode  = kxn_mode::auto_;
-    g.n_tok = 255;
+    g.n_tok = 127u;
     EXPECT_EQ(kxn_claim_guards(g), kxn_refusal::n_tok_below_auto);
     g.n_tok = kKxnAutoMinTok - 1u;
     EXPECT_EQ(kxn_claim_guards(g), kxn_refusal::n_tok_below_auto);
@@ -590,13 +590,13 @@ TEST(GaudiKxnStrip, ClaimRefusalsLeaveNoSideEffects) {
         recording_launcher l;
         expect_refused_quietly(t, l, 4096, 5120, 2, "knob off");
     }
-    // default AUTO below the threshold (n_tok < 256): refuses quietly so the
-    // op falls through to the copy claim / TPC path unchanged
+    // default AUTO below the threshold (n_tok < kKxnAutoMinTok): refuses
+    // quietly so the op falls through to the copy claim / TPC path unchanged
     {
         env_writer::unsetenv(kxn);
-        kxn_tensors t(GGML_TYPE_Q4_0, 4096, 5120, 255);
+        kxn_tensors t(GGML_TYPE_Q4_0, 4096, 5120, kKxnAutoMinTok - 1u);
         recording_launcher l;
-        expect_refused_quietly(t, l, 4096, 5120, 255, "auto below threshold");
+        expect_refused_quietly(t, l, 4096, 5120, kKxnAutoMinTok - 1u, "auto below threshold");
     }
     // FORCE ("1") lets the n_tok = 2 cases reach every later guard
     env_writer::setenv(kxn, "1", 1);

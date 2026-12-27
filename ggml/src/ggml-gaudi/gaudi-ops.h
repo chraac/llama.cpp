@@ -676,7 +676,7 @@ burst_lookahead gaudi_cut_tail_lookahead(const struct ggml_tensor * const * node
 }  // namespace ggml::gaudi
 
 // h1392: the Q4_0 multi-token KxN on-the-fly strip claim (GGML_GAUDI_Q4_KXN,
-// default AUTO: strips from n_tok >= 256; GGML_GAUDI_Q4_KXN_STRIP_ROWS picks
+// default AUTO: strips from n_tok >= 128; GGML_GAUDI_Q4_KXN_STRIP_ROWS picks
 // the width, default one full-M strip; "half" selects the h1400 two-equal
 // strip K=2 cumulative-SOB pair pass). A sibling of the static
 // mme_mul_mat_claim, tried before it in gaudi_compute_mul_mat when the knob is

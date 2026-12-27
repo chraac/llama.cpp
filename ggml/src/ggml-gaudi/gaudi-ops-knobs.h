@@ -225,8 +225,8 @@ class ops_knobs {
     bool cast_unroll() const { return cast_unroll_; }
     // h1392: the Q4_0 multi-token KxN on-the-fly strip route, three-state and
     // DEFAULT AUTO: unset, empty or exactly "auto" is auto_ (strips only when
-    // n_tok >= kKxnAutoMinTok = 256, the h1397e card crossing where the
-    // single-strip route beats the resident copy on both 27B shapes); exactly
+    // n_tok >= kKxnAutoMinTok = 128, the auto floor where the single-strip
+    // route beats the resident copy on the 27B shapes); exactly
     // "0" is off; any other non-empty value is force (strips for every
     // n_tok > 1, the A/B control override). Read once in the constructor; the
     // dispatch seam and the host tests read only this member. q4_kxn() is the
@@ -554,7 +554,7 @@ class ops_knobs {
             }
         }
         // h1392: Q4_KXN: three-state, default AUTO. Unset, empty or exactly
-        // "auto" is auto_ (strips only from kKxnAutoMinTok = 256 tokens);
+        // "auto" is auto_ (strips only from kKxnAutoMinTok = 128 tokens);
         // exactly "0" is off; any other non-empty text is force (strips for
         // every n_tok > 1, the A/B override). Read through knob_getenv once,
         // so the `[gaudi-knobs]` line lists the knob and the raw value.
