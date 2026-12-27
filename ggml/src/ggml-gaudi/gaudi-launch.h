@@ -932,8 +932,23 @@ constexpr uint32_t gaudi_mme_mon_sig(uint32_t mme_req) {
     return mme_req & GAUDI_MME_REQ_MONITOR_TOPOLOGY_MASK;
 }
 
-inline bool gaudi_mme_bank_matches(bool armed, const std::vector<uint8_t> & bank_tpcs, uint32_t bank_sig,
-                                   const std::vector<uint8_t> & tpcs, uint32_t sig) {
+// h1463 P7: the TPC destination set as a bitmask (bit t = TPC index t). 64 bits so the
+// container does not need revisiting for a 64-TPC part; the fan-out itself is still
+// Gaudi2-sized (gaudi_mme_fanout_max_tpc = 24) and the monitor builder keeps walking the
+// ordered list on the record.
+inline uint64_t gaudi_mme_tpc_mask(const std::vector<uint8_t> & tpcs) {
+    uint64_t m = 0;
+    for (uint8_t t : tpcs) {
+        if (t < 64u) {
+            m |= (uint64_t) 1 << t;
+        }
+    }
+    return m;
+}
+
+// The bank a record reuses is the one armed for the same destination SET and monitor
+// topology. Set equality: the armed bank is reused when the list is reordered.
+inline bool gaudi_mme_bank_matches(bool armed, uint64_t bank_tpcs, uint32_t bank_sig, uint64_t tpcs, uint32_t sig) {
     return armed && bank_tpcs == tpcs && bank_sig == sig;
 }
 constexpr uint32_t gaudi_mme_fanout_mon_base(uint32_t g) { return 1312u + 4u * g; }

@@ -3503,12 +3503,13 @@ TEST(GaudiMmeFanout, SharedCastMonitorLayout) {
 }
 
 // h1419 fix: a grouped pass's cached monitor bank matches only when the armed
-// state, the TPC destination list and the monitor topology signature agree.
+// state, the TPC destination set and the monitor topology signature agree.
 // The hoisted shared-cast record (no chain monitor +3) must not serve a later
-// cast-chain record on the same TPC list.
+// cast-chain record on the same TPC set.
+// h1463 P7: the destination set is a 64-bit mask (bit t = TPC index t).
 TEST(GaudiMmeFanout, MonitorBankTopologyMatch) {
     using namespace ggml::gaudi;
-    const std::vector<uint8_t> tpcs = { 5 };
+    const uint64_t tpcs = gaudi_mme_tpc_mask({ 5 });
     const uint32_t shared = gaudi_mme_mon_sig(GAUDI_MME_REQ_CAST_MONITORS | GAUDI_MME_REQ_MME_MONITOR |
                                               GAUDI_MME_REQ_RESETS | GAUDI_MME_REQ_REARM |
                                               GAUDI_MME_REQ_TPC_FANOUT | GAUDI_MME_REQ_CAST_SHARED);
@@ -3521,11 +3522,14 @@ TEST(GaudiMmeFanout, MonitorBankTopologyMatch) {
                                         GAUDI_MME_REQ_TPC_FANOUT | GAUDI_MME_REQ_CAST_SHARED));
     // Topology mismatch: a shared-cast bank cannot serve a cast-chain record.
     EXPECT_FALSE(gaudi_mme_bank_matches(true, tpcs, shared, tpcs, chain));
-    // TPC mismatch: same topology, a different destination list / count.
-    EXPECT_FALSE(gaudi_mme_bank_matches(true, tpcs, shared, { 4 }, shared));
-    EXPECT_FALSE(gaudi_mme_bank_matches(true, tpcs, shared, {}, shared));
+    // TPC mismatch: same topology, a different destination set.
+    EXPECT_FALSE(gaudi_mme_bank_matches(true, tpcs, shared, gaudi_mme_tpc_mask({ 4 }), shared));
+    EXPECT_FALSE(gaudi_mme_bank_matches(true, tpcs, shared, gaudi_mme_tpc_mask({}), shared));
     // An unarmed bank never matches.
     EXPECT_FALSE(gaudi_mme_bank_matches(false, tpcs, shared, tpcs, shared));
+    // The mask is a set: a reordered list is the same destination set.
+    EXPECT_EQ(gaudi_mme_tpc_mask({ 5, 7, 23 }), gaudi_mme_tpc_mask({ 23, 5, 7 }));
+    EXPECT_EQ((uint64_t) 1 << 23, gaudi_mme_tpc_mask({ 23 }));
 }
 
 TEST(GaudiScalPass, GroupedSharedCastProgram) {
