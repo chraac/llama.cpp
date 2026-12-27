@@ -4016,14 +4016,14 @@ class hlthunk_launcher final : public launcher {
     // card-proven with `gaudi-bringup s11_order`.
     static constexpr uint32_t kMoeBatchMaxRecords = 12u;
     struct mme_bank_state {
-        bool     armed   = false;
-        uint32_t mon_sig = 0;
-        uint64_t tpcs    = 0;  // h1463 P7: destination set, bit t = TPC index t
+        bool                 armed   = false;
+        uint32_t             mon_sig = 0;
+        gaudi_mme_tpc_list   tpcs;  // h1463 P7: fixed ordered destination list
     };
     struct mme_bank_update {
-        uint32_t key;
-        uint32_t mon_sig;
-        uint64_t tpcs = 0;
+        uint32_t             key;
+        uint32_t             mon_sig;
+        gaudi_mme_tpc_list   tpcs;
     };
     std::unordered_map<uint32_t, mme_bank_state> mme_banks_;
     bool     moe_batch_          = false;
@@ -8609,7 +8609,8 @@ class hlthunk_launcher final : public launcher {
                 const bool fanout =
                     !cumulative && (pass_cache_mme_cur_[ri].mme_req & GAUDI_MME_REQ_TPC_FANOUT) != 0u;
                 if (grouped) {
-                    const uint64_t tpcs = fanout ? gaudi_mme_tpc_mask(pass_cache_mme_cur_[ri].fence_tpc) : 0ull;
+                    const gaudi_mme_tpc_list tpcs =
+                        fanout ? gaudi_mme_tpc_list_of(pass_cache_mme_cur_[ri].fence_tpc) : gaudi_mme_tpc_list{};
                     const uint32_t mon_sig = gaudi_mme_mon_sig(pass_cache_mme_cur_[ri].mme_req);
                     uint32_t slot  = 0;
                     bool     found = false;

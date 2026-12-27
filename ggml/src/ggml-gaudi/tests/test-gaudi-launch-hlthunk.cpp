@@ -3503,13 +3503,15 @@ TEST(GaudiMmeFanout, SharedCastMonitorLayout) {
 }
 
 // h1419 fix: a grouped pass's cached monitor bank matches only when the armed
-// state, the TPC destination set and the monitor topology signature agree.
+// state, the TPC destination list and the monitor topology signature agree.
 // The hoisted shared-cast record (no chain monitor +3) must not serve a later
-// cast-chain record on the same TPC set.
-// h1463 P7: the destination set is a 64-bit mask (bit t = TPC index t).
+// cast-chain record on the same TPC list.
+// h1463 P7: the destination list is a fixed ordered array; a reordered list
+// with the same TPCs is a different bank, because the monitors are configured
+// in list order.
 TEST(GaudiMmeFanout, MonitorBankTopologyMatch) {
     using namespace ggml::gaudi;
-    const uint64_t tpcs = gaudi_mme_tpc_mask({ 5 });
+    const gaudi_mme_tpc_list tpcs = gaudi_mme_tpc_list_of({ 5 });
     const uint32_t shared = gaudi_mme_mon_sig(GAUDI_MME_REQ_CAST_MONITORS | GAUDI_MME_REQ_MME_MONITOR |
                                               GAUDI_MME_REQ_RESETS | GAUDI_MME_REQ_REARM |
                                               GAUDI_MME_REQ_TPC_FANOUT | GAUDI_MME_REQ_CAST_SHARED);
@@ -3522,14 +3524,21 @@ TEST(GaudiMmeFanout, MonitorBankTopologyMatch) {
                                         GAUDI_MME_REQ_TPC_FANOUT | GAUDI_MME_REQ_CAST_SHARED));
     // Topology mismatch: a shared-cast bank cannot serve a cast-chain record.
     EXPECT_FALSE(gaudi_mme_bank_matches(true, tpcs, shared, tpcs, chain));
-    // TPC mismatch: same topology, a different destination set.
-    EXPECT_FALSE(gaudi_mme_bank_matches(true, tpcs, shared, gaudi_mme_tpc_mask({ 4 }), shared));
-    EXPECT_FALSE(gaudi_mme_bank_matches(true, tpcs, shared, gaudi_mme_tpc_mask({}), shared));
+    // TPC mismatch: same topology, a different destination list / count.
+    EXPECT_FALSE(gaudi_mme_bank_matches(true, tpcs, shared, gaudi_mme_tpc_list_of({ 4 }), shared));
+    EXPECT_FALSE(gaudi_mme_bank_matches(true, tpcs, shared, gaudi_mme_tpc_list{}, shared));
     // An unarmed bank never matches.
     EXPECT_FALSE(gaudi_mme_bank_matches(false, tpcs, shared, tpcs, shared));
-    // The mask is a set: a reordered list is the same destination set.
-    EXPECT_EQ(gaudi_mme_tpc_mask({ 5, 7, 23 }), gaudi_mme_tpc_mask({ 23, 5, 7 }));
-    EXPECT_EQ((uint64_t) 1 << 23, gaudi_mme_tpc_mask({ 23 }));
+    // Order matters: the same TPCs in a different order are a different bank.
+    EXPECT_TRUE(gaudi_mme_bank_matches(true, gaudi_mme_tpc_list_of({ 5, 7, 23 }), shared,
+                                       gaudi_mme_tpc_list_of({ 5, 7, 23 }), shared));
+    EXPECT_FALSE(gaudi_mme_bank_matches(true, gaudi_mme_tpc_list_of({ 5, 7, 23 }), shared,
+                                        gaudi_mme_tpc_list_of({ 23, 5, 7 }), shared));
+    // The fixed list keeps the order and the highest index.
+    const gaudi_mme_tpc_list l = gaudi_mme_tpc_list_of({ 23, 5 });
+    EXPECT_EQ(2, l.n);
+    EXPECT_EQ(23, l.tpcs[0]);
+    EXPECT_EQ(5, l.tpcs[1]);
 }
 
 TEST(GaudiScalPass, GroupedSharedCastProgram) {

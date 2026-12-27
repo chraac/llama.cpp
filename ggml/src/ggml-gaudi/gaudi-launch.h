@@ -29,6 +29,7 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -932,29 +933,37 @@ constexpr uint32_t gaudi_mme_mon_sig(uint32_t mme_req) {
     return mme_req & GAUDI_MME_REQ_MONITOR_TOPOLOGY_MASK;
 }
 
-// h1463 P7: the TPC destination set as a bitmask (bit t = TPC index t). 64 bits so the
-// container does not need revisiting for a 64-TPC part; the fan-out itself is still
-// Gaudi2-sized (gaudi_mme_fanout_max_tpc = 24) and the monitor builder keeps walking the
-// ordered list on the record.
-inline uint64_t gaudi_mme_tpc_mask(const std::vector<uint8_t> & tpcs) {
-    uint64_t m = 0;
-    for (uint8_t t : tpcs) {
-        if (t < 64u) {
-            m |= (uint64_t) 1 << t;
-        }
-    }
-    return m;
-}
-
-// The bank a record reuses is the one armed for the same destination SET and monitor
-// topology. Set equality: the armed bank is reused when the list is reordered.
-inline bool gaudi_mme_bank_matches(bool armed, uint64_t bank_tpcs, uint32_t bank_sig, uint64_t tpcs, uint32_t sig) {
-    return armed && bank_tpcs == tpcs && bank_sig == sig;
-}
 constexpr uint32_t gaudi_mme_fanout_mon_base(uint32_t g) { return 1312u + 4u * g; }
 constexpr uint32_t gaudi_mme_fanout_max_tpc    = 24u;  // enabled TPC indices 0..23
 constexpr uint32_t gaudi_mme_fanout_group      = 4u;   // max writes per monitor (wr_num 2 bits)
 constexpr uint32_t gaudi_mme_fanout_max_groups = gaudi_mme_fanout_max_tpc / gaudi_mme_fanout_group;  // 6
+
+// h1463 P7: the TPC destination list a monitor bank was armed for, in the order the
+// monitor builder walks it (bank id base + d <-> destination d). Fixed size: the record
+// validation refuses more than gaudi_mme_fanout_max_tpc destinations. The compare is the
+// ordered one the vector form gave: a reordered list is a different bank.
+struct gaudi_mme_tpc_list {
+    std::array<uint8_t, gaudi_mme_fanout_max_tpc> tpcs{};
+    uint8_t                                      n = 0;
+};
+
+inline gaudi_mme_tpc_list gaudi_mme_tpc_list_of(const std::vector<uint8_t> & tpcs) {
+    gaudi_mme_tpc_list l;
+    for (uint8_t t : tpcs) {
+        if (l.n < gaudi_mme_fanout_max_tpc) {
+            l.tpcs[l.n++] = t;
+        }
+    }
+    return l;
+}
+
+// The bank a record reuses is the one armed for the same destination list, in the same
+// order, and the same monitor topology.
+inline bool gaudi_mme_bank_matches(bool armed, const gaudi_mme_tpc_list & bank_tpcs, uint32_t bank_sig,
+                                   const gaudi_mme_tpc_list & tpcs, uint32_t sig) {
+    return armed && bank_tpcs.n == tpcs.n && bank_sig == sig &&
+           std::memcmp(bank_tpcs.tpcs.data(), tpcs.tpcs.data(), tpcs.n) == 0;
+}
 // CP_FENCE3_RDATA[4] of TPC tpc_index's QMAN: the register a TPC descriptor's
 // packet_fence{id 3} compares and the monitor payload writes. TPC0 is
 // 0x1000007ffc00a2dc (the shipped single-part widen's payload); each dcore is
