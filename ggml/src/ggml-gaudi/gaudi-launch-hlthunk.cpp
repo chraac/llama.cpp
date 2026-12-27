@@ -1708,7 +1708,7 @@ class hlthunk_launcher final : public launcher {
                         pq_all.clear();
                         bool                 cross  = false;
                         // one probe for the whole partition (was two per dep)
-                        std::set<uint32_t> * waited = nullptr;
+                        std::unordered_set<uint32_t> * waited = nullptr;
                         {
                             const auto itw = batch_waited_.find(qid);
                             if (itw != batch_waited_.end()) {
@@ -4534,7 +4534,9 @@ class hlthunk_launcher final : public launcher {
     std::vector<batch_writer>                        batch_writers_;
     // deps each queue has already waited on this pass (see the wait emission
     // in launch(): a satisfied word stays satisfied until the ring re-zero)
-    std::unordered_map<uint32_t, std::set<uint32_t>> batch_waited_;
+    // h1463 P12: the inner container is membership-only (count / insert, no
+    // ordered iteration), so it is an unordered_set.
+    std::unordered_map<uint32_t, std::unordered_set<uint32_t>> batch_waited_;
 
     static uint64_t view_bytes(const gaudi_tensor_view & v) {
         // h1394: explicit strides bound the real extent (the dense product of
