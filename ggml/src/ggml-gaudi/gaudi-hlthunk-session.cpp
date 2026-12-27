@@ -1583,7 +1583,7 @@ scal_stream * hlthunk_session::stream(bool create, std::string * err) {
         }
         return nullptr;
     }
-    std::unique_ptr<scal_stream> owned = scal_stream::create(fd_, &debug_, err);
+    std::unique_ptr<scal_stream> owned = scal_stream::create(fd_, &debug_, err, this);
     if (!owned) {
         return nullptr;
     }

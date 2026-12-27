@@ -72,6 +72,10 @@ namespace {
 
 using namespace ggml::gaudi;
 
+// h1464 A2: build_program claims prefetched engines into a caller-owned
+// tpc_prefetch_pass. The direct-build launch-form tests share this test set.
+tpc::tpc_prefetch_pass g_test_prefetch_pass;
+
 std::string stub_module_path() {
     if (const char * p = getenv("GGML_GAUDI_STUB_SO")) {
         return p;
@@ -510,7 +514,7 @@ static std::vector<uint8_t> launch_form_build(uint64_t kernel_va,
     cb::builder b;
     const tpc::desc d = launch_form_test_desc();
     tpc::build_program(b, d, kernel_va, nullptr, /*pulses*/ 0, /*exec_eng_barrier*/ true,
-                       tpc::tpc_cmd_from_knob, role, engine);
+                       tpc::tpc_cmd_from_knob, role, engine, &g_test_prefetch_pass);
     return b.bytes();
 }
 
@@ -523,7 +527,7 @@ static tpc::program_layout launch_form_build_lay(uint64_t kernel_va,
     const tpc::desc d = launch_form_test_desc();
     tpc::program_layout lay = tpc::build_program(b, d, kernel_va, nullptr, /*pulses*/ 0,
                                                  /*exec_eng_barrier*/ true, tpc::tpc_cmd_from_knob, role,
-                                                 engine);
+                                                 engine, &g_test_prefetch_pass);
     return lay;
 }
 
@@ -606,6 +610,7 @@ TEST(LaunchForm, ScalPassDefaultIsVendorInitAndDefaultRestoresOurs) {
     // bytes equal the explicit vendor form; a later program on the same engine
     // drops the prefix, which is what tells the two defaults apart.
     tpc::tpc_launch_form_reset_for_test();
+    g_test_prefetch_pass.clear();
     env_writer::unsetenv("GGML_GAUDI_TPC_LAUNCH_FORM");
     tpc::tpc_arm_scal_pass_default(true);
     const tpc::tpc_launch_form_state lf_armed = tpc::tpc_launch_form();
@@ -619,7 +624,7 @@ TEST(LaunchForm, ScalPassDefaultIsVendorInitAndDefaultRestoresOurs) {
     EXPECT_NE(armed_second, vendor_bytes) << "a later program on that engine must not";
     EXPECT_EQ(armed_second.size(), launch_form_todays_bytes(kernel_va).size())
         << "a later program is the unprefixed body";
-    tpc::tpc_prefetch_pass_reset_for_test();
+    g_test_prefetch_pass.clear();
 
     // (d) an unknown value still refuses: ok == false and no bytes are emitted.
     tpc::tpc_launch_form_reset_for_test();
@@ -780,12 +785,13 @@ TEST(LaunchForm, VendorInitPrefetchesOncePerEnginePerPass) {
     ASSERT_EQ(no_prefix.size(), launch_form_todays_bytes(kernel_va).size());
 
     // vendor_init on a fresh set.
-    tpc::tpc_launch_form_reset_for_test();  // also clears the per-engine set
+    tpc::tpc_launch_form_reset_for_test();
+    g_test_prefetch_pass.clear();
     env_writer::setenv("GGML_GAUDI_TPC_LAUNCH_FORM", "vendor_init", 1);
     ASSERT_TRUE(tpc::tpc_launch_form().ok);
     EXPECT_EQ(tpc::tpc_launch_form().form, 5u);
     EXPECT_TRUE(tpc::tpc_launch_form_is_vendor_init());
-    EXPECT_EQ(tpc::tpc_prefetch_pass_slot().size(), 0u);
+    EXPECT_EQ(g_test_prefetch_pass.size(), 0u);
 
     // first program on e0: full masked prefix.
     const std::vector<uint8_t> e0_first = launch_form_build(kernel_va, tpc::program_role::op, e0);
@@ -811,7 +817,7 @@ TEST(LaunchForm, VendorInitPrefetchesOncePerEnginePerPass) {
     EXPECT_EQ(launch_form_build(kernel_va, tpc::program_role::sync, e1), no_prefix);
 
     // the per-pass reset makes every engine first again.
-    tpc::tpc_prefetch_pass_reset_for_test();
+    g_test_prefetch_pass.clear();
     EXPECT_EQ(launch_form_build(kernel_va, tpc::program_role::op, e0), vendor_first);
     EXPECT_EQ(launch_form_build(kernel_va, tpc::program_role::sync, e1), vendor_first);
 
@@ -829,6 +835,7 @@ TEST(LaunchForm, VendorInitMasksTheIcacheBase) {
     ASSERT_NE(masked_lo, unmasked_lo) << "the pin VA must not be 0x2000-aligned";
 
     tpc::tpc_launch_form_reset_for_test();
+    g_test_prefetch_pass.clear();
     env_writer::setenv("GGML_GAUDI_TPC_LAUNCH_FORM", "vendor_init", 1);
     ASSERT_TRUE(tpc::tpc_launch_form().ok);
     const std::vector<uint8_t> bytes = launch_form_build(kernel_va, tpc::program_role::op, 3u);
@@ -862,6 +869,7 @@ TEST(LaunchForm, ProgramLayoutReportsThePrefix) {
     EXPECT_TRUE(launch_form_build_lay(kernel_va).prefixed);
     // an engine-less vendor_init build keeps the legacy per-program prefix.
     tpc::tpc_launch_form_reset_for_test();
+    g_test_prefetch_pass.clear();
     env_writer::setenv("GGML_GAUDI_TPC_LAUNCH_FORM", "vendor_init", 1);
     EXPECT_TRUE(launch_form_build_lay(kernel_va).prefixed)
         << "an engine-less caller must keep the safe over-prefetch";
@@ -3541,6 +3549,22 @@ TEST(GaudiMmeFanout, MonitorBankTopologyMatch) {
     EXPECT_EQ(5, l.tpcs[1]);
 }
 
+// h1464 H2: the grouped MME monitor bank formula 1344 + key * 28 must stay
+// inside the per-dcore 2048-id monitor space for the 12-record cap. 12 records
+// use keys 0..23 (highest id 2015); a 13th record reaches key 25 (base 2044,
+// highest id 2071 > 2047) and overflows.
+TEST(GaudiMmeFanout, GroupedMonitorBankIdsStayInsideThePerDcoreSpace) {
+    using namespace ggml::gaudi;
+    EXPECT_EQ(GAUDI_MME_MONITORS_PER_DCORE, 2048u);
+    EXPECT_EQ(gaudi_mme_grouped_mon_base(0u), 1344u);
+    EXPECT_EQ(gaudi_mme_grouped_mon_base(23u), 1988u);
+    EXPECT_EQ(gaudi_mme_grouped_max_mon_id(12u), 2015u);
+    EXPECT_LT(gaudi_mme_grouped_max_mon_id(12u), GAUDI_MME_MONITORS_PER_DCORE);
+    EXPECT_EQ(gaudi_mme_grouped_mon_base(25u), 2044u);
+    EXPECT_GE(gaudi_mme_grouped_max_mon_id(13u), GAUDI_MME_MONITORS_PER_DCORE)
+        << "a 13th grouped record reaches key 25 and overflows the monitor id space";
+}
+
 TEST(GaudiScalPass, GroupedSharedCastProgram) {
     using namespace ggml::gaudi;
     // Same two-record chunk geometry as GroupedMultiProgramMmePass; every
@@ -3942,7 +3966,7 @@ TEST_F(HlthunkLauncherTest, GaudiBuildCacheVendorInitPrefixAlternatesAndIsKeyed)
         EXPECT_NE(P, U);
         EXPECT_EQ(u2, U) << "the second plain launch must hit the plain template";
 
-        tpc::tpc_prefetch_pass_reset_for_test();  // a fresh pass: every engine is unseen again
+        l->reset_prefetch_pass_for_test();  // a fresh pass: every engine is unseen again
         ASSERT_EQ(l->launch(d), 0);  // seq 3: prefixed again -> must HIT the stored prefixed bytes
         std::vector<uint8_t> p3;
         ASSERT_TRUE(bc_read_cb(dump.dir, 3, p3));
@@ -3964,7 +3988,7 @@ TEST_F(HlthunkLauncherTest, GaudiBuildCacheVendorInitPrefixAlternatesAndIsKeyed)
         // Cache off on the SAME launcher: the fresh prefixed and plain builds
         // must match the cache-on bytes.
         l->set_build_cache_for_test(false, 16384);
-        tpc::tpc_prefetch_pass_reset_for_test();
+        l->reset_prefetch_pass_for_test();
         ASSERT_EQ(l->launch(d), 0);  // seq 5: cache off, fresh prefixed
         ASSERT_EQ(l->launch(d), 0);  // seq 6: cache off, fresh plain
         std::vector<uint8_t> p_off, u_off;
@@ -4263,6 +4287,54 @@ TEST_F(HlthunkLauncherTest, GaudiBuildCacheCapacityBoundClearsAndLookupsStayCorr
     EXPECT_EQ(cb[7], cb[0]) << "and then hits its rebuilt record";
     EXPECT_NE(cb[0], cb[1]) << "non-vacuity: distinct descriptors differ";
     bc_restore_env();
+}
+
+// h1464 A9: an entry stored by the launcher carries the insert-time
+// arena/word verdicts so an L10 hit skips the per-chunk and per-word rescans;
+// hand-built entries keep the live fallback, and resident-token validation
+// skips the structural re-check.
+TEST(GaudiPassTable, StoredEntryVerdictsSkipPerHitRescans) {
+    prepared_pass_table table;
+    constexpr uint64_t  key  = 0x55;
+    constexpr uint64_t  sram = 0x90000000ull;
+    prepared_pass_table::entry e;
+    e.gen        = 1;
+    e.base       = sram;
+    e.gen_repack = 0;
+    e.words      = { 1, 2 };
+    prepared_pass_table::pass p;
+    p.ops = 1;
+    p.chunks.push_back({ sram + 0x40u, 24u, 20u });
+    e.passes.push_back(std::move(p));
+    e.arena_checked = true;
+    e.arena_live    = true;
+    e.words_checked = true;
+    e.words_pure    = true;
+    ASSERT_EQ(table.insert(key, std::move(e), /*repack_moved=*/false, /*multi_on=*/true), -1);
+
+    // The stored verdict is used: a narrower live window still hits.
+    const prepared_pass_table::entry * hit = table.find(key, { 1, 2 }, 1, sram, 0, sram, /*arena_used=*/0x10u);
+    ASSERT_NE(hit, nullptr);
+    EXPECT_TRUE(hit->arena_checked);
+    EXPECT_TRUE(hit->arena_live);
+    EXPECT_TRUE(hit->words_checked);
+    EXPECT_TRUE(hit->words_pure);
+
+    // A stored dead verdict never hits even inside a wider window.
+    prepared_pass_table::entry dead = *hit;
+    dead.words                      = { 3, 4 };
+    dead.arena_live                 = false;
+    ASSERT_EQ(table.insert(key, std::move(dead), /*repack_moved=*/false, /*multi_on=*/true), -1);
+    EXPECT_EQ(table.find(key, { 3, 4 }, 1, sram, 0, sram, /*arena_used=*/0x1000u), nullptr);
+
+    // Token-only refusal skips the structural re-check (the entry was
+    // validated at store); the full refusal still catches the structural fault.
+    prepared_pass_table::pass bad;
+    bad.mmes.resize(1);
+    bad.mmes[0].present = false;
+    auto validate = [](uint64_t, uint64_t, uint32_t, uint64_t) { return false; };
+    EXPECT_EQ(prepared_mme_resident_tokens_refusal(bad, validate), nullptr);
+    EXPECT_NE(prepared_mme_resident_refusal(bad, validate), nullptr);
 }
 
 } // namespace

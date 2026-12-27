@@ -790,6 +790,9 @@ class launcher {
     // lets the host test alternate the prefix state launch by launch on the
     // real launcher path. Production never sets it (batch_ only).
     virtual void set_per_engine_prefix_for_test(bool on) { (void) on; }
+    // h1464 A2 TEST ONLY: clear the launcher-owned per-pass prefetched-engine
+    // set so a test can start a new pass on the same launcher.
+    virtual void reset_prefetch_pass_for_test() {}
 
   private:
     struct scratch_track {
@@ -937,6 +940,22 @@ constexpr uint32_t gaudi_mme_fanout_mon_base(uint32_t g) { return 1312u + 4u * g
 constexpr uint32_t gaudi_mme_fanout_max_tpc    = 24u;  // enabled TPC indices 0..23
 constexpr uint32_t gaudi_mme_fanout_group      = 4u;   // max writes per monitor (wr_num 2 bits)
 constexpr uint32_t gaudi_mme_fanout_max_groups = gaudi_mme_fanout_max_tpc / gaudi_mme_fanout_group;  // 6
+
+// h1410/h1464 H2: a grouped multi-program pass gives each record two 28-id
+// monitor banks (key = ri * 2 + slot) starting at 1344. The per-dcore monitor
+// id space holds 2048 ids (sm_objs::MONITORS_PER_SM); 12 records use keys
+// 0..23 (highest id 2015), and a 13th record reaches key 25 (id 2071 > 2047).
+constexpr uint32_t GAUDI_MME_MONITORS_PER_DCORE    = 2048u;
+constexpr uint32_t GAUDI_MME_GROUPED_MON_BANK_BASE = 1344u;
+constexpr uint32_t GAUDI_MME_GROUPED_MON_BANK_IDS  = 28u;
+constexpr uint32_t gaudi_mme_grouped_mon_base(uint32_t key) {
+    return GAUDI_MME_GROUPED_MON_BANK_BASE + key * GAUDI_MME_GROUPED_MON_BANK_IDS;
+}
+constexpr uint32_t gaudi_mme_grouped_max_mon_id(uint32_t records) {
+    return records == 0u ? 0u :
+                              gaudi_mme_grouped_mon_base((records - 1u) * 2u + 1u) +
+                                  (GAUDI_MME_GROUPED_MON_BANK_IDS - 1u);
+}
 
 // h1463 P7: the TPC destination list a monitor bank was armed for, in the order the
 // monitor builder walks it (bank id base + d <-> destination d). Fixed size: the record

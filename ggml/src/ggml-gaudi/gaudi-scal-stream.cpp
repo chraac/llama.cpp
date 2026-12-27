@@ -128,9 +128,12 @@ scal_stream * scal_stream::acquire(int fd, std::string * err) {
     return gaudi_session_for_fd(fd).stream(true, err);
 }
 
-std::unique_ptr<scal_stream> scal_stream::create(int fd, sched_arc_debug * dbg, std::string * err) {
+std::unique_ptr<scal_stream> scal_stream::create(int fd, sched_arc_debug * dbg, std::string * err,
+                                                 hlthunk_session * owner) {
     std::unique_ptr<scal_stream> stream(new scal_stream(fd, nullptr, 0));
-    stream->dbg_ = dbg;
+    stream->dbg_        = dbg;
+    stream->session_    = owner;
+    stream->pass_trace_ = scal_pass_knobs::instance().trace();
     if (!stream->init(err)) {
         return nullptr;
     }
@@ -1168,7 +1171,8 @@ bool scal_stream::submit_vendor_program(const void * program, uint32_t program_b
     }
     // The scal handle is borrowed from the per-fd operand shim (scal_init runs
     // under GGML_GAUDI_SCAL_OPERANDS). Refuse by name, never fall back.
-    hlthunk_session * sess = gaudi_session_peek(fd_);
+    // h1464 A6: the owning session pointer avoids a session-cache lookup here.
+    hlthunk_session * sess = session_ != nullptr ? session_ : gaudi_session_peek(fd_);
     scal_operands *   ops  = sess != nullptr ? sess->scal() : nullptr;
     void *            sh   = ops != nullptr ? ops->scal_handle() : nullptr;
     if (sh == nullptr) {
@@ -1274,7 +1278,7 @@ bool scal_stream::submit_vendor_program(const void * program, uint32_t program_b
     // line per submitted program (120,422 lines in one perf log). It now shares
     // the pass's trace flag (GGML_GAUDI_SCAL_PASS_TRACE, h1322 lever A): OFF by
     // default, one cached read, and the arguments are not evaluated when off.
-    if (scal_pass_knobs::instance().trace()) {
+    if (pass_trace_) {
         GGML_LOG_DEBUG("ggml-gaudi: scal-stream: vendor compute0 submitted %u B at pi %llu\n", program_bytes,
                        (unsigned long long) v.off);
     }

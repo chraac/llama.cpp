@@ -167,7 +167,20 @@ class prepared_pass_table {
         std::vector<uint64_t> words;           // exact node-list record (whole graph)
         std::vector<pass>     passes;          // the graph, in submission order
         std::vector<fill>     fills;           // the graph's host fills, by pass
+        // h1464 A9: verdicts computed once at insert (the arena is append-only
+        // between resets and a reset clears the table; mail_pos/publish_witness
+        // are fixed under pass_cache_on). Unchecked entries (host tests that
+        // build one by hand) keep the live per-hit checks.
+        bool                  arena_checked = false;
+        bool                  arena_live    = false;
+        bool                  words_checked = false;
+        bool                  words_pure    = false;
     };
+
+    // h1464 A9: the liveness verdict a launcher stores on an entry at insert.
+    static bool entry_live_in_arena(const entry & e, uint64_t sram_va, size_t arena_used) {
+        return live_in_arena(e, sram_va, arena_used);
+    }
 
     // The replay question, in the order that makes the key a candidate and the
     // record the verdict: arena window -> repack generation -> words -> every
@@ -197,7 +210,7 @@ class prepared_pass_table {
             if (e.words != words) {
                 continue;  // the key is a candidate; the record is the verdict
             }
-            if (!live_in_arena(e, sram_va, arena_used)) {
+            if (e.arena_checked ? !e.arena_live : !live_in_arena(e, sram_va, arena_used)) {
                 continue;
             }
             return &e;
@@ -526,11 +539,12 @@ inline bool prepared_mme_valid(const prepared_pass_table::pass & p) {
 // own offset agrees), and the digest matches. Token 0 records are untouched.
 // Pure and device-free: the launcher supplies the table's validator and the
 // host tests supply a fake.
+// h1464 A9: the token half of prepared_mme_resident_refusal, without the
+// structural re-check. On an L10 hit the entry was validated at store, so only
+// the resident tokens (which can be evicted/stale) need re-validation.
 template <typename Validate>
-inline const char * prepared_mme_resident_refusal(const prepared_pass_table::pass & p, Validate && validate) {
-    if (const char * why = prepared_mme_refusal(p)) {
-        return why;
-    }
+inline const char * prepared_mme_resident_tokens_refusal(const prepared_pass_table::pass & p,
+                                                         Validate && validate) {
     for (const prepared_pass_table::mme_record & m : p.mmes) {
         if (m.resident_token == 0) {
             continue;
@@ -540,6 +554,14 @@ inline const char * prepared_mme_resident_refusal(const prepared_pass_table::pas
         }
     }
     return nullptr;
+}
+
+template <typename Validate>
+inline const char * prepared_mme_resident_refusal(const prepared_pass_table::pass & p, Validate && validate) {
+    if (const char * why = prepared_mme_refusal(p)) {
+        return why;
+    }
+    return prepared_mme_resident_tokens_refusal(p, validate);
 }
 
 // h1391: the L10 store rule for an MME-bearing pass. Beyond each record's own

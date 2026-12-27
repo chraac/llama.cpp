@@ -473,11 +473,14 @@ class hlthunk_launcher final : public launcher {
         if (scal_pass_on_ && session_->scal() != nullptr) {
             tpc::tpc_arm_scal_pass_default(true);
         }
-        // h1326 Item 1: resolve the launch form ONCE here, after the default is
-        // armed (the first tpc_launch_form() call prints the engagement line).
-        // Only vendor_init (5) adds the per-engine prefetch tracking; the value
-        // is read again nowhere on the build path.
-        launch_form_ = tpc::tpc_launch_form().form;
+        // h1326 Item 1 / h1464 P11: resolve the launch form and the op tpc_cmd
+        // state ONCE here, after the default is armed (the first
+        // tpc_launch_form() call prints the engagement line). The build path
+        // passes both resolved states into op_program_prefetch / build_program
+        // and the cache-key variant instead of re-reading the process slots.
+        tpc_launch_form_state_ = tpc::tpc_launch_form();
+        tpc_cmd_op_state_      = tpc::tpc_cmd_op_state();
+        launch_form_           = tpc_launch_form_state_.form;
         // R2/R9/R10: the scal pass's launch-queue depth, read ONCE here (the
         // scal-pass knob class's constructor). `1` is today's behaviour; `2`
         // submits pass N before retiring N-1 on the scal route. The queue only
@@ -718,6 +721,18 @@ class hlthunk_launcher final : public launcher {
         if (const char * v = ggml::gaudi::knob_getenv("GGML_GAUDI_CROSS_GRAPH"); v != nullptr && v[0] != '\0') {
             cross_graph_ = strcmp(v, "0") != 0;
         }
+        // h1464 A8: session-knob booleans read once here (no function-local
+        // static access per partition); need_pq_ depends on the order flags
+        // resolved above.
+        {
+            const session_knobs & sk = session_knobs::instance();
+            l9_off_                  = sk.l9_off();
+            order_wdump_             = sk.order_wdump();
+            require_luts_            = sk.require_luts();
+            need_pq_                 = l9_off_ || order_fence_ || order_drv_wait_ || order_wdump_;
+            pass_timing_             = scal_knobs_->timing();
+            pass_trace_              = scal_knobs_->trace();
+        }
         if (batch_) {
             GGML_LOG_INFO("ggml-gaudi: batch: flush_each %d op_delay %u cycles\n", (int) batch_flush_each_,
                           batch_op_delay_);
@@ -775,7 +790,7 @@ class hlthunk_launcher final : public launcher {
                     pc_first_npass_, pc_first_nchunks_, pc_first_words_, pc_first_fills_,
                     (unsigned long long) pc_first_pass_no_);
         }
-        if (timing::enabled() && (pass_cache_stores_ != 0 || pass_cache_hits_ != 0)) {
+        if (timing_on_ && (pass_cache_stores_ != 0 || pass_cache_hits_ != 0)) {
             fprintf(stderr,
                     "[gaudi-pass-cache] %llu graph(s) stored, %llu hits, %llu misses,"
                     " %zu keys\n",
@@ -792,8 +807,8 @@ class hlthunk_launcher final : public launcher {
                     (unsigned long long) closer_early_passes_, (unsigned long long) closer_early_fallbacks_,
                     (unsigned long long) closer_tailfold_passes_, (unsigned long long) closer_tailfold_fallbacks_);
         }
-        timing::get().dump("hlthunk launcher");
-        if (timing::enabled()) {
+        timing_->dump("hlthunk launcher");
+        if (timing_on_) {
             fprintf(stderr, "[gaudi-timing] --- S20: %llu graphs deferred, host copies %llu, drains %llu ---\n",
                     (unsigned long long) defer_graphs_, (unsigned long long) drain_queries_,
                     (unsigned long long) drain_hits_);
@@ -984,6 +999,16 @@ class hlthunk_launcher final : public launcher {
 
     bool ready() const { return kernels_ != nullptr; }
 
+    // h1464 A11: one launch partition record; part_list_ is reused across
+    // launches so the partition scratch keeps its capacity.
+    struct partition {
+        uint32_t qid;
+        uint32_t tid_base;
+        uint32_t tid_size;
+        uint32_t so_addr;
+        uint32_t so_msg;  // S26: this partition's completion value
+    };
+
     int launch(const gaudi_launch_desc & d) override {
         if (!ready()) {
             return -1;
@@ -1125,7 +1150,7 @@ class hlthunk_launcher final : public launcher {
         // faults the device (tpc_hbw_rresp_err + PMMU page fault). ADD never
         // reaches a lookup, so it passed without this.
         const uint64_t * luts = kernels_->func_luts();
-        if (luts == nullptr && session_knobs::instance().require_luts()) {
+        if (luts == nullptr && require_luts_) {
             GGML_LOG_ERROR("ggml-gaudi: %s needs a TPC LUT payload (not found)\n", d.kernel_name);
             return -1;
         }
@@ -1310,7 +1335,7 @@ class hlthunk_launcher final : public launcher {
             // h1326 Item 1: a pass starts here, so the per-engine "already
             // prefetched" set is cleared before the first program is built.
             if (launch_form_ == 5) {
-                tpc::tpc_prefetch_pass_begin();
+                prefetch_pass_.clear();
             }
         }
         const uint32_t batch_op = batch_ ? batch_ops_++ : 0;
@@ -1485,8 +1510,12 @@ class hlthunk_launcher final : public launcher {
 
         std::vector<uint8_t>                fallback_stage;
         std::vector<hlthunk_session::cb_at> chunks;
+        if (!batch_) {
+            chunks.reserve(parts);  // h1464 A11: the batch route never pushes chunks
+        }
         uint32_t                            built = 0;  // partitions actually built
         std::vector<uint32_t>               cur_qids;   // this op's partition queues
+        cur_qids.reserve(parts);                        // h1464 A11: one allocation per op, not log2(parts)
         // h861: this op's partition SO slots, captured alongside cur_qids because
         // the local part_list goes out of scope when the build block closes (the
         // batch_word push below runs after it). Same index as cur_qids — both are
@@ -1557,14 +1586,13 @@ class hlthunk_launcher final : public launcher {
         // ring slots can never overlap whatever the packing achieves).
         uint32_t  stage_off   = 0;
         {
-            scoped_timing t(timing::get().build);
+            scoped_timing t(timing_->build, timing_on_);
             if (staging_ready_) {
                 stage_image = static_cast<uint8_t *>(stage_buf_.host);
             } else {
                 fallback_stage.assign((size_t) parts * 0x2000, 0);
                 stage_image = fallback_stage.data();
             }
-            chunks.reserve(parts);
 
             // Two passes, because a partition's program is not unique but the
             // work to emit it is: the descriptor, the kernel address and the
@@ -1574,15 +1602,9 @@ class hlthunk_launcher final : public launcher {
             // ~1.7 KiB of identical bytes 12-24 times (5.8 us/op under
             // GGML_GAUDI_LAUNCH_TIMING, h10 item 0), so the first pass resolves
             // what differs and the second builds ONE program and re-points it.
-            struct partition {
-                uint32_t qid;
-                uint32_t tid_base;
-                uint32_t tid_size;
-                uint32_t so_addr;
-                uint32_t so_msg;  // S26: this partition's completion value
-            };
-
-            std::vector<partition> part_list;
+            // h1464 A11: reuse the launcher's partition scratch vector.
+            std::vector<partition> & part_list = part_list_;
+            part_list.clear();
             part_list.reserve(parts);
             // h1337 Item 3 fix: is THIS launch the armed cast? Captured for the
             // per-partition so_msg patch below (the flag is cleared after the
@@ -1606,17 +1628,30 @@ class hlthunk_launcher final : public launcher {
             const bool merge_wait_ctx = merge_wait_ && (d.n_tok == 1 || moe_batch_) && batch_ &&
                                         wait_idx_kernel_ != nullptr && !order_fence_ && !order_drv_wait_ &&
                                         !order_nospin_ && !batch_sync_kernel_ && !batch_noorder_;
-            std::vector<std::vector<uint8_t>> wait_by_part;
-            std::vector<uint64_t>             wait_key_by_part;
+            // h1464 A3: reusable capture/merge scratch (capacity retained across
+            // launches; sized/cleared per launch).
+            std::vector<std::vector<uint8_t>> & wait_by_part        = wait_by_part_;
+            std::vector<uint64_t> &             wait_key_by_part   = wait_key_by_part_;
             // h1326 Item 1: whether each captured wait program was built with
             // the vendor prefix. The folded chunk's head is the wait program, so
             // its prefix layout is part of that chunk's list-cache identity.
-            std::vector<uint8_t>              wait_prefixed_by_part;
+            std::vector<uint8_t> &              wait_prefixed_by_part = wait_prefixed_by_part_;
             if (merge_wait_ctx) {
-                wait_by_part.resize(parts);
-                wait_key_by_part.resize(parts);
-                wait_prefixed_by_part.resize(parts);
+                if (wait_by_part.size() < parts) {
+                    wait_by_part.resize(parts);
+                }
+                if (wait_key_by_part.size() < parts) {
+                    wait_key_by_part.resize(parts);
+                }
+                if (wait_prefixed_by_part.size() < parts) {
+                    wait_prefixed_by_part.resize(parts);
+                }
             }
+            for (auto & w : wait_by_part) {
+                w.clear();
+            }
+            std::fill(wait_key_by_part.begin(), wait_key_by_part.end(), 0);
+            std::fill(wait_prefixed_by_part.begin(), wait_prefixed_by_part.end(), 0);
 
             for (uint32_t part = 0; part < parts; part++) {
                 // h1410: rotate the partition onto enabled TPC (tpc_offset +
@@ -1697,7 +1732,7 @@ class hlthunk_launcher final : public launcher {
                         // plan segment was 7.36 us/launch, 67 % of the build row
                         // (decode-optimizations.md 2.6.1). widx and carry are
                         // all the spin path needs.
-                        const bool need_pq           = l9_off() || order_fence_ || order_drv_wait_ || order_wdump_on();
+                        const bool need_pq           = need_pq_;
                         std::vector<uint32_t> & widx = dep_widx_;
                         std::vector<uint32_t> & pq   = dep_pq_;
                         std::vector<uint32_t> & pq_end = dep_pq_end_;
@@ -1769,7 +1804,7 @@ class hlthunk_launcher final : public launcher {
                         // *publish* a later chunk carries? Host-side data: print
                         // the W's position and each producer queue's last launch
                         // chunk, so the reading needs no card state.
-                        if (order_wdump_on()) {
+                        if (order_wdump_) {
                             fprintf(stderr, "[s26-w] W@%u cq%u n=%zu", (uint32_t) batch_chunks_.size(), qid, pq.size());
                             for (size_t k = 0; k < pq.size(); k++) {
                                 const auto lc = order_launch_chunk_.find(pq[k]);
@@ -2015,7 +2050,7 @@ class hlthunk_launcher final : public launcher {
                 bool       op_engine_first   = false;
                 if (per_engine_prefix) {
                     for (const partition & pp : part_list) {
-                        if (!tpc::tpc_prefetch_pass_slot().contains(pp.qid)) {
+                        if (!prefetch_pass_.contains(pp.qid)) {
                             op_engine       = pp.qid;  // build_program claims it -> prefix
                             op_engine_first = true;
                             break;
@@ -2025,7 +2060,11 @@ class hlthunk_launcher final : public launcher {
                         op_engine = part_list[0].qid;  // all seen -> no prefix
                     }
                 }
-                const uint8_t prefix_state = tpc::op_program_prefetch(per_engine_prefix, op_engine_first) ? 1u : 0u;
+                const uint8_t prefix_state =
+                    tpc::op_program_prefetch(tpc_cmd_op_state_, tpc_launch_form_state_, per_engine_prefix,
+                                             op_engine_first) ?
+                        1u :
+                        0u;
                 // h1337 Item 3: the widen head is packet_fence{id 3, target 1,
                 // dec 1} (the engine the MME monitors credit). h1412: the
                 // cast-chain head is packet_fence{id 2, target 1, dec 1} on the
@@ -2053,9 +2092,9 @@ class hlthunk_launcher final : public launcher {
                 const built_cb * hit = nullptr;
                 if (cache_on) {
                     key_rec.build(pd, key_nt);
-                    key_rec.set_variant(prefix_state, (uint8_t) tpc::tpc_launch_form().form,
-                                        (uint8_t) tpc::tpc_cmd_op(), head_n, head_id, head_dec, head_target, msg_long,
-                                        luts);
+                    key_rec.set_variant(prefix_state, (uint8_t) tpc_launch_form_state_.form,
+                                        (uint8_t) tpc_cmd_op_state_.value, head_n, head_id, head_dec, head_target,
+                                        msg_long, luts);
                     key           = key_rec.hash(kernel->device_addr, luts, msg_long);
                     const auto it = build_cache_.find(key);
                     if (it != build_cache_.end()) {
@@ -2117,7 +2156,8 @@ class hlthunk_launcher final : public launcher {
                     }
                     lay = tpc::build_program(prog, pd, kernel->device_addr, luts, /*pulses*/ 0,
                                              /*exec_eng_barrier*/ true, tpc::tpc_cmd_from_knob, tpc::program_role::op,
-                                             op_engine);
+                                             op_engine, &prefetch_pass_, &tpc_cmd_op_state_,
+                                             &tpc_launch_form_state_);
                     if (msg_long) {
                         // QMAN publish (the pre-2026-10-28 form): a msg_long packet
                         // after the execute. Kept for A/B only — a queue is FIFO for
@@ -2151,7 +2191,7 @@ class hlthunk_launcher final : public launcher {
                 // both here).
                 if (per_engine_prefix) {
                     for (const partition & p : part_list) {
-                        tpc::tpc_prefetch_pass_slot().mark(p.qid);
+                        prefetch_pass_.mark(p.qid);
                     }
                 }
                 h579_mark(ggml::gaudi::h579::l_pre_emit);
@@ -2323,7 +2363,8 @@ class hlthunk_launcher final : public launcher {
                         // in it was built with the prefix (the list-cache
                         // identity must carry the layout either way).
                         if (fold) {
-                            std::vector<uint8_t> merged(wait_cb->size() + cb_size);
+                            std::vector<uint8_t> & merged = merged_cb_;
+                            merged.resize(wait_cb->size() + cb_size);
                             memcpy(merged.data(), wait_cb->data(), wait_cb->size());
                             memcpy(merged.data() + wait_cb->size(), part_cb, cb_size);
                             const size_t merged_before = batch_chunks_.size();
@@ -2483,7 +2524,7 @@ class hlthunk_launcher final : public launcher {
 
         {
             GGML_GAUDI_PROF_SPAN(prof_stage, "stage", d.kernel_name, (long) stage_off, -1, -1);
-            scoped_timing t(timing::get().stage);
+            scoped_timing t(timing_->stage, timing_on_);
             const size_t  stage_bytes = stage_off;  // packed extent, see stage_off above
             const bool    staged      = staging_ready_ ? session_->staging_upload(stage_buf_, sram_base, stage_bytes) :
                                                          session_->copy_h2d_direct(sram_base, stage_image, stage_bytes);
@@ -2498,7 +2539,7 @@ class hlthunk_launcher final : public launcher {
 
         // profile: the compute CS, submit..wait (the per-op path's device time)
         GGML_GAUDI_PROF_SPAN(prof_pass, "pass", d.kernel_name, (long) chunks.size(), (long) parts, -1);
-        scoped_timing compute_t(timing::get().compute);
+        scoped_timing compute_t(timing_->compute, timing_on_);
         if (trace) {
             fprintf(stderr, "ggml-gaudi: launch trace: %s staged, submitting\n", d.kernel_name);
         }
@@ -2555,7 +2596,7 @@ class hlthunk_launcher final : public launcher {
             }
         }
         launches_++;
-        timing::get().launches++;
+        timing_->launches++;
         scratch_epoch_++;
         return 0;
     }
@@ -3046,7 +3087,9 @@ class hlthunk_launcher final : public launcher {
         // records; the dense claim's token + digest are consumed here.
         const uint64_t resident_token  = moe_batch_ ? 0 : prepared_mme_resident_token_;
         const uint64_t resident_digest = moe_batch_ ? 0 : prepared_mme_resident_digest_;
-        pending_mme_.reserve(pending_mme_.size() + 1);
+        // h1464 A10: no exact-fit reserve here; push_back's geometric growth
+        // avoids reallocating on every queued record (the moved-out vector
+        // starts empty again at the next pass).
         if (!prepared_mme_queue(pending_mme_, raw, anchor, prepared_mme_cb0_, prepared_mme_cb1_, req, sod,
                                 resident_token, resident_digest)) {
             return false;
@@ -3264,6 +3307,7 @@ class hlthunk_launcher final : public launcher {
         }
     }
     void set_per_engine_prefix_for_test(bool on) override { per_engine_prefix_test_ = on; }
+    void reset_prefetch_pass_for_test() override { prefetch_pass_.clear(); }
 
     // DIAG bit 2: the MME CBs are unfenced (the claim asks before prepare).
     bool mme_buffers_fenced() const { return mme_in_pass_mode() && (mme_diag_ & 2u) == 0u; }
@@ -3330,7 +3374,7 @@ class hlthunk_launcher final : public launcher {
     bool pass_cache_on() const override {
         return pass_cache_on_ && batch_ && batch_ready_ && img_arena_ && arena_ready_ && !batch_ring_words_ &&
                (!batch_wait_words_ || pass_cache_words_on_) && !batch_flush_each_ && !publish_witness_ &&
-               !claim_scoped_drain_ && !order_fence_ && !order_drv_wait_ && !order_wdump_on();
+               !claim_scoped_drain_ && !order_fence_ && !order_drv_wait_ && !order_wdump_;
         // h1357: a graph carrying a merged MME is storable too (the dispatch and
         // its CB images ride the pass record); the store site refuses the shapes
         // a replay cannot reproduce (queue depth > 1, a non-vendor_init form).
@@ -3389,7 +3433,7 @@ class hlthunk_launcher final : public launcher {
         // h955: the copy bytes paid since the previous graph's entry, i.e. the
         // copies in the gap the previous graph opened (the 6.0 ms/token of h902).
         // Silent unless a copy ran and GGML_GAUDI_LAUNCH_TIMING is on.
-        timing::get().dump_copy_delta("gap");
+        timing_->dump_copy_delta("gap");
     }
 
     // h1452: the op-count cut's tail-merge lookahead (see gaudi-launch.h). The
@@ -3565,7 +3609,7 @@ class hlthunk_launcher final : public launcher {
                 };
                 bool tokens_ok = true;
                 for (const prepared_pass_table::pass & p : hit->passes) {
-                    if (prepared_mme_resident_refusal(p, validate) != nullptr) {
+                    if (prepared_mme_resident_tokens_refusal(p, validate) != nullptr) {
                         tokens_ok = false;
                         break;
                     }
@@ -3579,7 +3623,10 @@ class hlthunk_launcher final : public launcher {
             }
             // h1294: never replay a hit whose word list the word wait cannot
             // reproduce. Refuse it as "not stored" and let the graph build.
-            if (pass_cache_words_on_ && batch_wait_words_ && !pass_cache_words_pure(hit->passes)) {
+            // h1464 A9: the launcher stores the words_pure verdict at insert;
+            // a hand-built entry falls back to the live check.
+            if (pass_cache_words_on_ && batch_wait_words_ &&
+                !(hit->words_checked ? hit->words_pure : pass_cache_words_pure(hit->passes))) {
                 g_l10.caps++;
                 pass_cache_misses_++;
                 g_l10.pc_misses++;
@@ -3788,6 +3835,13 @@ class hlthunk_launcher final : public launcher {
             // h1188: the host fills the build executed, ordered by pass. A
             // replay re-issues each before the pass it precedes.
             e.fills = std::move(pass_cache_fills_);
+            // h1464 A9: record the hit-time verdicts once at insert (the
+            // arena is append-only until a reset clears the table, and the
+            // store branch only runs when the words are pure).
+            e.arena_checked = true;
+            e.arena_live    = prepared_pass_table::entry_live_in_arena(e, arena_sram_va_, (size_t) arena_used_);
+            e.words_checked = pass_cache_words_on_ && batch_wait_words_;
+            e.words_pure    = true;
             // The table owns the caps, eviction and counter; the repack
             // re-check is ours because only the launcher knows when a held
             // flush could have created a plane during the build.
@@ -4001,7 +4055,7 @@ class hlthunk_launcher final : public launcher {
                           (unsigned long long) build_cache_hits_, (unsigned long long) build_cache_misses_,
                           (unsigned long long) build_cache_clears_, build_cache_.size());
         }
-        timing::get().dump("hlthunk launcher");
+        timing_->dump("hlthunk launcher");
     }
 
   private:
@@ -4015,6 +4069,9 @@ class hlthunk_launcher final : public launcher {
     // words before its own chunks (kernels/wait_so_gaudi2.c). Both halves are
     // card-proven with `gaudi-bringup s11_order`.
     static constexpr uint32_t kMoeBatchMaxRecords = 12u;
+    static_assert(gaudi_mme_grouped_max_mon_id(kMoeBatchMaxRecords) < GAUDI_MME_MONITORS_PER_DCORE,
+                  "h1464 H2: kMoeBatchMaxRecords grouped records must leave every monitor id below the "
+                  "per-dcore monitor id space");
     struct mme_bank_state {
         bool                 armed   = false;
         uint32_t             mon_sig = 0;
@@ -4075,6 +4132,12 @@ class hlthunk_launcher final : public launcher {
     bool                  batch_war_       = false;  // record inputs as writers too (on in batch)
     bool                  batch_input_raw_ = true;   // h150: consumer INPUT waits on true writers only
     bool                  batch_noorder_   = false;  // ceiling probe: no publish/wait chunks at all
+    // h1464 A7: session knobs resolved once in the constructor; need_pq_ folds
+    // l9_off, order_fence_, order_drv_wait_ and order_wdump.
+    bool                  l9_off_         = false;
+    bool                  order_wdump_    = false;
+    bool                  require_luts_   = false;
+    bool                  need_pq_        = false;
     // h28 probe A: emit every ordering chunk exactly as shipped (publish
     // included) but run the wait chunk as an empty kernel, so the chunk costs
     // its launch and barrier and imposes no dependency. shipped - NOSPIN is
@@ -4100,9 +4163,10 @@ class hlthunk_launcher final : public launcher {
     // L9 control: =0 restores the pre-L9 producer-queue analysis, so the same
     // binary can A/B it inside one container (the h489 knob discipline: an
     // A/B control, never a cell). Default on.
-    static bool l9_off() { return session_knobs::instance().l9_off(); }
+    // h1464 A7: l9_off() / order_wdump_on() helpers removed; the constructor
+    // resolves the session knobs into l9_off_ / order_wdump_ / require_luts_ /
+    // need_pq_ once.
 
-    static bool order_wdump_on() { return session_knobs::instance().order_wdump(); }
 
     bool                  batch_sync_kernel_       = false;
     uint64_t              batch_sram_va_           = 0;        // SRAM base of the pass image
@@ -4306,6 +4370,22 @@ class hlthunk_launcher final : public launcher {
     // (vendor_init) turns on the per-engine prefetch tracking; every other form
     // keeps its bytes and adds no lookup.
     uint32_t              launch_form_              = 0;
+    // h1464 P11: the launch form and op tpc_cmd knob state resolved once in
+    // the constructor (after the scal-pass default is armed); the build path
+    // passes these into op_program_prefetch / build_program.
+    tpc::tpc_launch_form_state tpc_launch_form_state_ = { false, 0 };
+    tpc::tpc_cmd_knob_state    tpc_cmd_op_state_      = { false, false, 0x1Fu };
+    // h1464 A8: the resolved scal-pass knob table, timing singleton/enable
+    // flag, and the pass timing/trace booleans held as launcher members.
+    ggml::gaudi::scal_pass_knobs * scal_knobs_ = &ggml::gaudi::scal_pass_knobs::instance();
+    ggml::gaudi::timing *          timing_     = &ggml::gaudi::timing::get();
+    bool                           timing_on_  = ggml::gaudi::timing::enabled();
+    bool                           pass_timing_ = false;
+    bool                           pass_trace_  = false;
+    // h1464 A2: the per-pass set of TPC engines already prefetched under
+    // vendor_init (form 5). Owned by the launcher instead of a process-wide
+    // function-local static slot; build_program claims into it by pointer.
+    tpc::tpc_prefetch_pass prefetch_pass_;
     bool                  order_fence_              = false;  // S26: fence gate instead of the wait chunk
     bool                  order_so_move_            = false;  // S26 §16 probe: move only so.addr
     bool                  order_fence_nowait_       = false;  // S26 probe: arm but do not wait
@@ -4478,11 +4558,9 @@ class hlthunk_launcher final : public launcher {
         order_chunk_arg_.push_back(a);
     }
 
-    // item 1: the chunk index of every arm CB pushed this pass. The pass image
-    // is staged once and submitted at flush, so the split points are recorded
-    // here and turned into CS ranges at submit time (an arm must be in a CS
-    // after its producers, or its packet_fence blocks them on the same queue).
-    std::vector<uint32_t>               fence_arm_at_;
+    // item 1: the chunk index of every arm CB pushed this pass. h1464 H4/P5:
+    // the legacy non-scal submit path is removed, so this never-filled vector
+    // and its cut construction are gone.
     uint64_t                            fence_splits_ = 0;  // compute CSs submitted (1/pass before item 1)
     // item 1 note / item 2 knob: the vendor waits with REGISTER|MESSAGE on
     // every packet of its fence CB; ours are `none` on the msg_longs and `eng`
@@ -4505,6 +4583,24 @@ class hlthunk_launcher final : public launcher {
     // SCAL_PASS_CHUNK_PREFIXED flags so the list-cache key distinguishes the
     // prefix layout; the prepared-pass record stores it for a replay.
     std::vector<uint32_t>               batch_prefixed_at_;
+    // h1464 A5: reusable per-pass scratch vectors (capacity retained across
+    // passes; cleared before each use). On the scal route `pass_seqs_` is
+    // empty (one scal program), and `scal_submit_chunks_` is the chunk array
+    // handed to scal_tpc_pass_submit every pass, including L10 replays.
+    std::vector<scal_pass_chunk>        scal_submit_chunks_;
+    std::vector<uint64_t>               pass_seqs_;
+    std::vector<uint32_t>               closer_widx_;
+    // h1464 A3: wait-fold capture vectors (indexed by partition) and the
+    // wait+op merged chunk buffer, reused across launches.
+    std::vector<std::vector<uint8_t>>   wait_by_part_;
+    std::vector<uint64_t>               wait_key_by_part_;
+    std::vector<uint8_t>                wait_prefixed_by_part_;
+    std::vector<uint8_t>                merged_cb_;
+    // h1464 A11: reusable per-launch partition scratch.
+    std::vector<partition>              part_list_;
+    // h1464 A6: per-list-slot cache pointers resolved once per launcher.
+    scal_list_cache *                   list_cache_slots_[2]    = { nullptr, nullptr };
+    bool *                              list_cache_engaged_ptr_ = &scal_list_cache_engaged();
     hlthunk_session::staging_buffer     batch_stage_{};
     hlthunk_session::staging_buffer     zero_buf_{};  // persistent zero page
     bool                                zero_ready_ = false;
@@ -6280,6 +6376,7 @@ class hlthunk_launcher final : public launcher {
         sd.k.tid[0][1]      = 1;
         sd.k.kernel_config  = tpc::default_kernel_config(0);
         cb::builder b;
+        b.reserve(0x2000);
         // h1317 Item 17: sync-class launch (publish/tail signal) — the sync
         // knob (or the op knob it follows) selects its tpc_cmd; an invalid
         // value refuses the chunk by name.
@@ -6288,7 +6385,8 @@ class hlthunk_launcher final : public launcher {
         }
         tpc::program_layout play =
             tpc::build_program(b, sd, sk->device_addr, nullptr, /*pulses*/ 0,
-                               /*exec_eng_barrier*/ true, tpc::tpc_cmd_sync(), tpc::program_role::sync, qid);
+                               /*exec_eng_barrier*/ true, tpc::tpc_cmd_sync(), tpc::program_role::sync, qid,
+                               &prefetch_pass_, &tpc_cmd_op_state_, &tpc_launch_form_state_);
         if (batch_trace_) {
             GGML_LOG_INFO("ggml-gaudi: publish chunk qid %u word 0x%llx\n", qid, (unsigned long long) word_va);
         }
@@ -6416,12 +6514,18 @@ class hlthunk_launcher final : public launcher {
         closer_early_pick pick;
         pick.qid = fallback_qid;
         if (batch_closer_early_) {
-            std::vector<uint32_t> used_qids;
-            used_qids.reserve(batch_chunks_.size());
-            for (const auto & c : batch_chunks_) {
-                used_qids.push_back(c.qid);
+            // h1464 A4: one pass over the chunks builds a bitmask of used TPC
+            // indices; only the fused plan consults it.
+            uint32_t used_tpc_mask = 0;
+            if (plan == closer_kind::fused) {
+                for (const auto & c : batch_chunks_) {
+                    const uint32_t t = gaudi2_tpc_index_for_qid(c.qid);
+                    if (t != GAUDI2_TPC_INDEX_INVALID) {
+                        used_tpc_mask |= 1u << t;
+                    }
+                }
             }
-            pick = closer_early_select(true, plan, queue_depth_, used_qids, batch_tpc_qids_, fallback_qid);
+            pick = closer_early_select_mask(true, plan, queue_depth_, used_tpc_mask, batch_tpc_qids_, fallback_qid);
             if (pick.early) {
                 closer_early_passes_++;
                 if (!closer_early_logged_) {
@@ -6473,8 +6577,8 @@ class hlthunk_launcher final : public launcher {
         // batch_publish_tails(). The full-list fallback only fires if the
         // bookkeeping disagrees with the word list; it keeps the wait sound
         // rather than signalling the host page early.
-        std::vector<uint32_t> widx =
-            closer_wait_indices(mail_va_, batch_last_word_, batch_build_words_, closer_drop_qid);
+        std::vector<uint32_t> & widx = closer_widx_;
+        closer_wait_indices_into(widx, mail_va_, batch_last_word_, batch_build_words_, closer_drop_qid);
         // h1372 candidate C1: with GGML_GAUDI_BATCH_CLOSER_FUSED one fused
         // chunk replaces the wait_idx chunk (and its witness instruments) plus
         // the closer signal; the kernel spins on the same index list and
@@ -6590,9 +6694,10 @@ class hlthunk_launcher final : public launcher {
         wd.k.tid[0][1]      = 1;
         wd.k.kernel_config  = tpc::default_kernel_config(0);
         cb::builder b;
+        b.reserve(0x2000);
         tpc::program_layout play = tpc::build_program(b, wd, closer_fused_kernel_->device_addr, nullptr, /*pulses*/ 0,
                                                       /*exec_eng_barrier*/ true, tpc::tpc_cmd_sync(),
-                                                      tpc::program_role::sync, qid);
+                                                      tpc::program_role::sync, qid, &prefetch_pass_, &tpc_cmd_op_state_, &tpc_launch_form_state_);
         if (batch_trace_) {
             GGML_LOG_INFO("ggml-gaudi: closer_fused chunk qid %u words %zu (idx at 0x%llx) word 0x%llx\n", qid,
                           widx.size(), (unsigned long long) idx_va, (unsigned long long) word_va);
@@ -6645,9 +6750,10 @@ class hlthunk_launcher final : public launcher {
         wd.k.tid[0][1]      = 1;
         wd.k.kernel_config  = tpc::default_kernel_config(0);
         cb::builder b;
+        b.reserve(0x2000);
         tpc::program_layout play = tpc::build_program(b, wd, closer_fused_tailfold_kernel_->device_addr, nullptr,
                                                       /*pulses*/ 0, /*exec_eng_barrier*/ true, tpc::tpc_cmd_sync(),
-                                                      tpc::program_role::sync, qid);
+                                                      tpc::program_role::sync, qid, &prefetch_pass_, &tpc_cmd_op_state_, &tpc_launch_form_state_);
         if (batch_trace_) {
             GGML_LOG_INFO("ggml-gaudi: closer_fused_tailfold chunk qid %u words %zu (idx at 0x%llx) word 0x%llx "
                           "pub 0x%llx\n",
@@ -7819,6 +7925,7 @@ class hlthunk_launcher final : public launcher {
         wd.k.tid[0][1]      = 1;
         wd.k.kernel_config  = tpc::default_kernel_config(0);
         cb::builder    b;
+        b.reserve(0x2000);
         // h1317 Item 9: when the flush kernel is selected it must be the kernel
         // both the descriptor and the launch program point at. Otherwise keep
         // the shipped program argument (the wait_idx address) byte-identical.
@@ -7832,7 +7939,8 @@ class hlthunk_launcher final : public launcher {
         }
         tpc::program_layout wlay =
             tpc::build_program(b, wd, wait_kva, nullptr, /*pulses*/ 0,
-                               /*exec_eng_barrier*/ true, tpc::tpc_cmd_sync(), tpc::program_role::sync, qid);
+                               /*exec_eng_barrier*/ true, tpc::tpc_cmd_sync(), tpc::program_role::sync, qid,
+                               &prefetch_pass_, &tpc_cmd_op_state_, &tpc_launch_form_state_);
         if (batch_trace_) {
             GGML_LOG_INFO("ggml-gaudi: %s chunk qid %u words %u (idx at 0x%llx) publishes 0x%llx\n",
                           order_nospin_ ? "wait_nop" : "wait_idx", qid, (uint32_t) widx.size(),
@@ -7907,13 +8015,15 @@ class hlthunk_launcher final : public launcher {
         wd.k.tid[0][1]      = 1;
         wd.k.kernel_config  = tpc::default_kernel_config(0);
         cb::builder b;
+        b.reserve(0x2000);
         // h1317 Item 17: sync-class launch (wait)
         if (!tpc::tpc_cmd_sync_ok()) {
             return false;
         }
         tpc::program_layout wlay =
             tpc::build_program(b, wd, wait_kernel_->device_addr, nullptr, /*pulses*/ 0,
-                               /*exec_eng_barrier*/ true, tpc::tpc_cmd_sync(), tpc::program_role::sync, qid);
+                               /*exec_eng_barrier*/ true, tpc::tpc_cmd_sync(), tpc::program_role::sync, qid,
+                               &prefetch_pass_, &tpc_cmd_op_state_, &tpc_launch_form_state_);
         if (batch_trace_) {
             GGML_LOG_INFO("ggml-gaudi: wait chunk qid %u dep %u words %u at 0x%llx target 0x%llx\n", qid, dep_op,
                           rec.parts, (unsigned long long) rec.slots, (unsigned long long) batch_wait_va_);
@@ -8026,7 +8136,7 @@ class hlthunk_launcher final : public launcher {
             }
             const uint32_t bytes = arena_used_ - arena_staged_;
             GGML_GAUDI_PROF_SPAN(prof_stage, "stage", "batch", (long) bytes, -1, -1);
-            scoped_timing t(timing::get().stage);
+            scoped_timing t(timing_->stage, timing_on_);
             if (!session_->staging_upload_at(batch_stage_, arena_staged_, arena_sram_va_ + arena_staged_, bytes)) {
                 GGML_LOG_ERROR("ggml-gaudi: batch: arena staging %u B at 0x%llx failed\n", bytes,
                                (unsigned long long) (arena_sram_va_ + arena_staged_));
@@ -8037,7 +8147,7 @@ class hlthunk_launcher final : public launcher {
             return true;
         }
         GGML_GAUDI_PROF_SPAN(prof_stage, "stage", "batch", (long) batch_sram_used_, -1, -1);
-        scoped_timing t(timing::get().stage);
+        scoped_timing t(timing_->stage, timing_on_);
         if (!session_->staging_upload(batch_stage_, batch_pass_sram_, batch_sram_used_)) {
             GGML_LOG_ERROR("ggml-gaudi: batch: staging %u B failed\n", batch_sram_used_);
             return false;
@@ -8235,13 +8345,15 @@ class hlthunk_launcher final : public launcher {
         sd.k.tid[0][1]      = 1;
         sd.k.kernel_config  = tpc::default_kernel_config(0);
         cb::builder b;
+        b.reserve(0x2000);
         // h1317 Item 17: sync-class launch (sequence advance)
         if (!tpc::tpc_cmd_sync_ok()) {
             return false;
         }
         tpc::program_layout play =
             tpc::build_program(b, sd, sk->device_addr, nullptr, /*pulses*/ 0,
-                               /*exec_eng_barrier*/ true, tpc::tpc_cmd_sync(), tpc::program_role::sync, qid);
+                               /*exec_eng_barrier*/ true, tpc::tpc_cmd_sync(), tpc::program_role::sync, qid,
+                               &prefetch_pass_, &tpc_cmd_op_state_, &tpc_launch_form_state_);
         if (batch_trace_) {
             GGML_LOG_INFO("ggml-gaudi: seq_advance chunk qid %u word 0x%llx\n", qid,
                           (unsigned long long) batch_wait_va_);
@@ -8504,7 +8616,8 @@ class hlthunk_launcher final : public launcher {
     // segment-wise: each flagged wait opens a list and the chunks after it up
     // to the next wait (op round, publish round, closer) merge into one list.
     bool scal_pass_submit_chunks(bool mme_cumulative_plant) {
-        std::vector<scal_pass_chunk> chunks;
+        std::vector<scal_pass_chunk> & chunks = scal_submit_chunks_;
+        chunks.clear();
         chunks.reserve(batch_chunks_.size());
         for (const hlthunk_session::cb_at & c : batch_chunks_) {
             chunks.push_back({ c.cb_va, c.cb_size, c.qid });
@@ -8538,6 +8651,19 @@ class hlthunk_launcher final : public launcher {
         // per-pass slots and alternate by pass parity (depth 1: one slot, 0).
         opts.list_slots     = queue_depth_ > 1 ? 2u : 1u;
         opts.list_slot      = queue_depth_ > 1 ? (uint32_t) (batch_passes_ & 1u) : 0u;
+        // h1464 A8: pass the launcher-resolved scal-pass knob table.
+        opts.knobs          = scal_knobs_;
+        // h1464 A6: resolve the (fd, list_slot) list-cache entry once per slot
+        // and pass it into the submit, skipping the registry's pair-key map
+        // lookup on every later pass.
+        if (opts.list_slot < 2u) {
+            scal_list_cache *& slot_cache = list_cache_slots_[opts.list_slot];
+            if (slot_cache == nullptr) {
+                slot_cache = &scal_list_cache_for(session_->fd(), opts.list_slot);
+            }
+            opts.list_cache = slot_cache;
+            opts.list_cache_engaged = list_cache_engaged_ptr_;
+        }
         // h1337 Item 1: fold the claim's pending MME dispatch into this pass's
         // one scheduler program. The builder emits the MME list pair and one
         // dispatch at the anchor the claim recorded (the chunks queued before
@@ -8551,6 +8677,21 @@ class hlthunk_launcher final : public launcher {
         // store site can still see this pass's dispatch after the submit.
         bool                                                                  grouped = false;
         std::vector<mme_bank_update>                                          bank_updates;
+        const uint32_t                                                        k_mme    = (uint32_t) pass_cache_mme_cur_.size();
+        const bool cumulative =
+            k_mme != 0u && (pass_cache_mme_cur_[0].mme_req & GAUDI_MME_REQ_CUMULATIVE) != 0u;
+        grouped = !cumulative && k_mme > 1u &&
+                  pass_cache_mme_cur_[0].prog_last > pass_cache_mme_cur_[0].prog_first;
+        // h1464 H2: a grouped pass gives each record two monitor banks (keys
+        // ri*2+slot), so more than kMoeBatchMaxRecords records would reach the
+        // 2048-id space's overflow key (see the static_assert above). Refuse by
+        // name before anything is published.
+        if (grouped && k_mme > kMoeBatchMaxRecords) {
+            GGML_LOG_ERROR("ggml-gaudi: scal-pass: grouped MME pass carries %u records (cap %u); record %u's "
+                           "monitor bank would overflow the %u-id per-dcore monitor space\n",
+                           k_mme, kMoeBatchMaxRecords, kMoeBatchMaxRecords, GAUDI_MME_MONITORS_PER_DCORE);
+            return false;
+        }
         // h1410: publish the deferred batched-MoE CB pairs in ONE h2d copy.
         {
             uint64_t lo = ~0ull, hi = 0;
@@ -8578,21 +8719,16 @@ class hlthunk_launcher final : public launcher {
                     std::memcpy(pair.data() + off, rec.cb0.data(), rec.cb0.size());
                     std::memcpy(pair.data() + off + prepared_mme_engine_stride, rec.cb1.data(), rec.cb1.size());
                 }
-                if (!gaudi_session_copy_h2d(session_->fd(), lo, pair.data(), pair.size())) {
+                if (!session_->copy_h2d(lo, pair.data(), pair.size())) {
                     GGML_LOG_ERROR("ggml-gaudi: scal-pass: deferred CB publish failed (%zu B)\n", pair.size());
                     return false;
                 }
             }
         }
         if (!pass_cache_mme_cur_.empty()) {
-            const uint32_t k_mme      = (uint32_t) pass_cache_mme_cur_.size();
-            const bool     cumulative =
-                (pass_cache_mme_cur_[0].mme_req & GAUDI_MME_REQ_CUMULATIVE) != 0u;
             // h1410: one program per record, each with its own SOB pair and
             // monitor id bank (1344 + (ri*2+slot)*28; two destination-set
             // slots per record index cached in mme_banks_).
-            grouped = !cumulative && k_mme > 1 &&
-                      pass_cache_mme_cur_[0].prog_last > pass_cache_mme_cur_[0].prog_first;
             opts.mmes.reserve(k_mme);
             for (const auto & rec : pass_cache_mme_cur_) {
                 if (rec.cb_deferred) {
@@ -8632,7 +8768,7 @@ class hlthunk_launcher final : public launcher {
                             }
                         }
                     }
-                    const uint32_t mon_base = 1344u + (ri * 2u + slot) * 28u;
+                    const uint32_t mon_base = gaudi_mme_grouped_mon_base(ri * 2u + slot);
                     // h1412: a cast-chain record's cast-launch CB head-waits on
                     // its own TPC's fence 2; the chain monitor watches the
                     // previous record's cast SOB and writes that credit.
@@ -8685,7 +8821,7 @@ class hlthunk_launcher final : public launcher {
                         }
                         m.n_arm = n;
                     }
-                    opts.mmes.push_back(m);
+                    opts.mmes.push_back(std::move(m));
                     continue;
                 }
                 scal_pass_mme m = cumulative ? prepared_mme_cumulative_to_scal(pass_cache_mme_cur_.data(), k_mme, ri,
@@ -8743,7 +8879,7 @@ class hlthunk_launcher final : public launcher {
                         }
                     }
                 }
-                opts.mmes.push_back(m);
+                opts.mmes.push_back(std::move(m));
             }
             // DIAG bit 16: the object values immediately before this merged
             // program is submitted, and the pass number the word wait reports.
@@ -8761,13 +8897,13 @@ class hlthunk_launcher final : public launcher {
         }
         scal_tpc_pass_plan plan{};
         std::string        err;
-        const bool         timing = scal_pass_timing_enabled();
+        const bool         timing = pass_timing_;
         if (timing) {
             scal_pass_timing_add_prep(
                 std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - pass_pre_t0_).count());
         }
         const auto unit_t0   = timing ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-        const bool submitted = scal_tpc_pass_submit(session_->fd(), chunks.data(), chunks.size(), opts, &err, &plan);
+        const bool submitted = scal_tpc_pass_submit(*session_, chunks.data(), chunks.size(), opts, &err, &plan);
         // h1357: the dispatch was already moved out of the live pending members
         // into `pass_cache_mme_cur_` by batch_flush(), so nothing is consumed
         // here; the cursor is cleared by the store site or the next flush.
@@ -8822,7 +8958,7 @@ class hlthunk_launcher final : public launcher {
         // EVERY pass, which the shipped route never does (and, under -v, is a
         // fputs + fflush per pass). GGML_GAUDI_SCAL_PASS_TRACE gates it: OFF by
         // default, so the line and its arguments are not even evaluated.
-        if (scal_pass_trace_enabled()) {
+        if (pass_trace_) {
             GGML_LOG_INFO(
                 "ggml-gaudi: [gaudi-scal-pass] pass=%llu chunks=%zu lists=%u descriptors=%u engines=%u "
                 "end=%s programs=%u "
@@ -8898,33 +9034,36 @@ class hlthunk_launcher final : public launcher {
             return 0;
         }
         // h1313: is this pass on the scal transport? Only when the knob is on AND
-        // scal_init ran (the operands shim borrowed a scal handle). The S26
-        // ordering carrier (fence arms, the h73 driver wait/signal) submits its
-        // own legacy command streams, which never retire after scal_init, and
-        // the pass's completion must be the published words (the compute CS is
-        // dead under scal_init). A pass that needs any of those is refused by
-        // name rather than mixing the two transports.
+        // scal_init ran (the operands shim borrowed a scal handle). h1464 H4: the
+        // legacy non-scal submit path is removed; a pass without the scal
+        // transport is refused by name instead of falling back (the S26
+        // ordering carrier and the h73 driver wait still exist below but are
+        // unreachable now).
         const bool scal_pass = scal_pass_on_ && session_->scal() != nullptr;
-        if (scal_pass) {
-            if (order_fence_ || order_drv_wait_ || !order_arms_.empty()) {
-                GGML_LOG_ERROR(
-                    "ggml-gaudi: scal-pass: ordering carrier (fence=%d drv_wait=%d arms=%zu) submits "
-                    "legacy command streams and is not routed on scal; refusing the pass\n",
-                    (int) order_fence_, (int) order_drv_wait_, order_arms_.size());
-                return -1;
-            }
-            if (!batch_wait_words_) {
-                GGML_LOG_ERROR(
-                    "ggml-gaudi: scal-pass: this pass must wait its published words "
-                    "(GGML_GAUDI_BATCH_WAIT); the compute CS never retires under scal_init\n");
-                return -1;
-            }
-            if (batch_build_words_.empty()) {
-                GGML_LOG_ERROR(
-                    "ggml-gaudi: scal-pass: this pass publishes no completion word; there is no "
-                    "witness to wait on\n");
-                return -1;
-            }
+        if (!scal_pass) {
+            GGML_LOG_ERROR(
+                "ggml-gaudi: batch: the legacy non-scal submit path has been removed; the pass needs the "
+                "scal transport (GGML_GAUDI_SCAL_PASS=0 or a session without scal_init is refused)\n");
+            return -1;
+        }
+        if (order_fence_ || order_drv_wait_ || !order_arms_.empty()) {
+            GGML_LOG_ERROR(
+                "ggml-gaudi: scal-pass: ordering carrier (fence=%d drv_wait=%d arms=%zu) submits "
+                "legacy command streams and is not routed on scal; refusing the pass\n",
+                (int) order_fence_, (int) order_drv_wait_, order_arms_.size());
+            return -1;
+        }
+        if (!batch_wait_words_) {
+            GGML_LOG_ERROR(
+                "ggml-gaudi: scal-pass: this pass must wait its published words "
+                "(GGML_GAUDI_BATCH_WAIT); the compute CS never retires under scal_init\n");
+            return -1;
+        }
+        if (batch_build_words_.empty()) {
+            GGML_LOG_ERROR(
+                "ggml-gaudi: scal-pass: this pass publishes no completion word; there is no "
+                "witness to wait on\n");
+            return -1;
         }
         // h29: the pass is closed, so nothing else will carry a pending word —
         // one signal chunk per queue that still owns one. Before the staging
@@ -9017,7 +9156,7 @@ class hlthunk_launcher final : public launcher {
         // waiting on. R2 (depth 2): this wait moves to AFTER the submit+record
         // below, so the scheduler picks this pass up while the previous runs.
         // h1331: the pass's own host time around the unit, under the same flag
-        const bool pass_timing = scal_pass && scal_pass_timing_enabled();
+        const bool pass_timing = scal_pass && pass_timing_;
         if (pass_timing) {
             pass_pre_t0_ = std::chrono::steady_clock::now();
         }
@@ -9028,7 +9167,7 @@ class hlthunk_launcher final : public launcher {
             // h1320 Item 3: the previous pass's retirement — the host wait for
             // the pass before this one — timed under GGML_GAUDI_SCAL_PASS_TIMING
             // on the scal route only. OFF costs one cached flag check.
-            const bool                            timing_wait = scal_pass && scal_pass_timing_enabled();
+            const bool                            timing_wait = scal_pass && pass_timing_;
             std::chrono::steady_clock::time_point wait_t0;
             if (timing_wait) {
                 wait_t0 = std::chrono::steady_clock::now();
@@ -9207,7 +9346,8 @@ class hlthunk_launcher final : public launcher {
         // between two arm runs (their producers). Op chunks, publish/tail
         // signals and the wait_idx spin keep their build order and are never
         // split on their own.
-        std::vector<uint64_t> pass_seqs;
+        std::vector<uint64_t> & pass_seqs = pass_seqs_;
+        pass_seqs.clear();
         // h66: the arm CBs are the pass's FIRST submission. Every monitor has to
         // be in place before any producer retires (edge-triggered), and the arm
         // must NOT stall — it carries no packet_fence any more, so this CS
@@ -9266,68 +9406,14 @@ class hlthunk_launcher final : public launcher {
             }
         }
         if (ok) {
-            const uint32_t        n_chunks = (uint32_t) batch_chunks_.size();
-            std::vector<uint32_t> arm_at   = fence_arm_at_;
-            std::sort(arm_at.begin(), arm_at.end());
-            std::vector<uint32_t> cuts;
-            cuts.reserve(arm_at.size() * 2 + 2);
-            cuts.push_back(0);
-            cuts.push_back(n_chunks);
-            for (size_t i = 0; i < arm_at.size();) {
-                size_t j = i + 1;
-                while (j < arm_at.size() && arm_at[j] == arm_at[j - 1] + 1) {
-                    j++;
-                }
-                cuts.push_back(arm_at[i]);
-                cuts.push_back(arm_at[j - 1] + 1);
-                i = j;
-            }
-            // h73: every driver-wait point is a cut — the segment before it holds
-            // the producers, and signal+wait are emitted between the segments.
-            for (const auto & w : order_drv_waits_) {
-                cuts.push_back(w.at);
-            }
-            std::sort(cuts.begin(), cuts.end());
-            cuts.erase(std::unique(cuts.begin(), cuts.end()), cuts.end());
-            if (scal_pass) {
-                // h1313: the whole pass is ONE scal scheduler program. The
-                // arm/driver-wait carriers were refused above, so the only cut
-                // is {0, n_chunks}; the unit reproduces the legacy per-queue
-                // order across program-ordered per-launch dispatches.
-                ok = scal_pass_submit_chunks(mme_cumulative_plant);
-                if (pass_timing) {
-                    pass_submit_done_ = std::chrono::steady_clock::now();
-                }
-            } else {
-                size_t dw_cursor = 0;
-                for (size_t i = 0; i + 1 < cuts.size() && ok; i++) {
-                    const uint32_t lo = cuts[i];
-                    const uint32_t hi = cuts[i + 1];
-                    // h73: the producers of every marker at <= lo are submitted by
-                    // now, so signal them and submit the consumer's wait CS before
-                    // this segment runs. A wait is a submission, not a chunk — which
-                    // is why the pass can no longer be one CS.
-                    while (ok && dw_cursor < order_drv_waits_.size() && order_drv_waits_[dw_cursor].at <= lo) {
-                        if (!order_drv_emit(order_drv_waits_[dw_cursor])) {
-                            ok = false;
-                        }
-                        dw_cursor++;
-                    }
-                    if (!ok) {
-                        break;
-                    }
-                    if (lo >= hi || hi > n_chunks) {
-                        continue;  // empty range: an arm at the very start or end
-                    }
-                    const uint64_t s = session_->submit_at_group(batch_chunks_.data() + lo, hi - lo);
-                    if (s == 0) {
-                        GGML_LOG_ERROR("ggml-gaudi: batch: CS submit rejected (chunks %u..%u of %u)\n", lo, hi,
-                                       n_chunks);
-                        ok = false;
-                    } else {
-                        pass_seqs.push_back(s);
-                    }
-                }
+            const uint32_t n_chunks = (uint32_t) batch_chunks_.size();
+            // h1313: the whole pass is ONE scal scheduler program. The
+            // arm/driver-wait carriers were refused above, so the only cut
+            // is {0, n_chunks}; the unit reproduces the legacy per-queue
+            // order across program-ordered per-launch dispatches.
+            ok = scal_pass_submit_chunks(mme_cumulative_plant);
+            if (pass_timing) {
+                pass_submit_done_ = std::chrono::steady_clock::now();
             }
             if (ok) {
                 fence_splits_ += pass_seqs.size();
@@ -9341,7 +9427,7 @@ class hlthunk_launcher final : public launcher {
                     order_stall_snap_.chunks = batch_chunks_;
                     order_stall_snap_.kind   = order_chunk_kind_;
                     order_stall_snap_.arg    = order_chunk_arg_;
-                    order_stall_snap_.cuts   = cuts;
+                    order_stall_snap_.cuts   = { 0u, n_chunks };
                     order_stall_snap_.launch = order_launch_chunk_;
                     order_stall_snap_.fence  = order_fence_pos_;
                     order_stall_snap_.arms   = order_dbg_all_;
@@ -9420,7 +9506,8 @@ class hlthunk_launcher final : public launcher {
                 batch_seq_ = seq_word_next(batch_seq_);
             }
             pending_pass pp;
-            pp.cs            = std::move(pass_seqs);
+            pp.cs            = pass_seqs;
+            pass_seqs.clear();
             pp.words         = std::move(batch_build_words_);
             pp.pass_no       = batch_passes_;
             pp.seq           = batch_seq_;
@@ -9540,7 +9627,7 @@ class hlthunk_launcher final : public launcher {
                 // R2: pass N is now published, submitted and recorded. Only NOW
                 // retire pass N-1, so exactly one pass stays in flight between
                 // flushes (one executing, one just queued during the flush).
-                const bool                            timing_wait = scal_pass && scal_pass_timing_enabled();
+                const bool                            timing_wait = scal_pass && pass_timing_;
                 std::chrono::steady_clock::time_point wait_t0;
                 if (timing_wait) {
                     wait_t0 = std::chrono::steady_clock::now();
@@ -9672,7 +9759,6 @@ class hlthunk_launcher final : public launcher {
         order_launch_idx_.clear();
         order_q_gate_live_.clear();
         order_drv_waits_.clear();
-        fence_arm_at_.clear();  // item 1: this pass's arm boundaries are consumed
         order_arms_.clear();    // h66: its arm CB slots are free once this pass is submitted
         order_pass_edge_ = 0;   // h68: the 8-bit edge values restart every pass (registers are zeroed)
         order_op_end_.clear();
@@ -9689,7 +9775,7 @@ class hlthunk_launcher final : public launcher {
         batch_so_next_[0] = batch_so_next_[1] = batch_so_next_[2] = batch_so_next_[3] = 0;
         batch_ring_pos_ = (batch_ring_pos_ + 1) % batch_ring;
         launches_++;
-        timing::get().launches++;
+        timing_->launches++;
         return ok ? 0 : -1;
     }
 

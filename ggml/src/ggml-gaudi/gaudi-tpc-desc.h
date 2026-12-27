@@ -42,8 +42,8 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
-#include <set>
 #include <string>
+#include <unordered_set>
 
 #include "gaudi-cb.h"
 
@@ -406,13 +406,12 @@ enum class program_role : uint8_t { op = 0, sync = 1 };
 // the vendor icache-prefetch prefix. Under the vendor_init launch form (5) the
 // prefix is the head of each engine's FIRST program in a pass and omitted on
 // every later program on that engine, so a program with no prefix can never be
-// first on its engine. The launcher clears the set when a pass starts
-// (tpc_prefetch_pass_begin) and threads each chunk's launch queue id into
-// build_program; build_program claims the engine. The slot is process-wide
-// because build_program is a free function and one launcher builds one pass at
-// a time; unit tests reach the same slot through tpc_prefetch_pass_reset_for_test.
-// It is touched ONLY when the resolved form is vendor_init, so every other form
-// pays nothing for it.
+// first on its engine. The launcher owns one set, clears it when a pass starts
+// and threads each chunk's launch queue id into build_program; build_program
+// claims the engine into the caller-owned pass object (h1464 A2: no
+// process-wide function-local slot; bounded by the 24 TPC engines). It is
+// touched ONLY when the resolved form is vendor_init, so every other form pays
+// nothing for it.
 //
 // A caller that names no engine (tpc_engine_none, the default) gets the legacy
 // "prefix on every program" bytes, which is the vendor form's safe over-prefetch.
@@ -420,6 +419,7 @@ inline constexpr uint32_t tpc_engine_none = 0xFFFFFFFFu;
 
 class tpc_prefetch_pass {
   public:
+    tpc_prefetch_pass() { seen_.reserve(24); }
     void   clear() { seen_.clear(); }
     bool   contains(uint32_t engine) const { return seen_.count(engine) != 0; }
     bool   claim(uint32_t engine) { return seen_.insert(engine).second; }  // true on first sight
@@ -427,15 +427,8 @@ class tpc_prefetch_pass {
     size_t size() const { return seen_.size(); }
 
   private:
-    std::set<uint32_t> seen_;
+    std::unordered_set<uint32_t> seen_;
 };
-
-inline tpc_prefetch_pass & tpc_prefetch_pass_slot() {
-    static tpc_prefetch_pass s;
-    return s;
-}
-inline void tpc_prefetch_pass_begin() { tpc_prefetch_pass_slot().clear(); }
-inline void tpc_prefetch_pass_reset_for_test() { tpc_prefetch_pass_slot().clear(); }
 
 // h1317 Item 18: Synapse's launch form, behind GGML_GAUDI_TPC_LAUNCH_FORM.
 //   unset / empty -> today's form (one combined tpc_cmd write), byte for byte —
@@ -649,9 +642,8 @@ inline bool program_prefetch_eligible(const tpc_launch_form_state & lf, uint32_t
 // id (form 5 under batch); `engine_is_first` is whether that engine is not yet
 // in the per-pass set (i.e. claim() would return true). The short-circuit
 // matches build_program: no prefetch command means no claim.
-inline bool op_program_prefetch(bool engine_supplied, bool engine_is_first) {
-    const tpc_cmd_knob_state &    k  = tpc_cmd_op_state();
-    const tpc_launch_form_state & lf = tpc_launch_form();
+inline bool op_program_prefetch(const tpc_cmd_knob_state & k, const tpc_launch_form_state & lf,
+                                bool engine_supplied, bool engine_is_first) {
     if (!k.ok || !lf.ok) {
         return false;
     }
@@ -663,6 +655,9 @@ inline bool op_program_prefetch(bool engine_supplied, bool engine_is_first) {
     }
     return true;
 }
+inline bool op_program_prefetch(bool engine_supplied, bool engine_is_first) {
+    return op_program_prefetch(tpc_cmd_op_state(), tpc_launch_form(), engine_supplied, engine_is_first);
+}
 
 // Test-only: clear the process-wide caches so one test process can walk every
 // GGML_GAUDI_TPC_LAUNCH_FORM value and the scal-pass arming in turn. No
@@ -671,7 +666,6 @@ inline void tpc_launch_form_reset_for_test() {
     tpc_launch_form_env_slot()                = tpc_launch_form_env{ false, true, false, 0 };
     tpc_launch_form_engagement_line_printed() = false;
     tpc_scal_pass_default_armed_slot()        = false;
-    tpc_prefetch_pass_reset_for_test();
 }
 
 // h1337 Item 3 fix: whether the per-partition `so.message` word is patched into
@@ -688,12 +682,15 @@ inline program_layout build_program(cb::builder & b, const tpc::desc & d, uint64
                                     bool exec_eng_barrier = false,
                                     uint32_t tpc_cmd_value = tpc_cmd_from_knob,
                                     program_role role = program_role::op,
-                                    uint32_t engine = tpc_engine_none) {
-    const tpc_cmd_knob_state & k = tpc_cmd_op_state();
+                                    uint32_t engine = tpc_engine_none,
+                                    tpc_prefetch_pass * prefetch_pass = nullptr,
+                                    const tpc_cmd_knob_state * cmd_state = nullptr,
+                                    const tpc_launch_form_state * launch_form_state = nullptr) {
+    const tpc_cmd_knob_state & k = cmd_state != nullptr ? *cmd_state : tpc_cmd_op_state();
     if (!k.ok) {
         return program_layout{};  // refused: no bytes emitted, the caller's check rejects the launch
     }
-    const tpc_launch_form_state & lf = tpc_launch_form();
+    const tpc_launch_form_state & lf = launch_form_state != nullptr ? *launch_form_state : tpc_launch_form();
     if (!lf.ok) {
         return program_layout{};  // refused: no bytes emitted
     }
@@ -716,8 +713,8 @@ inline program_layout build_program(cb::builder & b, const tpc::desc & d, uint64
     // over-prefetch, the vendor form). The claim is short-circuited away when
     // the class value has no 0x10 bit, so a knob that disables the prefetch
     // command disables the tracking too.
-    if (lf.form == 5 && engine != tpc_engine_none) {
-        prefetch = prefetch && tpc_prefetch_pass_slot().claim(engine);
+    if (lf.form == 5 && engine != tpc_engine_none && prefetch_pass != nullptr) {
+        prefetch = prefetch && prefetch_pass->claim(engine);
     }
     program_layout lay;
     // The prefix decision, reported to the caller. Set before emission so the

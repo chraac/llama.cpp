@@ -54,6 +54,7 @@ namespace ggml::gaudi {
 
 class sched_arc_debug;  // gaudi-sched-arc.h: the per-fd SET_MODE refcount
 class scal_iface;       // gaudi-scal-iface.h: the one libscal.so symbol table
+class hlthunk_session;  // h1464 A6: the owning session (avoids peek per vendor submit)
 
 // h1317: the vendor compute0 submit route's state (gaudi-scal-stream.cpp). Held
 // opaquely by scal_stream so the header need not expose the scal ABI structs.
@@ -92,7 +93,8 @@ class scal_stream {
     // through this factory and holds it; `dbg` is that object's per-fd debug
     // holder, which outlives the ring (member order), so teardown is safe at
     // any point — no process-exit handler is involved.
-    static std::unique_ptr<scal_stream> create(int fd, sched_arc_debug * dbg, std::string * err);
+    static std::unique_ptr<scal_stream> create(int fd, sched_arc_debug * dbg, std::string * err,
+                                               hlthunk_session * owner = nullptr);
 
     ~scal_stream();
     scal_stream(const scal_stream &) = delete;
@@ -194,6 +196,8 @@ class scal_stream {
     void ring_write(uint32_t ring_offset, const void * src, uint32_t size);
 
     int      fd_;
+    hlthunk_session * session_ = nullptr;  // h1464 A6: owning session (set by create)
+    bool     pass_trace_ = false;          // h1464 A8: resolved GGML_GAUDI_SCAL_PASS_TRACE at create
     sched_arc_debug * dbg_ = nullptr;   // owner's per-fd SET_MODE refcount
     bool     ready_     = false;
     bool     debug_held_ = false;   // SET_MODE acquired (must be released)

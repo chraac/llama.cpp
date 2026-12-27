@@ -337,7 +337,10 @@ struct timing {
 // steady-state launch path); time only accumulates under the knob.
 class scoped_timing {
   public:
-    explicit scoped_timing(timing::bucket & b) : bucket_(b), active_(timing::enabled()) {
+    explicit scoped_timing(timing::bucket & b) : scoped_timing(b, timing::enabled()) {}
+    // h1464 A8: caller passes a resolved enable flag (no per-scope static
+    // access when the caller holds timing::enabled()).
+    scoped_timing(timing::bucket & b, bool active) : bucket_(b), active_(active) {
         if (active_) {
             t0_ = std::chrono::steady_clock::now();
         }

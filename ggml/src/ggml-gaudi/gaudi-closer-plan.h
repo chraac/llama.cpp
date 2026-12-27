@@ -43,6 +43,8 @@
 #include <unordered_map>
 #include <vector>
 
+#include "gaudi-qids.h"
+
 namespace ggml::gaudi {
 
 // What the closer appends to a pass's chunk list.
@@ -183,10 +185,9 @@ inline uint32_t closer_chunk_count(closer_kind k, bool witness = false, bool clo
 // is the closer's legitimately yields an empty wait list (the closer is FIFO
 // behind that queue's last op), and must not widen to the full word list.
 template <class LastMap, class WordVec>
-inline std::vector<uint32_t> closer_wait_indices(uint64_t mail_va, const LastMap & last_word,
-                                                 const WordVec & build_words,
-                                                 uint32_t drop_qid = UINT32_MAX) {
-    std::vector<uint32_t> widx;
+inline void closer_wait_indices_into(std::vector<uint32_t> & widx, uint64_t mail_va, const LastMap & last_word,
+                                     const WordVec & build_words, uint32_t drop_qid = UINT32_MAX) {
+    widx.clear();
     widx.reserve(last_word.empty() ? build_words.size() : last_word.size());
     if (last_word.empty()) {
         for (const auto & w : build_words) {
@@ -200,6 +201,13 @@ inline std::vector<uint32_t> closer_wait_indices(uint64_t mail_va, const LastMap
             widx.push_back((uint32_t) ((kv.second - mail_va) / sizeof(int32_t)));
         }
     }
+}
+template <class LastMap, class WordVec>
+inline std::vector<uint32_t> closer_wait_indices(uint64_t mail_va, const LastMap & last_word,
+                                                 const WordVec & build_words,
+                                                 uint32_t drop_qid = UINT32_MAX) {
+    std::vector<uint32_t> widx;
+    closer_wait_indices_into(widx, mail_va, last_word, build_words, drop_qid);
     return widx;
 }
 
@@ -274,13 +282,16 @@ struct closer_early_pick {
     uint32_t              qid      = 0;
 };
 
-// `used_qids`: the qids of the chunks already in this pass (ops, folded waits,
-// tail signals), in any order. `candidate_qids`: the stream-0 TPC launch
-// queues in tpc_ids_ order. `fallback_qid`: today's placement.
-inline closer_early_pick closer_early_select(bool knob_on, closer_kind plan, uint32_t depth,
-                                             const std::vector<uint32_t> & used_qids,
-                                             const std::vector<uint32_t> & candidate_qids,
-                                             uint32_t fallback_qid) {
+// h1464 A4: bitmask form of the early-placement pick. `used_tpc_mask` has bit
+// t set when a chunk of this pass is on TPC index t's stream-0 launch queue
+// (the 24 TPC engines); candidate_qids are the same stream-0 launch queues in
+// tpc_ids_ order, so membership is identical to the used_qids vector scan and
+// the pick order is unchanged. A chunk qid that is not a stream-0 TPC queue
+// has no bit and can never equal a candidate.
+inline closer_early_pick closer_early_select_mask(bool knob_on, closer_kind plan, uint32_t depth,
+                                                  uint32_t used_tpc_mask,
+                                                  const std::vector<uint32_t> & candidate_qids,
+                                                  uint32_t fallback_qid) {
     closer_early_pick p;
     p.qid = fallback_qid;
     if (!knob_on) {
@@ -300,22 +311,34 @@ inline closer_early_pick closer_early_select(bool knob_on, closer_kind plan, uin
         return p;
     }
     for (uint32_t q : candidate_qids) {
-        bool used = false;
-        for (uint32_t u : used_qids) {
-            if (u == q) {
-                used = true;
-                break;
-            }
+        const uint32_t t = gaudi2_tpc_index_for_qid(q);
+        if (t != GAUDI2_TPC_INDEX_INVALID && (used_tpc_mask & (1u << t)) != 0u) {
+            continue;
         }
-        if (!used) {
-            p.early    = true;
-            p.fallback = closer_early_fallback::none;
-            p.qid      = q;
-            return p;
-        }
+        p.early    = true;
+        p.fallback = closer_early_fallback::none;
+        p.qid      = q;
+        return p;
     }
     p.fallback = closer_early_fallback::all_used;
     return p;
+}
+
+// `used_qids`: the qids of the chunks already in this pass (ops, folded waits,
+// tail signals), in any order. `candidate_qids`: the stream-0 TPC launch
+// queues in tpc_ids_ order. `fallback_qid`: today's placement.
+inline closer_early_pick closer_early_select(bool knob_on, closer_kind plan, uint32_t depth,
+                                             const std::vector<uint32_t> & used_qids,
+                                             const std::vector<uint32_t> & candidate_qids,
+                                             uint32_t fallback_qid) {
+    uint32_t used_tpc_mask = 0;
+    for (uint32_t q : used_qids) {
+        const uint32_t t = gaudi2_tpc_index_for_qid(q);
+        if (t != GAUDI2_TPC_INDEX_INVALID) {
+            used_tpc_mask |= 1u << t;
+        }
+    }
+    return closer_early_select_mask(knob_on, plan, depth, used_tpc_mask, candidate_qids, fallback_qid);
 }
 
 // h1382 (C-C): fold the closer queue's own tail signal into the tailfold

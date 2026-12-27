@@ -72,6 +72,10 @@
 
 namespace ggml::gaudi {
 
+class hlthunk_session;  // h1464 A6: session-pointer submit overload
+class scal_list_cache;  // h1464 A6: caller-cached per-slot list cache pointer
+class scal_pass_knobs;  // h1464 A8: caller-resolved scal-pass knob table
+
 // One chunk flag: this chunk BEGINS a round. The launcher sets it on the wait
 // chunks that lead an op round (a standalone wait_idx chunk, not the pass's
 // closer, which ENDS a round and rides after the publish chunks). The default
@@ -562,6 +566,16 @@ struct scal_pass_opts {
     // whole-home staging byte for byte.
     uint32_t             list_slot  = 0;
     uint32_t             list_slots = 1;
+    // h1464 A6: a caller-cached scal_list_cache pointer for (fd, list_slot).
+    // Non-null skips the registry map lookup per pass; null keeps the lookup.
+    scal_list_cache *    list_cache = nullptr;
+    // h1464 A8: caller-cached pointer to the registry's process-wide "cache
+    // engaged line printed" flag; non-null skips the cache_registry() call.
+    bool *               list_cache_engaged = nullptr;
+    // h1464 A8: a caller-resolved scal-pass knob table. Non-null avoids the
+    // function-local-static instance() access on every getter per pass; null
+    // keeps the process instance.
+    scal_pass_knobs *    knobs = nullptr;
     // h1337 Item 0/1 / h1391: MME dispatches that ride this pass's one scheduler
     // program, in emission order. Empty keeps every byte and every program
     // grouping exactly as before; one element is the shipped K=1 program byte
@@ -571,6 +585,50 @@ struct scal_pass_opts {
     // pair stashed and published later (a cb_deferred batched-MoE record). Such
     // a pass is never list-cached, even with the MME list cache knob on.
     bool mme_cb_deferred = false;
+};
+
+// h1464 A12: a non-owning build view of scal_pass_opts with the per-pass
+// scalar overrides the submit applies. It binds the caller's mmes vector by
+// reference, so the submit no longer deep-copies the MME records when it
+// overrides the program-shape fields.
+// h1464 A13: reusable scratch vectors for the builder's per-pass index arrays
+// (capacity retained across cache misses; null uses locals).
+struct scal_build_scratch {
+    std::vector<uint32_t> tpc;
+    std::vector<uint32_t> off;
+    std::vector<uint32_t> list_of_a;
+    std::vector<uint32_t> list_of_b;
+    std::vector<uint32_t> list_of_c;
+};
+
+struct scal_pass_build_opts {
+    const std::vector<scal_pass_mme> & mmes;
+    uint64_t                           recipe_base_va;
+    scal_pass_list_home                list_home;
+    scal_pass_list_end                 list_end;
+    scal_pass_bracket                  bracket;
+    bool                               barrier_bracket;
+    bool                               skip_recipe_base_update;
+    bool                               cpu_all;
+    bool                               split;
+    scal_pass_rounding                 rounding;
+    bool                               mme_cb_deferred;
+    uint32_t                           list_slots;
+    scal_build_scratch *               scratch = nullptr;
+
+    scal_pass_build_opts(const scal_pass_opts & o) :
+        mmes(o.mmes),
+        recipe_base_va(o.recipe_base_va),
+        list_home(o.list_home),
+        list_end(o.list_end),
+        bracket(o.bracket),
+        barrier_bracket(o.barrier_bracket),
+        skip_recipe_base_update(o.skip_recipe_base_update),
+        cpu_all(o.cpu_all),
+        split(o.split),
+        rounding(o.rounding),
+        mme_cb_deferred(o.mme_cb_deferred),
+        list_slots(o.list_slots) {}
 };
 
 // The one-chunk scheduler-program contract. 256 B is the firmware's window; a
@@ -711,7 +769,7 @@ struct scal_tpc_pass_plan {
 // `list_area_core_addr` is the 32-bit core address of list_area[0]. Returns
 // false and a named reason (err) when anything is out of contract; on false
 // nothing is submitted and no list is written.
-bool scal_tpc_pass_build(const scal_pass_chunk * chunks, size_t n, const scal_pass_opts & o,
+bool scal_tpc_pass_build(const scal_pass_chunk * chunks, size_t n, const scal_pass_build_opts & o,
                          uint8_t * list_area, uint32_t list_area_bytes, uint32_t list_area_core_addr,
                          uint8_t * program, uint32_t program_capacity, scal_tpc_pass_plan * plan,
                          std::string * err);
@@ -738,8 +796,17 @@ bool scal_tpc_pass_build(const scal_pass_chunk * chunks, size_t n, const scal_pa
 // count and program/area sizes) plus the home and staged byte count, so a caller
 // can log what it dispatched. It is an optional report of the same build, not a
 // change to the submit semantics.
+// h1464 A6: the process-wide registry entry for (fd, list_slot). A caller that
+// submits more than once on one launcher can resolve it once and set
+// scal_pass_opts::list_cache, avoiding the pair-keyed map lookup per pass.
+scal_list_cache & scal_list_cache_for(int fd, uint32_t list_slot);
+bool &            scal_list_cache_engaged();
+
 bool scal_tpc_pass_submit(int fd, const scal_pass_chunk * chunks, size_t n, const scal_pass_opts & o,
                           std::string * err = nullptr, scal_tpc_pass_plan * plan_out = nullptr);
+bool scal_tpc_pass_submit(hlthunk_session & sess, const scal_pass_chunk * chunks, size_t n,
+                          const scal_pass_opts & o, std::string * err = nullptr,
+                          scal_tpc_pass_plan * plan_out = nullptr);
 
 // h1320 Item 3: the pass's own host cost, under GGML_GAUDI_SCAL_PASS_TIMING.
 // Unset / empty / exactly "0" = OFF (a string compare, not env_on); any other
@@ -851,7 +918,7 @@ inline bool scal_mme_list_cache_value_on(const char * v) {
 // record field the builder requires. Grouped, multi-record, deferred and
 // depth-2 passes return false and keep the uncached path. Pure and
 // device-free so the host test pins the boundary.
-inline bool scal_list_cache_mme_eligible(const scal_pass_opts & o, size_t n) {
+inline bool scal_list_cache_mme_eligible(const scal_pass_build_opts & o, size_t n) {
     if (o.mme_cb_deferred || o.mmes.size() != 1) {
         return false;
     }
@@ -887,7 +954,7 @@ inline bool scal_list_cache_mme_eligible(const scal_pass_opts & o, size_t n) {
 // with the MME list cache knob off such a pass never reaches the cache select
 // at all (the submit's cache_active is false), so the rule cannot change the
 // knob-unset path. Pure and device-free.
-inline bool scal_list_cache_mme_second_sighting_rule(const scal_pass_opts & o, size_t n) {
+inline bool scal_list_cache_mme_second_sighting_rule(const scal_pass_build_opts & o, size_t n) {
     return !o.mmes.empty() && scal_list_cache_mme_eligible(o, n);
 }
 
@@ -984,7 +1051,7 @@ class scal_list_cache {
     // that key. The verdict is still a full field-vs-material equality check, so
     // a key collision with differing material is a miss. Counts a hit on success.
     const scal_list_cache_entry * find_fast(uint64_t key, const scal_pass_chunk * chunks, size_t n,
-                                            const scal_pass_opts & build_opts, uint64_t recipe_base);
+                                            const scal_pass_build_opts & build_opts, uint64_t recipe_base);
     // The entry stored under `key`, without a verdict or a hit count (for
     // diagnostics/tests that need the entry's stored offset).
     const scal_list_cache_entry * peek(uint64_t key) const {
@@ -1019,6 +1086,10 @@ class scal_list_cache {
     // h1327: the buffer the per-pass key material is built into. Reused, so a
     // pass allocates nothing; its contents are valid until the next call.
     std::vector<uint8_t> & key_scratch() { return key_scratch_; }
+    // h1464 A13: reusable per-miss staging/program and builder scratch.
+    std::vector<uint8_t> & stage_scratch() { return stage_scratch_; }
+    std::vector<uint8_t> & program_scratch() { return program_scratch_; }
+    scal_build_scratch &    build_scratch() { return build_scratch_; }
 
   private:
     void commit_keyed(uint64_t key, const std::vector<uint8_t> & material, uint32_t off,
@@ -1032,6 +1103,9 @@ class scal_list_cache {
     // until the first eligible MME miss, so it costs nothing on TPC-only runs.
     std::unordered_set<uint64_t>            mme_seen_;
     std::vector<uint8_t>                     key_scratch_;
+    std::vector<uint8_t>                     stage_scratch_;
+    std::vector<uint8_t>                     program_scratch_;
+    scal_build_scratch                       build_scratch_;
 };
 
 // The exact bytes the key is derived from: (n, recipe_base, every option that
@@ -1047,12 +1121,12 @@ class scal_list_cache {
 // is appended, so the material is byte-identical to the pre-h1457 encoding.
 // Pure.
 std::vector<uint8_t> scal_list_cache_key_material(const scal_pass_chunk * chunks, size_t n,
-                                                  const scal_pass_opts & build_opts, uint64_t recipe_base);
+                                                  const scal_pass_build_opts & build_opts, uint64_t recipe_base);
 
 // h1327: the same bytes, appended to a caller-owned buffer (the submit builds
 // them into the cache's scratch, so a pass no longer allocates a vector).
 void scal_list_cache_key_material_into(std::vector<uint8_t> & m, const scal_pass_chunk * chunks, size_t n,
-                                       const scal_pass_opts & build_opts, uint64_t recipe_base);
+                                       const scal_pass_build_opts & build_opts, uint64_t recipe_base);
 
 // A word-wise 64-bit hash over the SAME canonical fields as
 // scal_list_cache_key_material_into (n, recipe_base, list_end, effective
@@ -1063,13 +1137,13 @@ void scal_list_cache_key_material_into(std::vector<uint8_t> & m, const scal_pass
 // can collide, and every lookup still verifies a full equality verdict against
 // the stored entry material.
 uint64_t scal_list_cache_key_fast_fields(const scal_pass_chunk * chunks, size_t n,
-                                         const scal_pass_opts & build_opts, uint64_t recipe_base);
+                                         const scal_pass_build_opts & build_opts, uint64_t recipe_base);
 
 // Full equality verdict for the fast path without building the material bytes:
 // does `material` equal exactly the canonical encoding of these fields? Pure.
 bool scal_list_cache_material_matches_fields(const std::vector<uint8_t> & material,
                                              const scal_pass_chunk * chunks, size_t n,
-                                             const scal_pass_opts & build_opts, uint64_t recipe_base);
+                                             const scal_pass_build_opts & build_opts, uint64_t recipe_base);
 
 // The device-free cache core: selects the plan and program for this pass. On a
 // miss (or with the cache disabled) it calls `build_stage` (which builds the
@@ -1087,7 +1161,7 @@ using scal_cache_build_stage_fn =
     std::function<bool(uint32_t off, scal_tpc_pass_plan * plan, std::vector<uint8_t> * program, std::string * err)>;
 
 bool scal_tpc_pass_cache_select(scal_list_cache & cache, const scal_pass_chunk * chunks, size_t n,
-                                const scal_pass_opts & build_opts, uint64_t recipe_base, uint32_t plain_off,
+                                const scal_pass_build_opts & build_opts, uint64_t recipe_base, uint32_t plain_off,
                                 scal_tpc_pass_plan * plan_out, const uint8_t ** program_ptr,
                                 std::vector<uint8_t> * built_program, const scal_cache_build_stage_fn & build_stage,
                                 std::string * err);
