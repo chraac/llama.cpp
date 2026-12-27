@@ -129,4 +129,11 @@ set(WORD_BUDGETS
     # 259 ops, slot lower bound 89. (The shipped dense gemv_q4_0_zp body on
     # the same tool is 96 cw / 202 words.)
     "moe_q4_0_slot_gemv_kc      94"
+
+    # h1458: the Q8_0 sibling of the device-routed MoE slot GEMV (own ELF).
+    # Re-derived from the build's artifact (container tpc-clang 2.7.33, -Wall
+    # -march=gaudi2 -O2) with docker-gaudi/tools/tpcasm_slots.py: 362 words,
+    # 3 loops; the binding innermost loop .LBB0_10 (16-pair 32-element block
+    # loop) is 39 cycle-words, 94 ops, slot lower bound 34.
+    "moe_q8_0_slot_gemv_kc      39"
 )

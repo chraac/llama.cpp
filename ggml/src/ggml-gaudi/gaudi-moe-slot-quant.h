@@ -20,11 +20,11 @@
  * THE SOFTWARE.
  */
 
-// gaudi-moe-slot-quant.h — h1458: the Q4_0 device-routed MoE slot lane's pure
-// geometry helpers. One source of truth for the contiguous per-tensor natural-
-// plane arena: the slice sizes, the expert slice offsets, and the {plane,
-// n_as} tensor views the slot kernel reads. Header-only, env-free, std
-// containers only.
+// gaudi-moe-slot-quant.h — h1458: the Q4_0 / Q8_0 device-routed MoE slot
+// lane's pure geometry helpers. One source of truth for the contiguous
+// per-tensor natural-plane arena: the slice sizes, the expert slice offsets,
+// and the {plane, n_as} tensor views the slot kernel reads. Header-only,
+// env-free, std containers only.
 
 #pragma once
 
@@ -45,10 +45,12 @@ namespace ggml::gaudi {
 inline constexpr uint32_t kMoeSlotQuantScratchSlots    = 2u;
 inline constexpr uint32_t kMoeSlotQuantScratchSlotBase = 0x41u;
 
-// One slot-eligible Q4_0 expert weight's arena geometry: [K, N, n_as] with
-// N a 256-row multiple (the kernel's padded row blocks and the predicate's
-// first-cut shape rule). w_q is n_as * (n_pad * K/2) bytes, w_d is n_as *
-// (n_pad * K/32) fp16 elements; slice e starts at e * plane size.
+// One slot-eligible expert weight's arena geometry: [K, N, n_as] with N a
+// 256-row multiple (the kernel's padded row blocks and the predicate's
+// first-cut shape rule). Q4_0: w_q is n_as * (n_pad * K/2) bytes, w_d is
+// n_as * (n_pad * K/32) fp16 elements; Q8_0: w_q is n_as * (n_pad * K) int8
+// bytes (272 MiB per tensor at the 35B shapes vs 144 MiB for Q4_0), same w_d.
+// Slice e starts at e * plane size in each arena.
 struct moe_slot_quant_arena_spec {
     uint32_t k              = 0;
     uint32_t n              = 0;
@@ -64,7 +66,8 @@ struct moe_slot_quant_arena_spec {
 
 inline bool moe_slot_quant_arena_spec_of(ggml_type t, uint32_t k, uint32_t n, uint32_t n_as,
                                          moe_slot_quant_arena_spec * out) {
-    if (out == nullptr || t != GGML_TYPE_Q4_0 || k == 0 || n == 0 || n_as < 2 || (n % 256u) != 0) {
+    if (out == nullptr || (t != GGML_TYPE_Q4_0 && t != GGML_TYPE_Q8_0) || k == 0 || n == 0 ||
+        n_as < 2 || (n % 256u) != 0) {
         return false;
     }
     moe::expert_repack_spec sp;
@@ -102,7 +105,8 @@ inline uint64_t moe_slot_quant_wd_slice_offset(const moe_slot_quant_arena_spec &
     return static_cast<uint64_t>(e) * static_cast<uint64_t>(s.wd_plane_elems);
 }
 
-// w_q view: dims {wq_plane_bytes, n_as}, element 1, strides {1, wq_plane_bytes}.
+// w_q view: dims {wq_plane_bytes, n_as}, element 1 (int8 bytes), strides
+// {1, wq_plane_bytes}.
 inline gaudi_tensor_view moe_slot_quant_wq_view(uint64_t va, const moe_slot_quant_arena_spec & s) {
     gaudi_tensor_view v = {};
     v.device_addr       = va;

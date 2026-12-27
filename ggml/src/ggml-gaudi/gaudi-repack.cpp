@@ -1840,13 +1840,13 @@ uint64_t gaudi_mxfp4_lut(ggml::gaudi::gaudi_dispatch_state & state, int fd) {
     return mxfp4_lut_ensure(state, fd);
 }
 
-// h1458: eager per-tensor fill of the Q4_0 slot lane's contiguous natural-plane
-// arena. Caller holds ar.mu and has checked the knob/type/geometry. Two
-// allocations hold ALL n_as expert slices (w_q, w_d); every slice is built
-// from the device weight in one pass, so once the arena exists every expert a
-// later token can route to is present and the pass-cache fold may replay the
-// node with new ids. Installs the arena on the tensor's extra and returns
-// expert `expert`'s slice through `out` (natural_hit for the dense
+// h1458: eager per-tensor fill of the Q4_0 / Q8_0 slot lane's contiguous
+// natural-plane arena. Caller holds ar.mu and has checked the knob/type/
+// geometry. Two allocations hold ALL n_as expert slices (w_q, w_d); every slice
+// is built from the device weight in one pass, so once the arena exists every
+// expert a later token can route to is present and the pass-cache fold may
+// replay the node with new ids. Installs the arena on the tensor's extra and
+// returns expert `expert`'s slice through `out` (natural_hit for the dense
 // host-grouped route still works: out->natural.src is the slice's device VA
 // and its two allocs point at this expert's slices inside the arena).
 static bool moe_slot_arena_ensure_locked(gaudi_arena & ar, int fd, const struct ggml_tensor * as, uint32_t expert,
@@ -1855,7 +1855,7 @@ static bool moe_slot_arena_ensure_locked(gaudi_arena & ar, int fd, const struct 
     moe_slot_quant_arena_state & st = ex->moe_slot_arena;
     if (st.has) {
         const bool match = st.entry.src == static_cast<uint64_t>(reinterpret_cast<uintptr_t>(as->data)) &&
-                           st.k == spec.k && st.n == spec.n && st.n_as == spec.n_as &&
+                           st.type == as->type && st.k == spec.k && st.n == spec.n && st.n_as == spec.n_as &&
                            st.entry.allocs.size() >= 2 && st.entry.allocs[0].va != 0 &&
                            st.entry.allocs[1].va != 0;
         if (match) {
@@ -1887,7 +1887,8 @@ static bool moe_slot_arena_ensure_locked(gaudi_arena & ar, int fd, const struct 
         host_wd.assign(static_cast<size_t>(spec.wd_total_bytes), 0);
         raw.resize(spec.src_bytes);
     } catch (const std::exception &) {
-        GGML_LOG_WARN("ggml-gaudi: Q4_0 slot arena: host buffer allocation failed (%llu B)\n",
+        GGML_LOG_WARN("ggml-gaudi: %s slot arena: host buffer allocation failed (%llu B)\n",
+                      ggml_type_name(as->type),
                       (unsigned long long) (spec.wq_total_bytes + spec.wd_total_bytes));
         return false;
     }
@@ -1895,7 +1896,7 @@ static bool moe_slot_arena_ensure_locked(gaudi_arena & ar, int fd, const struct 
         const uint64_t slice_va = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(as->data)) +
                                   static_cast<uint64_t>(e) * as->nb[2];
         if (!s.copy_d2h(raw.data(), slice_va, spec.src_bytes)) {
-            GGML_LOG_ERROR("ggml-gaudi: Q4_0 slot arena: reading %s[%u] failed\n",
+            GGML_LOG_ERROR("ggml-gaudi: %s slot arena: reading %s[%u] failed\n", ggml_type_name(as->type),
                            as->name[0] != '\0' ? as->name : "(unnamed)", e);
             return false;
         }
@@ -1903,7 +1904,8 @@ static bool moe_slot_arena_ensure_locked(gaudi_arena & ar, int fd, const struct 
         if (!moe_expert_repack_host(as->type, raw.data(), 0, 0, spec.k, spec.n, w_q, w_d, w_m, n_pad) ||
             n_pad != spec.n_pad || w_q.size() != spec.wq_plane_bytes ||
             w_d.size() != static_cast<size_t>(spec.wd_plane_elems) * 2u || !w_m.empty()) {
-            GGML_LOG_ERROR("ggml-gaudi: Q4_0 slot arena: host repack failed at expert %u\n", e);
+            GGML_LOG_ERROR("ggml-gaudi: %s slot arena: host repack failed at expert %u\n",
+                           ggml_type_name(as->type), e);
             return false;
         }
         std::memcpy(host_wq.data() + static_cast<size_t>(e) * spec.wq_plane_bytes, w_q.data(),
@@ -1914,14 +1916,14 @@ static bool moe_slot_arena_ensure_locked(gaudi_arena & ar, int fd, const struct 
     repack_alloc aq = repack_alloc_device(ar, fd, static_cast<size_t>(spec.wq_total_bytes));
     repack_alloc ad = repack_alloc_device(ar, fd, static_cast<size_t>(spec.wd_total_bytes));
     if (aq.va == 0 || ad.va == 0) {
-        GGML_LOG_WARN("ggml-gaudi: Q4_0 slot arena: %.1f MiB allocation failed — arena unavailable\n",
-                      (spec.wq_total_bytes + spec.wd_total_bytes) / 1024.0 / 1024.0);
+        GGML_LOG_WARN("ggml-gaudi: %s slot arena: %.1f MiB allocation failed — arena unavailable\n",
+                      ggml_type_name(as->type), (spec.wq_total_bytes + spec.wd_total_bytes) / 1024.0 / 1024.0);
         repack_release_allocs(fd, { aq, ad });
         return false;
     }
     if (!s.copy_h2d(aq.va, host_wq.data(), static_cast<size_t>(spec.wq_total_bytes)) ||
         !s.copy_h2d(ad.va, host_wd.data(), static_cast<size_t>(spec.wd_total_bytes))) {
-        GGML_LOG_ERROR("ggml-gaudi: Q4_0 slot arena: upload failed\n");
+        GGML_LOG_ERROR("ggml-gaudi: %s slot arena: upload failed\n", ggml_type_name(as->type));
         repack_release_allocs(fd, { aq, ad });
         return false;
     }
@@ -1930,11 +1932,12 @@ static bool moe_slot_arena_ensure_locked(gaudi_arena & ar, int fd, const struct 
     re.src  = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(as->data));
     re.allocs.push_back(aq);
     re.allocs.push_back(ad);
+    st.type = as->type;
     st.k    = spec.k;
     st.n    = spec.n;
     st.n_as = spec.n_as;
     entry_set(ar, st.entry, st.has, std::move(re));
-    GGML_LOG_INFO("ggml-gaudi: Q4_0 slot arena %s: %u experts, %.1f + %.1f MiB\n",
+    GGML_LOG_INFO("ggml-gaudi: %s slot arena %s: %u experts, %.1f + %.1f MiB\n", ggml_type_name(as->type),
                   as->name[0] != '\0' ? as->name : "(unnamed)", spec.n_as, spec.wq_total_bytes / 1024.0 / 1024.0,
                   spec.wd_total_bytes / 1024.0 / 1024.0);
     const uint64_t slice_va = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(as->data)) +
@@ -1951,10 +1954,11 @@ static bool moe_slot_arena_ensure_locked(gaudi_arena & ar, int fd, const struct 
     return true;
 }
 
-// h1458: on-demand entry for the slot dispatch's first pass. Same fill and
-// stale-check path as the host-grouped route's eager first-expert fill; the
-// caller has already checked the shape predicate and device residency. Returns
-// true iff the complete arena is presented after the call.
+// h1458: on-demand entry for the slot dispatch's first pass (Q4_0 or Q8_0).
+// Same fill and stale-check path as the host-grouped route's eager first-
+// expert fill; the caller has already checked the shape predicate (including
+// the type's slot knob) and device residency. Returns true iff the complete
+// arena is presented after the call.
 bool gaudi_moe_slot_quant_arena_ensure(gaudi_arena & ar, int fd, const struct ggml_tensor * as) {
     if (as == nullptr || fd < 0 || as->data == nullptr || as->ne[0] <= 0 || as->ne[1] <= 0 ||
         as->ne[2] <= 0) {
@@ -2009,19 +2013,26 @@ bool gaudi_moe_expert_repack(gaudi_arena & ar, int fd, const struct ggml_tensor 
         no_repack_slot(as);
         return false;
     }
-    // h1458: under the slot knob, a slot-eligible Q4_0 expert tensor gets its
-    // full contiguous arena on the first expert repack; the dense
-    // host-grouped route still executes on the returned slice until the
+    // h1458: under the type's slot knob, a slot-eligible Q4_0 / Q8_0 expert
+    // tensor gets its full contiguous arena on the first expert repack; the
+    // dense host-grouped route still executes on the returned slice until the
     // predicate sees the complete arena. The slot dispatch also calls the same
-    // fill on demand when it runs before any host-grouped repack.
-    if (as->type == GGML_TYPE_Q4_0 && backend_knobs::instance().moe_slot_quant()) {
+    // fill on demand when it runs before any host-grouped repack. The two
+    // knobs are independent: GGML_GAUDI_MOE_SLOT_QUANT for Q4_0,
+    // GGML_GAUDI_MOE_SLOT_QUANT_Q8 for Q8_0 (both default ON, exactly "0"
+    // off).
+    const bool slot_type = as->type == GGML_TYPE_Q4_0 || as->type == GGML_TYPE_Q8_0;
+    const bool slot_knob = as->type == GGML_TYPE_Q8_0 ? backend_knobs::instance().moe_slot_quant_q8()
+                                                      : backend_knobs::instance().moe_slot_quant();
+    if (slot_type && slot_knob) {
         moe_slot_quant_arena_spec aspec;
         if (moe_slot_quant_arena_spec_of(as->type, k, n, static_cast<uint32_t>(as->ne[2]), &aspec)) {
             if (moe_slot_arena_ensure_locked(ar, fd, as, expert, aspec, ex, out)) {
                 return true;
             }
-            GGML_LOG_WARN("ggml-gaudi: moe expert repack: Q4_0 slot arena failed for %s; falling back to "
-                          "per-expert planes\n", as->name[0] != '\0' ? as->name : "(unnamed)");
+            GGML_LOG_WARN("ggml-gaudi: moe expert repack: %s slot arena failed for %s; falling back to "
+                          "per-expert planes\n", ggml_type_name(as->type),
+                          as->name[0] != '\0' ? as->name : "(unnamed)");
         }
     }
     try {

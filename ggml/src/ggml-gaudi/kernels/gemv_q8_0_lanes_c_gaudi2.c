@@ -34,7 +34,11 @@
 // prices this body; the selection seam is GGML_GAUDI_Q8_KERNEL=
 // ggml_gemv_q8_0_lanes_c (decode-only; the decode name seam accepts any body).
 
+#if defined(GAUDI_H1441_HOST_TWIN)
+#include "../tests/h1441-host-twin-shim.h"
+#else
 #include "sync_gaudi2.h"
+#endif
 
 void main(tensor x_q, tensor x_d, tensor w_q, tensor w_d, tensor output, tensor mailbox, tensor dep_idx, tensor word)
 {

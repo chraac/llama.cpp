@@ -1715,10 +1715,58 @@ TEST(GaudiMoeSlotQuant, ArenaSpecOffsetsAndViews) {
     EXPECT_EQ(wd.strides[1], g.wd_plane_elems);
     EXPECT_EQ(gaudi_view_span_bytes(wd), g.wd_total_bytes);
 
-    // refusals: the first cut is Q4_0, n_as > 1, K % 32 == 0, N % 256 == 0,
+    // h1458 Q8_0 sibling: same geometry (N_pad, B, w_d plane) as Q4_0, w_q is
+    // one int8 per weight instead of two 4-bit codes. 272 MiB per tensor at
+    // either fixture shape (256 experts x 1.0625 MiB): w_q 256 MiB + w_d
+    // 16 MiB = 285,212,672 B. Both projections keep the same totals (K*N is
+    // the same 1,048,576-element slice).
+    moe_slot_quant_arena_spec q8g;
+    ASSERT_TRUE(moe_slot_quant_arena_spec_of(GGML_TYPE_Q8_0, 2048, 512, 256, &q8g));
+    EXPECT_EQ(q8g.k, 2048u);
+    EXPECT_EQ(q8g.n, 512u);
+    EXPECT_EQ(q8g.n_pad, 512u);
+    EXPECT_EQ(q8g.n_as, 256u);
+    EXPECT_EQ(q8g.nb, 64u);
+    EXPECT_EQ(q8g.src_bytes, 512u * 64u * 34u);
+    EXPECT_EQ(q8g.wq_plane_bytes, 1048576u);  // 512 rows x 2048 int8
+    EXPECT_EQ(q8g.wd_plane_elems, 32768u);    // 512 rows x 64 blocks fp16
+    EXPECT_EQ(q8g.wq_total_bytes, 256ull * 1048576ull);         // 256 MiB
+    EXPECT_EQ(q8g.wd_total_bytes, 256ull * 65536ull);           // 16 MiB
+    EXPECT_EQ(q8g.wq_total_bytes + q8g.wd_total_bytes, 256ull * 1114112ull);
+    EXPECT_EQ(q8g.wq_total_bytes + q8g.wd_total_bytes, 272ull << 20);  // 272 MiB/tensor
+
+    moe_slot_quant_arena_spec q8d;
+    ASSERT_TRUE(moe_slot_quant_arena_spec_of(GGML_TYPE_Q8_0, 512, 2048, 256, &q8d));
+    EXPECT_EQ(q8d.n_pad, 2048u);
+    EXPECT_EQ(q8d.nb, 16u);
+    EXPECT_EQ(q8d.src_bytes, 2048u * 16u * 34u);
+    EXPECT_EQ(q8d.wq_plane_bytes, q8g.wq_plane_bytes);
+    EXPECT_EQ(q8d.wd_plane_elems, q8g.wd_plane_elems);
+    EXPECT_EQ(q8d.wq_total_bytes, q8g.wq_total_bytes);
+    EXPECT_EQ(q8d.wd_total_bytes, q8g.wd_total_bytes);
+
+    // the Q8_0 {plane, n_as} descriptors carry the same strides with the wider
+    // w_q plane
+    const gaudi_tensor_view q8wq = moe_slot_quant_wq_view(base, q8g);
+    EXPECT_EQ(q8wq.element_size, 1u);
+    EXPECT_EQ(q8wq.dims[0], 1048576u);
+    EXPECT_EQ(q8wq.dims[1], 256u);
+    EXPECT_EQ(q8wq.strides[0], 1u);
+    EXPECT_EQ(q8wq.strides[1], 1048576u);
+    EXPECT_EQ(gaudi_view_span_bytes(q8wq), q8g.wq_total_bytes);
+    const gaudi_tensor_view q8wd = moe_slot_quant_wd_view(base + q8g.wq_total_bytes, q8g);
+    EXPECT_EQ(q8wd.element_size, 2u);
+    EXPECT_EQ(q8wd.dims[0], 32768u);
+    EXPECT_EQ(q8wd.dims[1], 256u);
+    EXPECT_EQ(q8wd.strides[0], 1u);
+    EXPECT_EQ(q8wd.strides[1], 32768u);
+    EXPECT_EQ(gaudi_view_span_bytes(q8wd), q8g.wd_total_bytes);
+    EXPECT_EQ(moe_slot_quant_wq_slice_offset(q8g, 255) + q8g.wq_plane_bytes, q8g.wq_total_bytes);
+    EXPECT_EQ(moe_slot_quant_wd_slice_offset(q8g, 255), 255ull * 32768ull);
+
+    // refusals: Q4_0 and Q8_0 only, n_as > 1, K % 32 == 0, N % 256 == 0,
     // and the totals must fit the 32-bit launcher fields.
     moe_slot_quant_arena_spec bad;
-    EXPECT_FALSE(moe_slot_quant_arena_spec_of(GGML_TYPE_Q8_0, 2048, 512, 256, &bad));
     EXPECT_FALSE(moe_slot_quant_arena_spec_of(GGML_TYPE_F32, 2048, 512, 256, &bad));
     EXPECT_FALSE(moe_slot_quant_arena_spec_of(GGML_TYPE_Q4_0, 2048, 512, 1, &bad));
     EXPECT_FALSE(moe_slot_quant_arena_spec_of(GGML_TYPE_Q4_0, 2048, 512, 0, &bad));
@@ -1726,6 +1774,9 @@ TEST(GaudiMoeSlotQuant, ArenaSpecOffsetsAndViews) {
     EXPECT_FALSE(moe_slot_quant_arena_spec_of(GGML_TYPE_Q4_0, 48, 512, 256, &bad));
     EXPECT_FALSE(moe_slot_quant_arena_spec_of(GGML_TYPE_Q4_0, 0, 512, 256, &bad));
     EXPECT_FALSE(moe_slot_quant_arena_spec_of(GGML_TYPE_Q4_0, 2048, 0, 256, &bad));
+    EXPECT_FALSE(moe_slot_quant_arena_spec_of(GGML_TYPE_Q8_0, 2048, 300, 256, &bad));
+    EXPECT_FALSE(moe_slot_quant_arena_spec_of(GGML_TYPE_Q8_0, 48, 512, 256, &bad));
+    EXPECT_FALSE(moe_slot_quant_arena_spec_of(GGML_TYPE_Q8_0, 2048, 512, 1, &bad));
 }
 
 TEST(GaudiMoeSlotQuant, ArenaStateClearsFieldsOnInvalidation) {
@@ -1736,6 +1787,7 @@ TEST(GaudiMoeSlotQuant, ArenaStateClearsFieldsOnInvalidation) {
     ex.moe_slot_arena.entry.allocs = { repack_alloc{ 0, 0x1000, 0, true, nullptr },
                                        repack_alloc{ 0, 0x2000, 0, true, nullptr } };
     ex.moe_slot_arena.has  = true;
+    ex.moe_slot_arena.type = GGML_TYPE_Q8_0;
     ex.moe_slot_arena.k    = 2048;
     ex.moe_slot_arena.n    = 512;
     ex.moe_slot_arena.n_as = 256;
@@ -1745,6 +1797,7 @@ TEST(GaudiMoeSlotQuant, ArenaStateClearsFieldsOnInvalidation) {
     // arena can never pass moe_slot_quant_arena_present.
     ex.moe_slot_arena.clear();
     EXPECT_FALSE(ex.moe_slot_arena.has);
+    EXPECT_EQ(ex.moe_slot_arena.type, GGML_TYPE_Q4_0);
     EXPECT_EQ(ex.moe_slot_arena.entry.fd, -1);
     EXPECT_EQ(ex.moe_slot_arena.entry.src, 0ull);
     EXPECT_TRUE(ex.moe_slot_arena.entry.allocs.empty());

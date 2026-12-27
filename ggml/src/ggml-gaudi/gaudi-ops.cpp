@@ -7174,15 +7174,18 @@ static int moe_slot_tpc_dispatch(ggml::gaudi::launcher & l, ggml_tensor * dst) {
 }
 
 // ---------------------------------------------------------------------------
-// h1458: the Q4_0 device-routed MoE slot path beside route C. Predicate:
-// moe_slot_quant_node (gaudi-moe-slot-gate.h, shared with the pass fold).
-// Two launches per node, no host ids read, no host grouping, no control h2d,
-// no scatter and no skipped-slot host zeroing:
+// h1458: the Q4_0 / Q8_0 device-routed MoE slot path beside route C.
+// Predicate: moe_slot_quant_node (gaudi-moe-slot-gate.h, shared with the pass
+// fold; Q4_0 under GGML_GAUDI_MOE_SLOT_QUANT, Q8_0 under
+// GGML_GAUDI_MOE_SLOT_QUANT_Q8; both default ON, exactly "0" off). Two
+// launches per node, no host ids read, no
+// host grouping, no control h2d, no scatter and no skipped-slot host zeroing:
 //   1. ggml_quantize_q8_1 over b's columns (one launch: x_q {K,b_rows},
 //      x_d {K/32,b_rows}); self-contained, no amax launch.
-//   2. ggml_moe_q4_0_slot_gemv_kc over n_used * (N/256) items, reading the
-//      tensor-level {plane, n_as} arena and the ids at their tensor address,
-//      writing dst[row, slot] directly.
+//   2. ggml_moe_q4_0_slot_gemv_kc (Q4_0) / ggml_moe_q8_0_slot_gemv_kc (Q8_0)
+//      over n_used * (N/256) items, reading the tensor-level {plane, n_as}
+//      arena and the ids at their tensor address, writing dst[row, slot]
+//      directly.
 // The pair joins the surrounding pass (GGML_GAUDI_MOE_SLOT_MERGE, default ON)
 // and takes activation scratch from two alternating tag pairs so gate and up do
 // not WAR-serialize in one pass.
@@ -7214,6 +7217,7 @@ static int moe_slot_quant_dispatch(ggml::gaudi::launcher & l, ggml::gaudi::gaudi
         return -1;
     }
     const ggml_tensor * as              = dst->src[0];
+    const bool          is_q8           = as->type == GGML_TYPE_Q8_0;
     const bool          device_resident = as->data != nullptr && as->buffer != nullptr &&
                                           !ggml_backend_buffer_is_host(as->buffer);
     if (!moe_slot_quant_dispatch_ready(dst, l.real_device(), device_resident, [&]() {
@@ -7234,16 +7238,17 @@ static int moe_slot_quant_dispatch(ggml::gaudi::launcher & l, ggml::gaudi::gaudi
     moe_slot_quant_arena_spec spec;
     if (!moe_slot_quant_arena_spec_of(as->type, static_cast<uint32_t>(K), static_cast<uint32_t>(N),
                                       static_cast<uint32_t>(n_as), &spec)) {
-        GGML_LOG_ERROR("ggml-gaudi: moe-id slot-q4: shape refused by arena spec\n");
+        GGML_LOG_ERROR("ggml-gaudi: moe-id slot-quant: shape refused by arena spec\n");
         return 0;  // fallback to the shipped host-grouped route
     }
     const gaudi_tensor_extra * ex = static_cast<const gaudi_tensor_extra *>(as->extra);
     if (ex == nullptr || !ex->moe_slot_arena.has || ex->moe_slot_arena.entry.src !=
                                                          static_cast<uint64_t>(reinterpret_cast<uintptr_t>(as->data)) ||
         ex->moe_slot_arena.entry.allocs.size() < 2 || ex->moe_slot_arena.entry.allocs[0].va == 0 ||
-        ex->moe_slot_arena.entry.allocs[1].va == 0 || ex->moe_slot_arena.k != spec.k ||
-        ex->moe_slot_arena.n != spec.n || ex->moe_slot_arena.n_as != spec.n_as) {
-        GGML_LOG_ERROR("ggml-gaudi: moe-id slot-q4: plane arena unavailable\n");
+        ex->moe_slot_arena.entry.allocs[1].va == 0 || ex->moe_slot_arena.type != as->type ||
+        ex->moe_slot_arena.k != spec.k || ex->moe_slot_arena.n != spec.n ||
+        ex->moe_slot_arena.n_as != spec.n_as) {
+        GGML_LOG_ERROR("ggml-gaudi: moe-id slot-quant: plane arena unavailable\n");
         return 0;  // fallback to the shipped host-grouped route
     }
     const uint64_t wq_va  = ex->moe_slot_arena.entry.allocs[0].va;
@@ -7254,7 +7259,7 @@ static int moe_slot_quant_dispatch(ggml::gaudi::launcher & l, ggml::gaudi::gaudi
     // by P1a (the F8 route-C precedent), a device tensor is its own VA.
     const uint64_t ids_va = gaudi_tensor_addr(ids, fd);
     if (b_va == 0 || dst_va == 0 || ids_va == 0) {
-        GGML_LOG_ERROR("ggml-gaudi: moe-id slot-q4: an operand has no device address\n");
+        GGML_LOG_ERROR("ggml-gaudi: moe-id slot-quant: an operand has no device address\n");
         return -1;
     }
     const uint32_t k_u      = static_cast<uint32_t>(K);
@@ -7274,7 +7279,7 @@ static int moe_slot_quant_dispatch(ggml::gaudi::launcher & l, ggml::gaudi::gaudi
     const uint64_t xq_va    = l.scratch_slot(xq_tag, xq_bytes);
     const uint64_t xd_va    = l.scratch_slot(xd_tag, xd_bytes);
     if (xq_va == 0 || xd_va == 0) {
-        GGML_LOG_ERROR("ggml-gaudi: moe-id slot-q4: activation scratch unavailable (%zu + %zu B)\n", xq_bytes,
+        GGML_LOG_ERROR("ggml-gaudi: moe-id slot-quant: activation scratch unavailable (%zu + %zu B)\n", xq_bytes,
                        xd_bytes);
         return -1;
     }
@@ -7289,13 +7294,13 @@ static int moe_slot_quant_dispatch(ggml::gaudi::launcher & l, ggml::gaudi::gaudi
         l.exempt_graph_from_op_cut();
     }
     if (!merge && l.flush_pass() != 0) {
-        GGML_LOG_ERROR("ggml-gaudi: moe-id slot-q4: pass flush before failed\n");
+        GGML_LOG_ERROR("ggml-gaudi: moe-id slot-quant: pass flush before failed\n");
         return -1;
     }
     {
         const uint64_t need = static_cast<uint64_t>(l.batch_arena_op_bytes(fp8::kClaimParts)) * 2u;
         if (need != 0 && (merge ? l.ensure_batch_arena_lazy(need) : l.ensure_batch_arena(need)) != 0) {
-            GGML_LOG_ERROR("ggml-gaudi: moe-id slot-q4: arena reservation failed (need %llu B)\n",
+            GGML_LOG_ERROR("ggml-gaudi: moe-id slot-quant: arena reservation failed (need %llu B)\n",
                            (unsigned long long) need);
             return -1;
         }
@@ -7317,14 +7322,14 @@ static int moe_slot_quant_dispatch(ggml::gaudi::launcher & l, ggml::gaudi::gaudi
         q.n_outputs         = 2;
         ggml::gaudi::timing::get().quant_launches++;
         if (l.launch(q) != 0) {
-            GGML_LOG_ERROR("ggml-gaudi: moe-id slot-q4: activation quant launch failed\n");
+            GGML_LOG_ERROR("ggml-gaudi: moe-id slot-quant: activation quant launch failed\n");
             return -1;
         }
     }
-    // -- fused device-routed Q4_0 slot GEMV
+    // -- fused device-routed Q4_0 / Q8_0 slot GEMV
     {
         gaudi_launch_desc d = {};
-        d.kernel_name       = "ggml_moe_q4_0_slot_gemv_kc";
+        d.kernel_name       = is_q8 ? "ggml_moe_q8_0_slot_gemv_kc" : "ggml_moe_q4_0_slot_gemv_kc";
         d.index_space[0]    = n_used_u * (spec.n_pad / 256u);
         d.index_space[1]    = 1u;
         d.parts_hint        = 24u;
@@ -7342,20 +7347,21 @@ static int moe_slot_quant_dispatch(ggml::gaudi::launcher & l, ggml::gaudi::gaudi
         // dst {N, n_used} f32: slot s is column s (element offset s*N)
         d.tensors[5] = fp8_tensor_view(dst_va, n_u, n_used_u, 4);
         if (l.launch(d) != 0) {
-            GGML_LOG_ERROR("ggml-gaudi: moe-id slot-q4: slot GEMV launch failed\n");
+            GGML_LOG_ERROR("ggml-gaudi: moe-id slot-quant: slot GEMV launch failed\n");
             return -1;
         }
     }
     if (!merge && l.flush_pass() != 0) {
-        GGML_LOG_ERROR("ggml-gaudi: moe-id slot-q4: pass flush after failed\n");
+        GGML_LOG_ERROR("ggml-gaudi: moe-id slot-quant: pass flush after failed\n");
         return -1;
     }
     moe_tm.moe_passes += static_cast<size_t>(l.pass_count() - moe_pass0);
     if (ok.claim_trace()) {
-        GGML_LOG_INFO("ggml-gaudi: moe-id slot-q4: MUL_MAT_ID %s engaged (Q4_0, N=%u K=%u n_as=%u, n_used %u, "
+        GGML_LOG_INFO("ggml-gaudi: moe-id slot-quant: MUL_MAT_ID %s engaged (%s, N=%u K=%u n_as=%u, n_used %u, "
                       "b_rows %u, %u experts, arena 0x%llx/0x%llx, ids on device, 2 launches)\n",
-                      dst->name[0] != '\0' ? dst->name : "(unnamed)", n_u, k_u, n_as_u, n_used_u, b_rows_u,
-                      spec.n_as, (unsigned long long) wq_va, (unsigned long long) wd_va);
+                      dst->name[0] != '\0' ? dst->name : "(unnamed)", ggml_type_name(as->type), n_u, k_u,
+                      n_as_u, n_used_u, b_rows_u, spec.n_as, (unsigned long long) wq_va,
+                      (unsigned long long) wd_va);
     }
     return 1;
 }
@@ -7434,7 +7440,7 @@ static bool gaudi_compute_mul_mat_id(ggml::gaudi::launcher &             l,
             return true;
         }
     }
-    // h1458: the Q4_0 device-routed slot path, beside route C.
+    // h1458: the Q4_0 / Q8_0 device-routed slot path, beside route C.
     {
         const int qslot_rc = moe_slot_quant_dispatch(l, state, dst);
         if (qslot_rc < 0) {

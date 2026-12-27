@@ -185,4 +185,10 @@ set(SPILL_BUDGETS
     # contains zero st_l/ld_l. 0 VLM is the hard gate and holds (same
     # SLM-setup-only class recorded for gemv_q4_0_lanes_gu / splitk4).
     "moe_q4_0_slot_gemv_kc        20  0 64"
+    # h1458: the Q8_0 sibling of the device-routed MoE slot GEMV (own ELF).
+    # Measured from the build artifact (container tpc-clang 2.7.33, -Wall
+    # -march=gaudi2 -O2) at lane 96812dfca9: 21 VRF, 0 B VLM spill, 36 B SLM
+    # spill; the dense gemv_q8_0_lanes_c body is 21 / 0 / 52. 0 VLM is the hard
+    # gate and holds (no st_l/ld_l in the .tpcasm).
+    "moe_q8_0_slot_gemv_kc        21  0 36"
 )

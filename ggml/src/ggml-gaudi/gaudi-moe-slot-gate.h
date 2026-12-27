@@ -179,13 +179,28 @@ inline bool moe_slot_tpc_node(const ggml_tensor * node) {
 }
 
 // ---------------------------------------------------------------------------
-// h1458: the Q4_0 device-routed slot path's form/predicate. Same two callers
-// as route C: the dispatch (moe_slot_quant_dispatch in gaudi-ops.cpp) and the
-// pass-cache fold (gaudi-pass-node-content-dependent in gaudi-pass-fold.h).
-// Pure, no env read, no device access.
+// h1458: the Q4_0 / Q8_0 device-routed slot path's form/predicate. Same two
+// callers as route C: the dispatch (moe_slot_quant_dispatch in gaudi-ops.cpp)
+// and the pass-cache fold (gaudi-pass-node-content-dependent in
+// gaudi-pass-fold.h). Pure, no env read, no device access.
+//
+// The type-specific knob is resolved ONCE through the backend_knobs table:
+//   - GGML_GAUDI_MOE_SLOT_QUANT    : Q4_0, default ON (not_zero form);
+//   - GGML_GAUDI_MOE_SLOT_QUANT_Q8 : Q8_0, default ON (not_zero form).
+// The two knobs are independent: one never admits the other's type.
 // ---------------------------------------------------------------------------
+inline bool moe_slot_quant_enabled(ggml_type t) {
+    if (t == GGML_TYPE_Q4_0) {
+        return backend_knobs::instance().moe_slot_quant();
+    }
+    if (t == GGML_TYPE_Q8_0) {
+        return backend_knobs::instance().moe_slot_quant_q8();
+    }
+    return false;
+}
+
 inline bool moe_slot_quant_weight_form(const ggml_tensor * w) {
-    if (w == nullptr || w->type != GGML_TYPE_Q4_0 || w->ne[3] != 1) {
+    if (w == nullptr || (w->type != GGML_TYPE_Q4_0 && w->type != GGML_TYPE_Q8_0) || w->ne[3] != 1) {
         return false;
     }
     if (w->ne[0] <= 0 || w->ne[1] <= 0 || w->ne[2] <= 1) {
@@ -207,11 +222,12 @@ inline bool moe_slot_quant_weight_form(const ggml_tensor * w) {
     return true;
 }
 
-// The tensor-level plane arena present and complete for w. It is built for all
-// experts either eagerly by the host-grouped route's first expert repack or on
-// demand by the slot dispatch (gaudi_moe_slot_quant_arena_ensure), so a valid
-// arena is all the kernel needs; completeness is a tensor property, never
-// dependent on the token's ids.
+// The tensor-level plane arena present and complete for w (Q4_0 or Q8_0). It
+// is built for all experts either eagerly by the host-grouped route's first
+// expert repack or on demand by the slot dispatch
+// (gaudi_moe_slot_quant_arena_ensure), so a valid arena is all the kernel
+// needs; completeness is a tensor property, never dependent on the token's
+// ids.
 inline bool moe_slot_quant_arena_present(const ggml_tensor * w) {
     if (w == nullptr || w->data == nullptr) {
         return false;
@@ -231,30 +247,31 @@ inline bool moe_slot_quant_arena_present(const ggml_tensor * w) {
                                       static_cast<uint32_t>(w->ne[2]), &spec)) {
         return false;
     }
-    return st.k == spec.k && st.n == spec.n && st.n_as == spec.n_as;
+    return st.type == w->type && st.k == spec.k && st.n == spec.n && st.n_as == spec.n_as;
 }
 
-// The shape half of the Q4_0 slot-path predicate. True iff `node` has the
-// geometry, types and knob state the Q4_0 slot kernel can serve, ignoring
-// whether the tensor-level arena exists yet. The dispatch uses this first and
-// fills the arena on demand (gaudi_moe_slot_quant_arena_ensure) when the
-// weight is device-resident; the full predicate below still requires the
+// The shape half of the Q4_0 / Q8_0 slot-path predicate. True iff `node` has
+// the geometry, types and knob state the quantized slot kernel can serve,
+// ignoring whether the tensor-level arena exists yet. The dispatch uses this
+// first and fills the arena on demand (gaudi_moe_slot_quant_arena_ensure) when
+// the weight is device-resident; the full predicate below still requires the
 // completed arena. Pure, no device access and no environment read.
-// Conditions: the strict opt-in knob on; Q4_0 [K, N, n_as] with the quantized
-// dense-row form and N % 256 == 0; n_tok == 1; b dense F32 [K, b_rows, 1]; ids
-// I32 [n_used, 1] whole-int32 strides, n_used % b_rows == 0; dst dense F32
-// [N, n_used, 1]; no scale side tensors.
+// Conditions: the weight type's own knob on (moe_slot_quant_enabled); Q4_0 or
+// Q8_0 [K, N, n_as] with the quantized dense-row form and N % 256 == 0;
+// n_tok == 1; b dense F32 [K, b_rows, 1]; ids I32 [n_used, 1] whole-int32
+// strides, n_used % b_rows == 0; dst dense F32 [N, n_used, 1]; no scale side
+// tensors.
 inline bool moe_slot_quant_shape_ok(const ggml_tensor * node) {
     if (node == nullptr || node->op != GGML_OP_MUL_MAT_ID) {
         return false;
     }
-    if (!backend_knobs::instance().moe_slot_quant()) {
+    const ggml_tensor * as = node->src[0];
+    if (as == nullptr || !moe_slot_quant_enabled(as->type)) {
         return false;
     }
-    const ggml_tensor * as  = node->src[0];
     const ggml_tensor * b   = node->src[1];
     const ggml_tensor * ids = node->src[2];
-    if (as == nullptr || b == nullptr || ids == nullptr) {
+    if (b == nullptr || ids == nullptr) {
         return false;
     }
     if (!moe_slot_quant_weight_form(as)) {
@@ -288,11 +305,12 @@ inline bool moe_slot_quant_shape_ok(const ggml_tensor * node) {
                                         static_cast<uint32_t>(N), static_cast<uint32_t>(n_as), &spec);
 }
 
-// The shared MUL_MAT_ID Q4_0 slot-path predicate. True iff `node` takes the
-// quantized device-routed slot path: the shape conditions above plus the
-// completed tensor-level plane arena. Called by the pass-cache
-// content-dependence rule and re-checked by the dispatch after the on-demand
-// arena fill; pure, no device access and no environment read.
+// The shared MUL_MAT_ID quantized slot-path predicate. True iff `node` takes
+// the quantized device-routed slot path (Q4_0 or Q8_0 under its own knob):
+// the shape conditions above plus the completed tensor-level plane arena.
+// Called by the pass-cache content-dependence rule and re-checked by the
+// dispatch after the on-demand arena fill; pure, no device access and no
+// environment read.
 inline bool moe_slot_quant_node(const ggml_tensor * node) {
     if (!moe_slot_quant_shape_ok(node)) {
         return false;

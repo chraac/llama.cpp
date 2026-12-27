@@ -910,22 +910,24 @@ struct quant_slot_fixture {
             ggml::gaudi::repack_alloc{ 0, base + 0x1000, 0, true, nullptr },
         };
         ex.moe_slot_arena.has  = true;
+        ex.moe_slot_arena.type = w->type;
         ex.moe_slot_arena.k    = (uint32_t) w->ne[0];
         ex.moe_slot_arena.n    = (uint32_t) w->ne[1];
         ex.moe_slot_arena.n_as = (uint32_t) w->ne[2];
     }
 
-    quant_slot_fixture(tensor_pool & pool, int64_t K = 2048, int64_t N = 512, int64_t b_rows = 1)
+    quant_slot_fixture(tensor_pool & pool, int64_t K = 2048, int64_t N = 512, int64_t b_rows = 1,
+                       ggml_type wtype = GGML_TYPE_Q4_0)
         : g(pool) {
         constexpr int64_t n_as   = 256;
         constexpr int64_t n_used = 8;
-        w        = g.make(GGML_OP_NONE, GGML_TYPE_Q4_0, 1);
+        w        = g.make(GGML_OP_NONE, wtype, 1);
         w->ne[0] = K;
         w->ne[1] = N;
         w->ne[2] = n_as;
         w->ne[3] = 1;
-        w->nb[0] = ggml_type_size(GGML_TYPE_Q4_0);
-        w->nb[1] = ggml_row_size(GGML_TYPE_Q4_0, K);
+        w->nb[0] = ggml_type_size(wtype);
+        w->nb[1] = ggml_row_size(wtype, K);
         w->nb[2] = w->nb[1] * (size_t) N;
         w->nb[3] = w->nb[2] * (size_t) n_as;
         install_arena();
@@ -1026,12 +1028,15 @@ TEST(GaudiPassFold, SlotQuantMulMatIdFoldsAndHostGroupedRefused) {
         EXPECT_FALSE(moe_slot_quant_node(f.moe)) << what;
         EXPECT_TRUE(gaudi_pass_graph_content_dependent(nodes.data(), (int) nodes.size())) << what;
     };
-    // non-Q4_0 weight type
+    // non-Q4_0 weight type under the Q4 knob alone (Q8_0's own knob is held
+    // OFF here)
     {
+        env_writer::setenv("GGML_GAUDI_MOE_SLOT_QUANT_Q8", "0", 1);
         const ggml_type saved = f.w->type;
         f.w->type             = GGML_TYPE_Q8_0;
         expect_refused("Q8_0 weight");
         f.w->type = saved;
+        env_writer::unsetenv("GGML_GAUDI_MOE_SLOT_QUANT_Q8");
     }
     // N not a 256 multiple
     {
@@ -1318,6 +1323,412 @@ TEST(GaudiPassFold, SlotQuantOnDemandFillAfterInvalidation) {
     EXPECT_TRUE(moe_slot_quant_node(f.moe));
 
     env_writer::unsetenv("GGML_GAUDI_MOE_SLOT_QUANT");
+}
+
+// h1458: the Q8_0 sibling of the quantized slot predicate. Knob
+// GGML_GAUDI_MOE_SLOT_QUANT_Q8 (default ON since the flagless flip; unset,
+// empty and any value but exactly "0" are ON, "0" is the opt-out), the same
+// shared predicate (moe_slot_quant_node) the fold and the dispatch call,
+// independent of the Q4_0 knob. A qualifying Q8_0 slot node (arena present)
+// folds/stores/replays; the Q4_0 knob alone never admits it.
+TEST(GaudiPassFold, SlotQuantQ8MulMatIdFoldsAndHostGroupedRefused) {
+    using namespace ggml::gaudi;
+
+    // not_zero form: unset, empty and any value but exactly "0" are ON;
+    // exactly "0" is OFF.
+    env_writer::unsetenv("GGML_GAUDI_MOE_SLOT_QUANT_Q8");
+    EXPECT_TRUE(backend_knobs::instance().moe_slot_quant_q8()) << "unset defaults ON";
+    env_writer::setenv("GGML_GAUDI_MOE_SLOT_QUANT_Q8", "", 1);
+    EXPECT_TRUE(backend_knobs::instance().moe_slot_quant_q8()) << "empty is ON";
+    env_writer::setenv("GGML_GAUDI_MOE_SLOT_QUANT_Q8", "0", 1);
+    EXPECT_FALSE(backend_knobs::instance().moe_slot_quant_q8()) << "\"0\" is OFF";
+    env_writer::setenv("GGML_GAUDI_MOE_SLOT_QUANT_Q8", "1", 1);
+    EXPECT_TRUE(backend_knobs::instance().moe_slot_quant_q8()) << "\"1\" is ON";
+
+    tensor_pool  g(16);
+    quant_slot_fixture f(g, /*K=*/2048, /*N=*/512, /*b_rows=*/1, GGML_TYPE_Q8_0);
+    ggml_tensor * mat = g.make(GGML_OP_MUL_MAT, GGML_TYPE_F32, 9);
+    std::vector<ggml_tensor *> nodes = { mat, f.moe, mat };
+
+    // Default unset: the Q8_0 node folds/stores/replays.
+    env_writer::unsetenv("GGML_GAUDI_MOE_SLOT_QUANT_Q8");
+    EXPECT_TRUE(moe_slot_quant_node(f.moe));
+    EXPECT_FALSE(gaudi_pass_graph_content_dependent(nodes.data(), (int) nodes.size()));
+
+    // Knob off (explicit "0"): the Q8_0 node is content-dependent (moe-ids)
+    // even with the Q4_0 knob at its default ON.
+    env_writer::setenv("GGML_GAUDI_MOE_SLOT_QUANT_Q8", "0", 1);
+    EXPECT_TRUE(backend_knobs::instance().moe_slot_quant());
+    EXPECT_FALSE(moe_slot_quant_node(f.moe));
+    EXPECT_TRUE(gaudi_pass_graph_content_dependent(nodes.data(), (int) nodes.size()));
+    EXPECT_EQ(gaudi_pass_store_refusal(false, true, false, false, true, false),
+              (int) pass_cache_refused_moe_ids);
+
+    // Knob on with the arena present: the slot node is content-independent,
+    // stores (refusal 0) and replays; the key does not depend on ids contents.
+    env_writer::setenv("GGML_GAUDI_MOE_SLOT_QUANT_Q8", "1", 1);
+    EXPECT_TRUE(moe_slot_quant_node(f.moe));
+    EXPECT_FALSE(gaudi_pass_graph_content_dependent(nodes.data(), (int) nodes.size()));
+    EXPECT_EQ(gaudi_pass_store_refusal(false, true, false, false, false, false), 0);
+
+    std::vector<uint64_t> w1, w2;
+    const int32_t ids_a[8] = { 1, 2, 3, 4, 5, 6, 7, 8 };
+    const int32_t ids_b[8] = { 255, 254, 253, 252, 251, 250, 249, 248 };
+    std::memcpy(f.ids->data, ids_a, sizeof(ids_a));
+    const uint64_t h1 = gaudi_pass_words_fast(nodes.data(), (int) nodes.size(), w1);
+    std::memcpy(f.ids->data, ids_b, sizeof(ids_b));
+    const uint64_t h2 = gaudi_pass_words_fast(nodes.data(), (int) nodes.size(), w2);
+    EXPECT_EQ(h1, h2);
+    EXPECT_EQ(w1, w2);
+
+    // Down projection (K=512, N=2048, b_rows=8) qualifies too.
+    {
+        tensor_pool        gd(16);
+        quant_slot_fixture fd(gd, /*K=*/512, /*N=*/2048, /*b_rows=*/8, GGML_TYPE_Q8_0);
+        std::vector<ggml_tensor *> dn = { fd.moe };
+        EXPECT_TRUE(moe_slot_quant_node(fd.moe));
+        EXPECT_FALSE(gaudi_pass_graph_content_dependent(dn.data(), (int) dn.size()));
+    }
+
+    auto expect_refused = [&](const char * what) {
+        EXPECT_FALSE(moe_slot_quant_node(f.moe)) << what;
+        EXPECT_TRUE(gaudi_pass_graph_content_dependent(nodes.data(), (int) nodes.size())) << what;
+    };
+    // the type's own knob off (Q4_0 knob stays ON)
+    {
+        env_writer::setenv("GGML_GAUDI_MOE_SLOT_QUANT_Q8", "0", 1);
+        expect_refused("Q8 knob off");
+        env_writer::setenv("GGML_GAUDI_MOE_SLOT_QUANT_Q8", "1", 1);
+    }
+    // N not a 256 multiple
+    {
+        const int64_t saved = f.w->ne[1];
+        f.w->ne[1]          = 300;
+        expect_refused("N % 256 != 0");
+        f.w->ne[1] = saved;
+    }
+    // K not 32-aligned
+    {
+        const int64_t saved = f.w->ne[0];
+        f.w->ne[0]          = 48;
+        expect_refused("K % 32 != 0");
+        f.w->ne[0] = saved;
+    }
+    // prefill n_tok = 2
+    {
+        f.b->ne[2] = 2;
+        f.ids->ne[1] = 2;
+        f.moe->ne[2] = 2;
+        expect_refused("prefill n_tok = 2");
+        f.b->ne[2] = 1;
+        f.ids->ne[1] = 1;
+        f.moe->ne[2] = 1;
+    }
+    // n_used not a multiple of b_rows
+    {
+        const int64_t saved = f.b->ne[1];
+        f.b->ne[1]          = 3;
+        expect_refused("n_used % b_rows != 0");
+        f.b->ne[1] = saved;
+    }
+    // non-contiguous b
+    {
+        const size_t saved = f.b->nb[0];
+        f.b->nb[0]         = 8;
+        expect_refused("b not contiguous");
+        f.b->nb[0] = saved;
+    }
+    // ids stride not a whole int32
+    {
+        const size_t saved = f.ids->nb[0];
+        f.ids->nb[0]       = 6;
+        expect_refused("ids stride not whole int32");
+        f.ids->nb[0] = saved;
+    }
+    // dst shape mismatch
+    {
+        const int64_t saved = f.moe->ne[1];
+        f.moe->ne[1]        = 7;
+        expect_refused("dst shape mismatch");
+        f.moe->ne[1] = saved;
+    }
+    // a scale side tensor is not admitted for Q8_0
+    {
+        ggml_tensor * sa = g.make(GGML_OP_NONE, GGML_TYPE_F32, 10);
+        f.moe->src[3]    = sa;
+        expect_refused("scale side tensor");
+        f.moe->src[3] = nullptr;
+    }
+    // arena absent (the shipped host-grouped route)
+    {
+        const bool saved = f.ex.moe_slot_arena.has;
+        f.ex.moe_slot_arena.has = false;
+        expect_refused("arena absent");
+        f.ex.moe_slot_arena.has = saved;
+    }
+    // arena stale (tensor rewritten at a new VA)
+    {
+        const uint64_t saved = f.ex.moe_slot_arena.entry.src;
+        f.ex.moe_slot_arena.entry.src += 1;
+        expect_refused("arena stale src");
+        f.ex.moe_slot_arena.entry.src = saved;
+    }
+    // arena built for the other weight type
+    {
+        const ggml_type saved = f.ex.moe_slot_arena.type;
+        f.ex.moe_slot_arena.type = GGML_TYPE_Q4_0;
+        expect_refused("arena type mismatch");
+        f.ex.moe_slot_arena.type = saved;
+    }
+    // arena geometry mismatch (built for a different shape)
+    {
+        const uint32_t saved = f.ex.moe_slot_arena.k;
+        f.ex.moe_slot_arena.k = 1024;
+        expect_refused("arena geometry mismatch");
+        f.ex.moe_slot_arena.k = saved;
+    }
+    // arena allocation missing
+    {
+        const std::vector<ggml::gaudi::repack_alloc> saved = f.ex.moe_slot_arena.entry.allocs;
+        f.ex.moe_slot_arena.entry.allocs.resize(1);
+        expect_refused("arena allocation missing");
+        f.ex.moe_slot_arena.entry.allocs = saved;
+    }
+
+    // Qualifying again, then restore unset (default ON).
+    EXPECT_TRUE(moe_slot_quant_node(f.moe));
+    EXPECT_FALSE(gaudi_pass_graph_content_dependent(nodes.data(), (int) nodes.size()));
+    env_writer::unsetenv("GGML_GAUDI_MOE_SLOT_QUANT_Q8");
+    EXPECT_TRUE(moe_slot_quant_node(f.moe));
+}
+
+// h1458: the Q4_0 and Q8_0 slot knobs are independent: neither admits the
+// other's weight type, and the Q4_0 default (unset = ON) is unchanged.
+TEST(GaudiPassFold, SlotQuantQ8KnobIndependentOfQ4) {
+    using namespace ggml::gaudi;
+    tensor_pool        g4(16);
+    tensor_pool        g8(16);
+    quant_slot_fixture f4(g4, 2048, 512, 1, GGML_TYPE_Q4_0);
+    quant_slot_fixture f8(g8, 2048, 512, 1, GGML_TYPE_Q8_0);
+
+    env_writer::setenv("GGML_GAUDI_MOE_SLOT_QUANT", "1", 1);
+    env_writer::setenv("GGML_GAUDI_MOE_SLOT_QUANT_Q8", "0", 1);
+    EXPECT_TRUE(moe_slot_quant_node(f4.moe));
+    EXPECT_FALSE(moe_slot_quant_node(f8.moe));
+
+    env_writer::setenv("GGML_GAUDI_MOE_SLOT_QUANT", "0", 1);
+    env_writer::setenv("GGML_GAUDI_MOE_SLOT_QUANT_Q8", "1", 1);
+    EXPECT_FALSE(moe_slot_quant_node(f4.moe));
+    EXPECT_TRUE(moe_slot_quant_node(f8.moe));
+
+    env_writer::setenv("GGML_GAUDI_MOE_SLOT_QUANT", "1", 1);
+    EXPECT_TRUE(moe_slot_quant_node(f4.moe));
+    EXPECT_TRUE(moe_slot_quant_node(f8.moe));
+
+    env_writer::setenv("GGML_GAUDI_MOE_SLOT_QUANT", "0", 1);
+    env_writer::setenv("GGML_GAUDI_MOE_SLOT_QUANT_Q8", "0", 1);
+    EXPECT_FALSE(moe_slot_quant_node(f4.moe));
+    EXPECT_FALSE(moe_slot_quant_node(f8.moe));
+
+    // Restored defaults: both knobs unset are ON.
+    env_writer::unsetenv("GGML_GAUDI_MOE_SLOT_QUANT");
+    env_writer::unsetenv("GGML_GAUDI_MOE_SLOT_QUANT_Q8");
+    EXPECT_TRUE(moe_slot_quant_node(f4.moe));
+    EXPECT_TRUE(moe_slot_quant_node(f8.moe));
+}
+
+// h1458: the Q8_0 slot dispatch fills the tensor-level arena on demand when
+// the shape predicate passes and the weight is device-resident; the same
+// pure dispatch gate as Q4_0, exercised with a fake ensure callback.
+TEST(GaudiPassFold, SlotQuantQ8OnDemandArenaFillPath) {
+    using namespace ggml::gaudi;
+    env_writer::setenv("GGML_GAUDI_MOE_SLOT_QUANT_Q8", "1", 1);
+    tensor_pool        g(16);
+    quant_slot_fixture f(g, /*K=*/2048, /*N=*/512, /*b_rows=*/1, GGML_TYPE_Q8_0);
+
+    EXPECT_TRUE(moe_slot_quant_shape_ok(f.moe));
+    EXPECT_TRUE(moe_slot_quant_arena_present(f.w));
+    EXPECT_TRUE(moe_slot_quant_node(f.moe));
+    int fill_calls = 0;
+    EXPECT_TRUE(moe_slot_quant_dispatch_ready(f.moe, true, true, [&]() {
+        fill_calls++;
+        return true;
+    }));
+    EXPECT_EQ(fill_calls, 0);
+
+    f.ex.moe_slot_arena.clear();
+    EXPECT_TRUE(moe_slot_quant_shape_ok(f.moe));
+    EXPECT_FALSE(moe_slot_quant_arena_present(f.w));
+    EXPECT_FALSE(moe_slot_quant_node(f.moe));
+    fill_calls = 0;
+    EXPECT_TRUE(moe_slot_quant_dispatch_ready(f.moe, true, true, [&]() {
+        fill_calls++;
+        f.install_arena(0x4000);
+        return true;
+    }));
+    EXPECT_EQ(fill_calls, 1);
+    EXPECT_TRUE(moe_slot_quant_arena_present(f.w));
+    EXPECT_TRUE(moe_slot_quant_node(f.moe));
+
+    fill_calls = 0;
+    EXPECT_TRUE(moe_slot_quant_dispatch_ready(f.moe, true, true, [&]() {
+        fill_calls++;
+        return true;
+    }));
+    EXPECT_EQ(fill_calls, 0);
+
+    // Down projection (K=512, N=2048) takes the same on-demand path.
+    {
+        tensor_pool        gd(16);
+        quant_slot_fixture fd(gd, /*K=*/512, /*N=*/2048, /*b_rows=*/8, GGML_TYPE_Q8_0);
+        fd.ex.moe_slot_arena.clear();
+        int calls = 0;
+        EXPECT_TRUE(moe_slot_quant_dispatch_ready(fd.moe, true, true, [&]() {
+            calls++;
+            fd.install_arena(0x6000);
+            return true;
+        }));
+        EXPECT_EQ(calls, 1);
+        EXPECT_TRUE(moe_slot_quant_node(fd.moe));
+    }
+    env_writer::unsetenv("GGML_GAUDI_MOE_SLOT_QUANT_Q8");
+}
+
+TEST(GaudiPassFold, SlotQuantQ8OnDemandFillFallback) {
+    using namespace ggml::gaudi;
+    env_writer::setenv("GGML_GAUDI_MOE_SLOT_QUANT_Q8", "1", 1);
+    tensor_pool        g(16);
+    quant_slot_fixture f(g, 2048, 512, 1, GGML_TYPE_Q8_0);
+    f.ex.moe_slot_arena.clear();
+    int fill_calls = 0;
+
+    // Not device-resident: no fill attempt, host-grouped fallback.
+    EXPECT_FALSE(moe_slot_quant_dispatch_ready(f.moe, true, false, [&]() {
+        fill_calls++;
+        f.install_arena();
+        return true;
+    }));
+    EXPECT_EQ(fill_calls, 0);
+    EXPECT_FALSE(moe_slot_quant_arena_present(f.w));
+
+    // Mock/stub launcher (not real device): no fill attempt.
+    EXPECT_FALSE(moe_slot_quant_dispatch_ready(f.moe, false, true, [&]() {
+        fill_calls++;
+        f.install_arena();
+        return true;
+    }));
+    EXPECT_EQ(fill_calls, 0);
+    EXPECT_FALSE(moe_slot_quant_arena_present(f.w));
+
+    // Ensure fails: fallback, arena stays absent.
+    EXPECT_FALSE(moe_slot_quant_dispatch_ready(f.moe, true, true, [&]() {
+        fill_calls++;
+        return false;
+    }));
+    EXPECT_EQ(fill_calls, 1);
+    EXPECT_FALSE(moe_slot_quant_arena_present(f.w));
+
+    // Ensure reports success but installs nothing: still fallback.
+    EXPECT_FALSE(moe_slot_quant_dispatch_ready(f.moe, true, true, [&]() {
+        fill_calls++;
+        return true;
+    }));
+    EXPECT_EQ(fill_calls, 2);
+    EXPECT_FALSE(moe_slot_quant_arena_present(f.w));
+
+    // Knob off: shape predicate false, no fill attempt.
+    env_writer::setenv("GGML_GAUDI_MOE_SLOT_QUANT_Q8", "0", 1);
+    EXPECT_FALSE(moe_slot_quant_shape_ok(f.moe));
+    EXPECT_FALSE(moe_slot_quant_dispatch_ready(f.moe, true, true, [&]() {
+        fill_calls++;
+        f.install_arena();
+        return true;
+    }));
+    EXPECT_EQ(fill_calls, 2);
+    env_writer::setenv("GGML_GAUDI_MOE_SLOT_QUANT_Q8", "1", 1);
+
+    // Wrong N (not a 256 multiple): no fill attempt.
+    const int64_t saved_n = f.w->ne[1];
+    f.w->ne[1]            = 300;
+    EXPECT_FALSE(moe_slot_quant_shape_ok(f.moe));
+    EXPECT_FALSE(moe_slot_quant_dispatch_ready(f.moe, true, true, [&]() {
+        fill_calls++;
+        f.install_arena();
+        return true;
+    }));
+    EXPECT_EQ(fill_calls, 2);
+    f.w->ne[1] = saved_n;
+    EXPECT_TRUE(moe_slot_quant_shape_ok(f.moe));
+
+    env_writer::unsetenv("GGML_GAUDI_MOE_SLOT_QUANT_Q8");
+}
+
+TEST(GaudiPassFold, SlotQuantQ8OnDemandFillAfterInvalidation) {
+    using namespace ggml::gaudi;
+    env_writer::setenv("GGML_GAUDI_MOE_SLOT_QUANT_Q8", "1", 1);
+    tensor_pool        g(16);
+    quant_slot_fixture f(g, 2048, 512, 1, GGML_TYPE_Q8_0);
+    int fill_calls = 0;
+
+    // Invalidated by forget/extra_clear (state clear) -> fill path re-entered.
+    f.ex.moe_slot_arena.clear();
+    EXPECT_FALSE(moe_slot_quant_arena_present(f.w));
+    EXPECT_FALSE(moe_slot_quant_node(f.moe));
+    EXPECT_TRUE(moe_slot_quant_dispatch_ready(f.moe, true, true, [&]() {
+        fill_calls++;
+        f.install_arena(0x8000);
+        return true;
+    }));
+    EXPECT_EQ(fill_calls, 1);
+    EXPECT_TRUE(moe_slot_quant_node(f.moe));
+
+    // Stale source VA (tensor rewritten) -> arena not present -> fill path.
+    f.ex.moe_slot_arena.entry.src += 4;
+    EXPECT_FALSE(moe_slot_quant_arena_present(f.w));
+    EXPECT_FALSE(moe_slot_quant_node(f.moe));
+    EXPECT_TRUE(moe_slot_quant_dispatch_ready(f.moe, true, true, [&]() {
+        fill_calls++;
+        f.install_arena(0x9000);
+        return true;
+    }));
+    EXPECT_EQ(fill_calls, 2);
+    EXPECT_TRUE(moe_slot_quant_node(f.moe));
+
+    // Wrong weight type in the arena state -> arena not present -> fill path.
+    f.ex.moe_slot_arena.type = GGML_TYPE_Q4_0;
+    EXPECT_FALSE(moe_slot_quant_arena_present(f.w));
+    EXPECT_FALSE(moe_slot_quant_node(f.moe));
+    EXPECT_TRUE(moe_slot_quant_dispatch_ready(f.moe, true, true, [&]() {
+        fill_calls++;
+        f.install_arena(0xA000);
+        return true;
+    }));
+    EXPECT_EQ(fill_calls, 3);
+    EXPECT_TRUE(moe_slot_quant_node(f.moe));
+
+    // Geometry mismatch -> arena not present -> fill path.
+    f.ex.moe_slot_arena.k = 1024;
+    EXPECT_FALSE(moe_slot_quant_arena_present(f.w));
+    EXPECT_TRUE(moe_slot_quant_dispatch_ready(f.moe, true, true, [&]() {
+        fill_calls++;
+        f.install_arena(0xB000);
+        return true;
+    }));
+    EXPECT_EQ(fill_calls, 4);
+    EXPECT_TRUE(moe_slot_quant_node(f.moe));
+
+    // Missing allocation -> arena not present -> fill path.
+    f.ex.moe_slot_arena.entry.allocs.resize(1);
+    EXPECT_FALSE(moe_slot_quant_arena_present(f.w));
+    EXPECT_TRUE(moe_slot_quant_dispatch_ready(f.moe, true, true, [&]() {
+        fill_calls++;
+        f.install_arena(0xC000);
+        return true;
+    }));
+    EXPECT_EQ(fill_calls, 5);
+    EXPECT_TRUE(moe_slot_quant_node(f.moe));
+
+    env_writer::unsetenv("GGML_GAUDI_MOE_SLOT_QUANT_Q8");
 }
 
 #endif  // !_WIN32

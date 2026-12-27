@@ -3002,3 +3002,127 @@ TEST(knobs, h1458_moe_slot_quant_predicate_shared_and_arena_invalidation) {
               std::string::npos)
         << "the on-demand arena entry must exist in gaudi-repack.cpp";
 }
+
+// h1458: the Q8_0 sibling knob GGML_GAUDI_MOE_SLOT_QUANT_Q8 — default ON
+// since the flagless flip (not_zero form: unset, empty and any value but
+// exactly "0" are ON; "0" is the opt-out), read ONCE in backend_knobs. The
+// dispatch and the fold call the same shared predicate
+// (moe_slot_quant_node / moe_slot_quant_enabled), which admits Q8_0 only
+// under this knob and Q4_0 only under GGML_GAUDI_MOE_SLOT_QUANT; the dispatch
+// launches the Q8_0 slot ELF for a Q8_0 weight and the repack eager fill
+// honours the Q8_0 knob.
+TEST(knobs, h1458_moe_slot_quant_q8_knob_default_on_and_wiring) {
+    using ggml::gaudi::backend_knobs;
+    const char *      name  = "GGML_GAUDI_MOE_SLOT_QUANT_Q8";
+    const char *      orig  = std::getenv(name);
+    const std::string saved = orig != nullptr ? orig : "";
+
+    // not_zero form: unset, empty and any value but exactly "0" are ON;
+    // exactly "0" is the same-binary opt-out.
+    env_writer::unsetenv(name);
+    EXPECT_TRUE(backend_knobs::instance().moe_slot_quant_q8()) << "unset defaults ON";
+    env_writer::setenv(name, "", 1);
+    EXPECT_TRUE(backend_knobs::instance().moe_slot_quant_q8()) << "empty is ON";
+    env_writer::setenv(name, "0", 1);
+    EXPECT_FALSE(backend_knobs::instance().moe_slot_quant_q8()) << "\"0\" is OFF";
+    for (const char * v : { "1", "on", "yes", "00", "0x0" }) {
+        env_writer::setenv(name, v, 1);
+        EXPECT_TRUE(backend_knobs::instance().moe_slot_quant_q8()) << "\"" << v << "\"";
+    }
+    env_writer::unsetenv(name);
+    EXPECT_TRUE(backend_knobs::instance().moe_slot_quant_q8()) << "restored unset is ON";
+    if (orig != nullptr) {
+        env_writer::setenv(name, saved.c_str(), 1);
+    }
+
+    const std::string bknobs = read_file(std::string(GAUDI_SOURCE_DIR) + "/gaudi-backend-knobs.h");
+    ASSERT_FALSE(bknobs.empty());
+    const std::string bknobs_code = strip_cc_comments(bknobs);
+    EXPECT_NE(bknobs_code.find("not_zero(\"GGML_GAUDI_MOE_SLOT_QUANT_Q8\")"), std::string::npos)
+        << "the knob is read once in backend_knobs with the not_zero form (default ON)";
+    EXPECT_EQ(bknobs_code.find("strict_on(\"GGML_GAUDI_MOE_SLOT_QUANT_Q8\")"), std::string::npos)
+        << "the Q8_0 knob no longer uses the strict opt-in parse";
+    EXPECT_NE(bknobs_code.find("bool moe_slot_quant_q8() const"), std::string::npos)
+        << "the Q8_0 knob getter exists";
+    EXPECT_EQ(bknobs_code.find("knob_getenv(\"GGML_GAUDI_MOE_SLOT_QUANT_Q8\")"), std::string::npos);
+
+    // The shared type switch is in the gate header and the shape predicate
+    // uses it (so the fold and the dispatch cannot disagree).
+    const std::string gate = read_file(std::string(GAUDI_SOURCE_DIR) + "/gaudi-moe-slot-gate.h");
+    ASSERT_FALSE(gate.empty());
+    const std::string gate_code = strip_cc_comments(gate);
+    EXPECT_NE(gate_code.find("inline bool moe_slot_quant_enabled(ggml_type t)"), std::string::npos);
+    EXPECT_NE(gate_code.find("backend_knobs::instance().moe_slot_quant_q8()"), std::string::npos);
+    EXPECT_NE(gate_code.find("GGML_TYPE_Q8_0"), std::string::npos);
+    EXPECT_NE(gate_code.find("moe_slot_quant_enabled(as->type)"), std::string::npos)
+        << "moe_slot_quant_shape_ok must gate on the weight type's own knob";
+    EXPECT_NE(gate_code.find("inline bool moe_slot_quant_node(const ggml_tensor * node)"), std::string::npos);
+    EXPECT_NE(gate_code.find("st.type == w->type"), std::string::npos)
+        << "the arena present check must match the weight type";
+
+    const std::string fold = read_file(std::string(GAUDI_SOURCE_DIR) + "/gaudi-pass-fold.h");
+    ASSERT_FALSE(fold.empty());
+    const size_t f0 = fold.find("inline bool gaudi_pass_node_content_dependent(");
+    ASSERT_NE(f0, std::string::npos);
+    const size_t      f1        = fold.find("gaudi_pass_graph_content_dependent", f0);
+    ASSERT_NE(f1, std::string::npos);
+    const std::string fold_body = fold.substr(f0, f1 - f0);
+    EXPECT_NE(fold_body.find("moe_slot_quant_node(node)"), std::string::npos)
+        << "the fold must call the shared quantized slot predicate (Q4_0 and Q8_0)";
+
+    // Dispatch census: same shared predicate, both ELF names, no host ids.
+    const std::string ops = read_file(std::string(GAUDI_SOURCE_DIR) + "/gaudi-ops.cpp");
+    ASSERT_FALSE(ops.empty());
+    const size_t q0 = ops.find("static int moe_slot_quant_dispatch(");
+    ASSERT_NE(q0, std::string::npos);
+    const size_t      q1             = ops.find("static bool gaudi_compute_mul_mat_id(", q0);
+    ASSERT_NE(q1, std::string::npos);
+    const std::string quant_dispatch = strip_cc_comments(ops.substr(q0, q1 - q0));
+    EXPECT_NE(quant_dispatch.find("moe_slot_quant_shape_ok(dst)"), std::string::npos);
+    EXPECT_NE(quant_dispatch.find("moe_slot_quant_dispatch_ready(dst"), std::string::npos);
+    EXPECT_NE(quant_dispatch.find("gaudi_moe_slot_quant_arena_ensure("), std::string::npos);
+    EXPECT_NE(quant_dispatch.find("moe_slot_quant_node(dst)"), std::string::npos);
+    EXPECT_NE(quant_dispatch.find("\"ggml_moe_q4_0_slot_gemv_kc\""), std::string::npos);
+    EXPECT_NE(quant_dispatch.find("\"ggml_moe_q8_0_slot_gemv_kc\""), std::string::npos);
+    EXPECT_NE(quant_dispatch.find("\"ggml_quantize_q8_1\""), std::string::npos);
+    EXPECT_NE(quant_dispatch.find("as->type == GGML_TYPE_Q8_0"), std::string::npos)
+        << "the dispatch must pick the Q8_0 ELF from the weight type";
+    for (const char * forbidden :
+         { "group_rows", "ids->data", "moe_read_bytes", "memcpy", "gaudi_session_copy_h2d", "set_rows_f32",
+           "synchronize()" }) {
+        EXPECT_EQ(quant_dispatch.find(forbidden), std::string::npos)
+            << "the quantized slot dispatch must not use " << forbidden;
+    }
+
+    // No production source outside backend_knobs names the Q8_0 knob literal.
+    for (const char * file : { "gaudi-ops.cpp", "ggml-gaudi.cpp", "gaudi-pass-fold.h", "gaudi-moe-slot-gate.h",
+                               "gaudi-moe-slot-quant.h", "gaudi-repack.cpp", "gaudi-ops.h" }) {
+        const std::string text = read_file(std::string(GAUDI_SOURCE_DIR) + "/" + file);
+        ASSERT_FALSE(text.empty()) << file;
+        const std::string code = strip_cc_comments(text);
+        EXPECT_EQ(code.find("GGML_GAUDI_MOE_SLOT_QUANT_Q8"), std::string::npos)
+            << file << " must not name the knob (backend_knobs owns the one read)";
+    }
+
+    // Repack: the eager arena fill honours the Q8_0 knob for a Q8_0 weight and
+    // the arena state records the weight type.
+    const std::string repack = read_file(std::string(GAUDI_SOURCE_DIR) + "/gaudi-repack.cpp");
+    ASSERT_FALSE(repack.empty());
+    const std::string repack_code = strip_cc_comments(repack);
+    const size_t      er0         = repack_code.find("bool gaudi_moe_expert_repack(");
+    ASSERT_NE(er0, std::string::npos);
+    const size_t      er1 = repack_code.find("\n}", er0);
+    ASSERT_NE(er1, std::string::npos);
+    const std::string repack_body = repack_code.substr(er0, er1 - er0);
+    EXPECT_NE(repack_body.find("GGML_TYPE_Q8_0"), std::string::npos);
+    EXPECT_NE(repack_body.find("moe_slot_quant_q8()"), std::string::npos)
+        << "the eager arena fill must honour GGML_GAUDI_MOE_SLOT_QUANT_Q8";
+    EXPECT_NE(repack_body.find("moe_slot_quant()"), std::string::npos)
+        << "the Q4_0 eager fill path must remain";
+    EXPECT_NE(repack_code.find("bool gaudi_moe_slot_quant_arena_ensure(gaudi_arena & ar, int fd, const struct ggml_tensor * as)"),
+              std::string::npos);
+    EXPECT_NE(repack_code.find("st.type = as->type"), std::string::npos)
+        << "the arena state records the weight type";
+    // Q4_0's arena log line text stays byte-identical for the existing scripts.
+    EXPECT_NE(repack_code.find("ggml-gaudi: %s slot arena %s: %u experts, %.1f + %.1f MiB"), std::string::npos);
+}

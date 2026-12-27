@@ -284,12 +284,14 @@ inline uint64_t gaudi_pass_words_fast(const ggml_tensor * const * nodes, int n_n
 // the fused device-routed kernel reads the ids at their tensor address, the
 // three launches are fixed by shape, and the ids contents never reach the
 // host. Such a node is therefore not content-dependent and its graph folds,
-// stores and replays like a dense graph. h1458 adds the quantized Q4_0 slot
-// predicate (moe_slot_quant_node, the same shared header): its two launches
-// (quantize + slot GEMV) are fixed by shape and ids are read on the device
-// from the tensor-level plane arena. Every other MUL_MAT_ID (knob off,
-// prefill, another shape/type/no arena, or the shipped host-grouped route)
-// and every ADD_ID keeps the content-dependent rule.
+// stores and replays like a dense graph. h1458 adds the quantized Q4_0 / Q8_0
+// slot predicate (moe_slot_quant_node, the same shared header; Q4_0 under
+// GGML_GAUDI_MOE_SLOT_QUANT, Q8_0 under GGML_GAUDI_MOE_SLOT_QUANT_Q8; both
+// default ON, exactly "0" off): its two launches (quantize + slot GEMV) are
+// fixed by shape and ids are read on the device from the tensor-level plane
+// arena. Every other MUL_MAT_ID (knob off, prefill, another shape/type/no
+// arena, or the shipped host-grouped route) and every ADD_ID keeps the
+// content-dependent rule.
 // ---------------------------------------------------------------------------
 inline bool gaudi_pass_node_content_dependent(const ggml_tensor * node, const router_chain_plan * router_plan = nullptr) {
     if (node == nullptr || !gaudi_pass_node_fast(node) || (router_plan != nullptr && router_plan->absorbed(node))) {

@@ -249,6 +249,18 @@ static inline float64 v_f32_add_b(float64 a, float64 b) {
     return r;
 }
 
+// runtime-index lane broadcast (h1237 form C): lane `idx` replicated to all
+// 64 lanes. Every kernel caller passes idx in 0..63 (the block's offset in
+// its 64-block group), so the mask only guards against an out-of-range model.
+static inline float64 v_broadcast_element_f32(float64 a, int idx) {
+    float64 r;
+    const float v = a.v[idx & 63];
+    for (int l = 0; l < 64; l++) {
+        r.v[l] = v;
+    }
+    return r;
+}
+
 static inline float64 v_f32_sub_b(float64 a, float64 b) {
     float64 r;
     for (int l = 0; l < 64; l++) {
