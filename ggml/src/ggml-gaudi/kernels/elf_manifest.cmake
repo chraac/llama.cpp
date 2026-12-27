@@ -414,6 +414,12 @@ set(ELF_MANIFEST_ROWS
     # item, 2 K chunks in flight). Own ELF, card-only, no glue blob (host
     # twin: tests/test-gaudi-moe-f8-slot-twin-kc.cpp).
     "moe_f8_slot_gemv_kc_wide|1|0|-||-1||||1"
+    # h1458 Q4_0 device-routed MoE decode GEMV over the contiguous per-tensor
+    # natural-plane arena: ids read on device, one item per (slot, 256-row
+    # block), dst column per slot. Own ELF, card-only, no glue blob (host
+    # twin: tests/test-gaudi-moe-q4-slot-twin.cpp). BUILD_TARGET=1: the builder
+    # list names it with an -elf token (the lane build passed it explicitly).
+    "moe_q4_0_slot_gemv_kc|1|0|-||-1||||1"
     # h1450 item 3: device-side slot gather for the static-slot MoE template
     # (ids read on device; weights + row_mult + weight scale into the compact
     # per-slot buffers). Card-only, loaded by name from the template dispatch;

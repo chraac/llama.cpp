@@ -24,6 +24,8 @@
 
 #include "gaudi-moe-id.h"
 #include "gaudi-fp8.h"
+#include "gaudi-moe-slot-quant.h"
+#include "gaudi-ops.h"
 #include "knob_env.h"
 
 #include "ggml.h"
@@ -1648,5 +1650,107 @@ TEST(GaudiMoeId, QuantizedExpertRepackSpecsAndPlaneBytes) {
     }
 }
 
+
+
+TEST(GaudiMoeSlotQuant, ArenaSpecOffsetsAndViews) {
+    using namespace ggml::gaudi;
+
+    // Both fixture projections have the same per-expert plane byte volume
+    // (one 256-row-multiple K*N = 1,048,576-element slice): Q4_0 w_q 524,288 B
+    // + w_d 65,536 B = 589,824 B per expert.
+    moe_slot_quant_arena_spec g;
+    ASSERT_TRUE(moe_slot_quant_arena_spec_of(GGML_TYPE_Q4_0, 2048, 512, 256, &g));
+    EXPECT_EQ(g.k, 2048u);
+    EXPECT_EQ(g.n, 512u);
+    EXPECT_EQ(g.n_pad, 512u);
+    EXPECT_EQ(g.n_as, 256u);
+    EXPECT_EQ(g.nb, 64u);
+    EXPECT_EQ(g.src_bytes, 589824u);
+    EXPECT_EQ(g.wq_plane_bytes, 524288u);
+    EXPECT_EQ(g.wd_plane_elems, 32768u);
+    EXPECT_EQ(g.wq_total_bytes, 256ull * 524288ull);
+    EXPECT_EQ(g.wd_total_bytes, 256ull * 65536ull);
+    EXPECT_EQ(g.wq_total_bytes + g.wd_total_bytes, 256ull * 589824ull);
+
+    moe_slot_quant_arena_spec d;
+    ASSERT_TRUE(moe_slot_quant_arena_spec_of(GGML_TYPE_Q4_0, 512, 2048, 256, &d));
+    EXPECT_EQ(d.n_pad, 2048u);
+    EXPECT_EQ(d.nb, 16u);
+    EXPECT_EQ(d.src_bytes, 589824u);
+    EXPECT_EQ(d.wq_plane_bytes, g.wq_plane_bytes);
+    EXPECT_EQ(d.wd_plane_elems, g.wd_plane_elems);
+    EXPECT_EQ(d.wq_total_bytes, g.wq_total_bytes);
+    EXPECT_EQ(d.wd_total_bytes, g.wd_total_bytes);
+
+    // slice offsets: expert e at e * plane, last slice ends exactly at the
+    // arena total.
+    EXPECT_EQ(moe_slot_quant_wq_slice_offset(g, 0), 0ull);
+    EXPECT_EQ(moe_slot_quant_wq_slice_offset(g, 1), 524288ull);
+    EXPECT_EQ(moe_slot_quant_wq_slice_offset(g, 255), 255ull * 524288ull);
+    EXPECT_EQ(moe_slot_quant_wq_slice_offset(g, 255) + g.wq_plane_bytes, g.wq_total_bytes);
+    EXPECT_EQ(moe_slot_quant_wd_slice_offset(g, 0), 0ull);
+    EXPECT_EQ(moe_slot_quant_wd_slice_offset(g, 1), 32768ull);
+    EXPECT_EQ(moe_slot_quant_wd_slice_offset(g, 255), 255ull * 32768ull);
+    EXPECT_EQ((moe_slot_quant_wd_slice_offset(g, 255) + g.wd_plane_elems) * 2ull, g.wd_total_bytes);
+
+    // the {plane, n_as} descriptors the slot kernel reads
+    const uint64_t            base = 0x100000ull;
+    const gaudi_tensor_view   wq   = moe_slot_quant_wq_view(base, g);
+    EXPECT_EQ(wq.device_addr, base);
+    EXPECT_EQ(wq.element_size, 1u);
+    EXPECT_EQ(wq.dims[0], g.wq_plane_bytes);
+    EXPECT_EQ(wq.dims[1], g.n_as);
+    EXPECT_EQ(wq.dims[2], 0u);
+    EXPECT_EQ(wq.strides[0], 1u);
+    EXPECT_EQ(wq.strides[1], g.wq_plane_bytes);
+    EXPECT_EQ(gaudi_view_span_bytes(wq), g.wq_total_bytes);
+
+    const gaudi_tensor_view wd = moe_slot_quant_wd_view(base + g.wq_total_bytes, g);
+    EXPECT_EQ(wd.device_addr, base + g.wq_total_bytes);
+    EXPECT_EQ(wd.element_size, 2u);
+    EXPECT_EQ(wd.dims[0], g.wd_plane_elems);
+    EXPECT_EQ(wd.dims[1], g.n_as);
+    EXPECT_EQ(wd.dims[2], 0u);
+    EXPECT_EQ(wd.strides[0], 1u);
+    EXPECT_EQ(wd.strides[1], g.wd_plane_elems);
+    EXPECT_EQ(gaudi_view_span_bytes(wd), g.wd_total_bytes);
+
+    // refusals: the first cut is Q4_0, n_as > 1, K % 32 == 0, N % 256 == 0,
+    // and the totals must fit the 32-bit launcher fields.
+    moe_slot_quant_arena_spec bad;
+    EXPECT_FALSE(moe_slot_quant_arena_spec_of(GGML_TYPE_Q8_0, 2048, 512, 256, &bad));
+    EXPECT_FALSE(moe_slot_quant_arena_spec_of(GGML_TYPE_F32, 2048, 512, 256, &bad));
+    EXPECT_FALSE(moe_slot_quant_arena_spec_of(GGML_TYPE_Q4_0, 2048, 512, 1, &bad));
+    EXPECT_FALSE(moe_slot_quant_arena_spec_of(GGML_TYPE_Q4_0, 2048, 512, 0, &bad));
+    EXPECT_FALSE(moe_slot_quant_arena_spec_of(GGML_TYPE_Q4_0, 2048, 300, 256, &bad));
+    EXPECT_FALSE(moe_slot_quant_arena_spec_of(GGML_TYPE_Q4_0, 48, 512, 256, &bad));
+    EXPECT_FALSE(moe_slot_quant_arena_spec_of(GGML_TYPE_Q4_0, 0, 512, 256, &bad));
+    EXPECT_FALSE(moe_slot_quant_arena_spec_of(GGML_TYPE_Q4_0, 2048, 0, 256, &bad));
+}
+
+TEST(GaudiMoeSlotQuant, ArenaStateClearsFieldsOnInvalidation) {
+    using namespace ggml::gaudi;
+    gaudi_tensor_extra ex{};
+    ex.moe_slot_arena.entry.fd  = 7;
+    ex.moe_slot_arena.entry.src = 0xDEADBEEFull;
+    ex.moe_slot_arena.entry.allocs = { repack_alloc{ 0, 0x1000, 0, true, nullptr },
+                                       repack_alloc{ 0, 0x2000, 0, true, nullptr } };
+    ex.moe_slot_arena.has  = true;
+    ex.moe_slot_arena.k    = 2048;
+    ex.moe_slot_arena.n    = 512;
+    ex.moe_slot_arena.n_as = 256;
+
+    // The clear() used by gaudi_gemv_repack_forget and gaudi_repack_extra_clear
+    // after entry_clear resets the entry and every geometry field, so a stale
+    // arena can never pass moe_slot_quant_arena_present.
+    ex.moe_slot_arena.clear();
+    EXPECT_FALSE(ex.moe_slot_arena.has);
+    EXPECT_EQ(ex.moe_slot_arena.entry.fd, -1);
+    EXPECT_EQ(ex.moe_slot_arena.entry.src, 0ull);
+    EXPECT_TRUE(ex.moe_slot_arena.entry.allocs.empty());
+    EXPECT_EQ(ex.moe_slot_arena.k, 0u);
+    EXPECT_EQ(ex.moe_slot_arena.n, 0u);
+    EXPECT_EQ(ex.moe_slot_arena.n_as, 0u);
+}
 
 }  // namespace

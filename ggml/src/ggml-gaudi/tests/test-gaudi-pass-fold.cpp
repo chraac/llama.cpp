@@ -885,6 +885,247 @@ TEST(GaudiPassFold, SlotTpcMulMatIdFoldsStoresAndReplays) {
     (void) gaudi_tensor_extra{};
 }
 
+
+// h1458: the Q4_0 slot predicate is shared by the dispatch and this fold, and
+// the default-ON (not_zero) knob. A qualifying Q4_0 slot node (arena
+// present) folds/stores/replays; a host-grouped Q4_0 node (knob off, no arena,
+// wrong shape/type, scale side tensor) or any other non-qualifying MUL_MAT_ID
+// stays content-dependent and is refused with moe-ids.
+namespace {
+
+using ggml::gaudi::gaudi_tensor_extra;
+
+struct quant_slot_fixture {
+    tensor_pool                   & g;
+    ggml_tensor *                   moe = nullptr;
+    ggml_tensor *                   w   = nullptr;
+    ggml_tensor *                   b   = nullptr;
+    ggml_tensor *                   ids = nullptr;
+    ggml::gaudi::gaudi_tensor_extra ex{};
+
+    quant_slot_fixture(tensor_pool & pool, int64_t K = 2048, int64_t N = 512, int64_t b_rows = 1)
+        : g(pool) {
+        constexpr int64_t n_as   = 256;
+        constexpr int64_t n_used = 8;
+        w        = g.make(GGML_OP_NONE, GGML_TYPE_Q4_0, 1);
+        w->ne[0] = K;
+        w->ne[1] = N;
+        w->ne[2] = n_as;
+        w->ne[3] = 1;
+        w->nb[0] = ggml_type_size(GGML_TYPE_Q4_0);
+        w->nb[1] = ggml_row_size(GGML_TYPE_Q4_0, K);
+        w->nb[2] = w->nb[1] * (size_t) N;
+        w->nb[3] = w->nb[2] * (size_t) n_as;
+        ex.moe_slot_arena.entry.src = (uint64_t) w->data;
+        ex.moe_slot_arena.entry.allocs = {
+            ggml::gaudi::repack_alloc{ 0, 0x1000, 0, true, nullptr },
+            ggml::gaudi::repack_alloc{ 0, 0x2000, 0, true, nullptr },
+        };
+        ex.moe_slot_arena.has  = true;
+        ex.moe_slot_arena.k    = (uint32_t) K;
+        ex.moe_slot_arena.n    = (uint32_t) N;
+        ex.moe_slot_arena.n_as = (uint32_t) n_as;
+        w->extra               = &ex;
+
+        b        = g.make(GGML_OP_NONE, GGML_TYPE_F32, 2);
+        b->ne[0] = K;
+        b->ne[1] = b_rows;
+        b->ne[2] = 1;
+        b->ne[3] = 1;
+        b->nb[0] = 4;
+        b->nb[1] = (size_t) K * 4;
+        b->nb[2] = b->nb[1] * (size_t) b_rows;
+        b->nb[3] = b->nb[2];
+
+        ids        = g.make(GGML_OP_NONE, GGML_TYPE_I32, 3);
+        ids->ne[0] = n_used;
+        ids->ne[1] = 1;
+        ids->ne[2] = 1;
+        ids->ne[3] = 1;
+        ids->nb[0] = 4;
+        ids->nb[1] = (size_t) n_used * 4;
+        ids->nb[2] = ids->nb[1];
+        ids->nb[3] = ids->nb[1];
+
+        moe        = g.make(GGML_OP_MUL_MAT_ID, GGML_TYPE_F32, 5);
+        moe->ne[0] = N;
+        moe->ne[1] = n_used;
+        moe->ne[2] = 1;
+        moe->ne[3] = 1;
+        moe->nb[0] = 4;
+        moe->nb[1] = (size_t) N * 4;
+        moe->nb[2] = moe->nb[1] * (size_t) n_used;
+        moe->nb[3] = moe->nb[2];
+        moe->src[0] = w;
+        moe->src[1] = b;
+        moe->src[2] = ids;
+        moe->src[3] = nullptr;
+        moe->src[4] = nullptr;
+    }
+};
+
+}  // namespace
+
+TEST(GaudiPassFold, SlotQuantMulMatIdFoldsAndHostGroupedRefused) {
+    using namespace ggml::gaudi;
+
+    // Default ON (flagless flip, not_zero form): unset, empty and any value
+    // but exactly "0" are ON; the literal "0" is the same-binary opt-out.
+    env_writer::unsetenv("GGML_GAUDI_MOE_SLOT_QUANT");
+    EXPECT_TRUE(backend_knobs::instance().moe_slot_quant());
+    env_writer::setenv("GGML_GAUDI_MOE_SLOT_QUANT", "", 1);
+    EXPECT_TRUE(backend_knobs::instance().moe_slot_quant());
+    env_writer::setenv("GGML_GAUDI_MOE_SLOT_QUANT", "0", 1);
+    EXPECT_FALSE(backend_knobs::instance().moe_slot_quant());
+    env_writer::setenv("GGML_GAUDI_MOE_SLOT_QUANT", "1", 1);
+    EXPECT_TRUE(backend_knobs::instance().moe_slot_quant());
+
+    tensor_pool  g(16);
+    quant_slot_fixture f(g);
+    ggml_tensor * mat = g.make(GGML_OP_MUL_MAT, GGML_TYPE_F32, 9);
+    std::vector<ggml_tensor *> nodes = { mat, f.moe, mat };
+
+    // Knob off: the host-grouped Q4_0 node is content-dependent (moe-ids).
+    env_writer::setenv("GGML_GAUDI_MOE_SLOT_QUANT", "0", 1);
+    EXPECT_FALSE(moe_slot_quant_node(f.moe));
+    EXPECT_TRUE(gaudi_pass_graph_content_dependent(nodes.data(), (int) nodes.size()));
+    EXPECT_EQ(gaudi_pass_store_refusal(false, true, false, false, true, false),
+              (int) pass_cache_refused_moe_ids);
+
+    // Knob on with the arena present: the slot node is content-independent,
+    // stores (refusal 0) and replays; the key does not depend on ids contents.
+    env_writer::setenv("GGML_GAUDI_MOE_SLOT_QUANT", "1", 1);
+    EXPECT_TRUE(moe_slot_quant_node(f.moe));
+    EXPECT_FALSE(gaudi_pass_graph_content_dependent(nodes.data(), (int) nodes.size()));
+    EXPECT_EQ(gaudi_pass_store_refusal(false, true, false, false, false, false), 0);
+
+    std::vector<uint64_t> w1, w2;
+    const int32_t ids_a[8] = { 1, 2, 3, 4, 5, 6, 7, 8 };
+    const int32_t ids_b[8] = { 255, 254, 253, 252, 251, 250, 249, 248 };
+    std::memcpy(f.ids->data, ids_a, sizeof(ids_a));
+    const uint64_t h1 = gaudi_pass_words_fast(nodes.data(), (int) nodes.size(), w1);
+    std::memcpy(f.ids->data, ids_b, sizeof(ids_b));
+    const uint64_t h2 = gaudi_pass_words_fast(nodes.data(), (int) nodes.size(), w2);
+    EXPECT_EQ(h1, h2);
+    EXPECT_EQ(w1, w2);
+
+    // Down projection (K=512, N=2048, b_rows=8) qualifies too.
+    {
+        tensor_pool        gd(16);
+        quant_slot_fixture fd(gd, /*K=*/512, /*N=*/2048, /*b_rows=*/8);
+        std::vector<ggml_tensor *> dn = { fd.moe };
+        EXPECT_TRUE(moe_slot_quant_node(fd.moe));
+        EXPECT_FALSE(gaudi_pass_graph_content_dependent(dn.data(), (int) dn.size()));
+    }
+
+    auto expect_refused = [&](const char * what) {
+        EXPECT_FALSE(moe_slot_quant_node(f.moe)) << what;
+        EXPECT_TRUE(gaudi_pass_graph_content_dependent(nodes.data(), (int) nodes.size())) << what;
+    };
+    // non-Q4_0 weight type
+    {
+        const ggml_type saved = f.w->type;
+        f.w->type             = GGML_TYPE_Q8_0;
+        expect_refused("Q8_0 weight");
+        f.w->type = saved;
+    }
+    // N not a 256 multiple
+    {
+        const int64_t saved = f.w->ne[1];
+        f.w->ne[1]          = 300;
+        expect_refused("N % 256 != 0");
+        f.w->ne[1] = saved;
+    }
+    // K not 32-aligned
+    {
+        const int64_t saved = f.w->ne[0];
+        f.w->ne[0]          = 48;
+        expect_refused("K % 32 != 0");
+        f.w->ne[0] = saved;
+    }
+    // prefill n_tok = 2
+    {
+        f.b->ne[2] = 2;
+        f.ids->ne[1] = 2;
+        f.moe->ne[2] = 2;
+        expect_refused("prefill n_tok = 2");
+        f.b->ne[2] = 1;
+        f.ids->ne[1] = 1;
+        f.moe->ne[2] = 1;
+    }
+    // n_used not a multiple of b_rows
+    {
+        const int64_t saved = f.b->ne[1];
+        f.b->ne[1]          = 3;
+        expect_refused("n_used % b_rows != 0");
+        f.b->ne[1] = saved;
+    }
+    // non-contiguous b
+    {
+        const size_t saved = f.b->nb[0];
+        f.b->nb[0]         = 8;
+        expect_refused("b not contiguous");
+        f.b->nb[0] = saved;
+    }
+    // ids stride not a whole int32
+    {
+        const size_t saved = f.ids->nb[0];
+        f.ids->nb[0]       = 6;
+        expect_refused("ids stride not whole int32");
+        f.ids->nb[0] = saved;
+    }
+    // dst shape mismatch
+    {
+        const int64_t saved = f.moe->ne[1];
+        f.moe->ne[1]        = 7;
+        expect_refused("dst shape mismatch");
+        f.moe->ne[1] = saved;
+    }
+    // a scale side tensor is not admitted for Q4_0
+    {
+        ggml_tensor * sa = g.make(GGML_OP_NONE, GGML_TYPE_F32, 10);
+        f.moe->src[3]    = sa;
+        expect_refused("scale side tensor");
+        f.moe->src[3] = nullptr;
+    }
+    // arena absent (the shipped host-grouped route)
+    {
+        const bool saved = f.ex.moe_slot_arena.has;
+        f.ex.moe_slot_arena.has = false;
+        expect_refused("arena absent");
+        f.ex.moe_slot_arena.has = saved;
+    }
+    // arena stale (tensor rewritten at a new VA)
+    {
+        const uint64_t saved = f.ex.moe_slot_arena.entry.src;
+        f.ex.moe_slot_arena.entry.src += 1;
+        expect_refused("arena stale src");
+        f.ex.moe_slot_arena.entry.src = saved;
+    }
+    // arena geometry mismatch (built for a different shape)
+    {
+        const uint32_t saved = f.ex.moe_slot_arena.k;
+        f.ex.moe_slot_arena.k = 1024;
+        expect_refused("arena geometry mismatch");
+        f.ex.moe_slot_arena.k = saved;
+    }
+    // arena allocation missing
+    {
+        const std::vector<ggml::gaudi::repack_alloc> saved = f.ex.moe_slot_arena.entry.allocs;
+        f.ex.moe_slot_arena.entry.allocs.resize(1);
+        expect_refused("arena allocation missing");
+        f.ex.moe_slot_arena.entry.allocs = saved;
+    }
+
+    // Back to the qualifying state with the knob on, then restore unset
+    // (which is ON by default).
+    env_writer::setenv("GGML_GAUDI_MOE_SLOT_QUANT", "1", 1);
+    EXPECT_TRUE(moe_slot_quant_node(f.moe));
+    EXPECT_FALSE(gaudi_pass_graph_content_dependent(nodes.data(), (int) nodes.size()));
+    env_writer::unsetenv("GGML_GAUDI_MOE_SLOT_QUANT");
+    EXPECT_TRUE(moe_slot_quant_node(f.moe));
+}
+
 #endif  // !_WIN32
 
 // GGML_GAUDI_PASS_KEY_FAST is default ON since h1385: unset, empty and every

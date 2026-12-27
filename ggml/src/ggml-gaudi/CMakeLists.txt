@@ -564,6 +564,16 @@ if (GGML_GAUDI_TESTS)
         target_link_libraries(test-gaudi-moe-f8-slot-twin-kc PRIVATE GTest::gtest_main)
         add_test(NAME test-gaudi-moe-f8-slot-twin-kc COMMAND test-gaudi-moe-f8-slot-twin-kc)
 
+        # h1458 Q4_0 device-routed MoE slot body: host twin compiling the new
+        # slot kernel AND the shipped dense Q4_0 zp body under the h1441 scalar
+        # shim, comparing them bit for bit at both MoE shapes with adjacent,
+        # spread, duplicate, -1 and out-of-range ids. Host-only.
+        add_executable(test-gaudi-moe-q4-slot-twin tests/test-gaudi-moe-q4-slot-twin.cpp)
+        target_include_directories(test-gaudi-moe-q4-slot-twin PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
+        target_compile_options(test-gaudi-moe-q4-slot-twin PRIVATE -ffp-contract=off)
+        target_link_libraries(test-gaudi-moe-q4-slot-twin PRIVATE GTest::gtest_main)
+        add_test(NAME test-gaudi-moe-q4-slot-twin COMMAND test-gaudi-moe-q4-slot-twin)
+
         # h1450 route C K-contiguous alternative: the model-free card cell at
         # the MoE decode slice shapes (8 slices in one launch, one token).
         # Direct launcher dispatch; skips/fails without a card. Staged for the
@@ -575,6 +585,19 @@ if (GGML_GAUDI_TESTS)
             ${CMAKE_CURRENT_SOURCE_DIR}/..)
         target_link_libraries(test-gaudi-moe-f8-slot-kc-card PRIVATE ggml ${CMAKE_DL_LIBS})
         target_link_options(test-gaudi-moe-f8-slot-kc-card PRIVATE "LINKER:--no-as-needed")
+
+        # h1458 Q4_0 device-routed MoE slot path: model-free card cell comparing
+        # the slot body against the shipped dense gemv_q4_0_zp body on the same
+        # packed arena at both MoE decode shapes with adjacent/spread/duplicate/
+        # -1/out-of-range ids; skips cleanly with no device. Staged by the
+        # builder wrapper's conditional-copy block.
+        add_executable(test-gaudi-moe-q4-slot-card tests/test-gaudi-moe-q4-slot-card.cpp)
+        target_include_directories(test-gaudi-moe-q4-slot-card PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}/tests
+            ${CMAKE_CURRENT_SOURCE_DIR}
+            ${CMAKE_CURRENT_SOURCE_DIR}/..)
+        target_link_libraries(test-gaudi-moe-q4-slot-card PRIVATE ggml ${CMAKE_DL_LIBS})
+        target_link_options(test-gaudi-moe-q4-slot-card PRIVATE "LINKER:--no-as-needed")
 
         # h1450 route C: host twin for the per-column dynamic FP8 scale pair
         # (kernels/fp8_amax_cols_f32_gaudi2.c and fp8_quant_dyn_cols_f32_gaudi2.c),

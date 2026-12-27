@@ -7173,6 +7173,177 @@ static int moe_slot_tpc_dispatch(ggml::gaudi::launcher & l, ggml_tensor * dst) {
     return 1;
 }
 
+// ---------------------------------------------------------------------------
+// h1458: the Q4_0 device-routed MoE slot path beside route C. Predicate:
+// moe_slot_quant_node (gaudi-moe-slot-gate.h, shared with the pass fold).
+// Two launches per node, no host ids read, no host grouping, no control h2d,
+// no scatter and no skipped-slot host zeroing:
+//   1. ggml_quantize_q8_1 over b's columns (one launch: x_q {K,b_rows},
+//      x_d {K/32,b_rows}); self-contained, no amax launch.
+//   2. ggml_moe_q4_0_slot_gemv_kc over n_used * (N/256) items, reading the
+//      tensor-level {plane, n_as} arena and the ids at their tensor address,
+//      writing dst[row, slot] directly.
+// The pair joins the surrounding pass (GGML_GAUDI_MOE_SLOT_MERGE, default ON)
+// and takes activation scratch from two alternating tag pairs so gate and up do
+// not WAR-serialize in one pass.
+//
+// Returns 1 handled, 0 not engaged (keep the shipped route), -1 engaged and
+// failed. `dst` must pass moe_slot_quant_node.
+// ---------------------------------------------------------------------------
+static int moe_slot_quant_dispatch(ggml::gaudi::launcher & l, ggml::gaudi::gaudi_dispatch_state & state,
+                                   ggml_tensor * dst) {
+    using namespace ggml::gaudi;
+    const ops_knobs & ok = ops_knobs::instance();
+    if (!moe_slot_quant_node(dst)) {
+        return 0;
+    }
+    if (!l.real_device()) {
+        return 0;
+    }
+    if (!ok.mul_mat_id()) {
+        return 0;
+    }
+    const int fd = l.device_fd();
+    if (fd < 0) {
+        return -1;
+    }
+    const ggml_tensor * as  = dst->src[0];
+    const ggml_tensor * b   = dst->src[1];
+    const ggml_tensor * ids = dst->src[2];
+    const int64_t       K      = as->ne[0];
+    const int64_t       N      = as->ne[1];
+    const int64_t       n_as   = as->ne[2];
+    const int64_t       b_rows = b->ne[1];
+    const int64_t       n_used = ids->ne[0];
+    moe_slot_quant_arena_spec spec;
+    if (!moe_slot_quant_arena_spec_of(as->type, static_cast<uint32_t>(K), static_cast<uint32_t>(N),
+                                      static_cast<uint32_t>(n_as), &spec)) {
+        GGML_LOG_ERROR("ggml-gaudi: moe-id slot-q4: shape refused by arena spec\n");
+        return -1;
+    }
+    const gaudi_tensor_extra * ex = static_cast<const gaudi_tensor_extra *>(as->extra);
+    if (ex == nullptr || !ex->moe_slot_arena.has || ex->moe_slot_arena.entry.src !=
+                                                         static_cast<uint64_t>(reinterpret_cast<uintptr_t>(as->data)) ||
+        ex->moe_slot_arena.entry.allocs.size() < 2 || ex->moe_slot_arena.entry.allocs[0].va == 0 ||
+        ex->moe_slot_arena.entry.allocs[1].va == 0 || ex->moe_slot_arena.k != spec.k ||
+        ex->moe_slot_arena.n != spec.n || ex->moe_slot_arena.n_as != spec.n_as) {
+        GGML_LOG_ERROR("ggml-gaudi: moe-id slot-q4: plane arena unavailable\n");
+        return -1;
+    }
+    const uint64_t wq_va  = ex->moe_slot_arena.entry.allocs[0].va;
+    const uint64_t wd_va  = ex->moe_slot_arena.entry.allocs[1].va;
+    const uint64_t b_va   = gaudi_tensor_addr(b, fd);
+    const uint64_t dst_va = gaudi_tensor_addr(dst, fd);
+    // ids stay on the device: a CPU router's host tensor is mapped in place
+    // by P1a (the F8 route-C precedent), a device tensor is its own VA.
+    const uint64_t ids_va = gaudi_tensor_addr(ids, fd);
+    if (b_va == 0 || dst_va == 0 || ids_va == 0) {
+        GGML_LOG_ERROR("ggml-gaudi: moe-id slot-q4: an operand has no device address\n");
+        return -1;
+    }
+    const uint32_t k_u      = static_cast<uint32_t>(K);
+    const uint32_t n_u      = static_cast<uint32_t>(N);
+    const uint32_t n_as_u   = static_cast<uint32_t>(n_as);
+    const uint32_t nb_u     = spec.nb;
+    const uint32_t b_rows_u = static_cast<uint32_t>(b_rows);
+    const uint32_t n_used_u = static_cast<uint32_t>(n_used);
+
+    // two alternating activation scratch slots (per-graph node order)
+    const uint32_t side   = state.moe_slot_quant_in_graph % kMoeSlotQuantScratchSlots;
+    state.moe_slot_quant_in_graph++;
+    const uint32_t xq_tag = kMoeSlotQuantScratchSlotBase + side * 2u;
+    const uint32_t xd_tag = xq_tag + 1u;
+    const size_t   xq_bytes = static_cast<size_t>(k_u) * static_cast<size_t>(b_rows_u);
+    const size_t   xd_bytes = static_cast<size_t>(nb_u) * static_cast<size_t>(b_rows_u) * sizeof(float);
+    const uint64_t xq_va    = l.scratch_slot(xq_tag, xq_bytes);
+    const uint64_t xd_va    = l.scratch_slot(xd_tag, xd_bytes);
+    if (xq_va == 0 || xd_va == 0) {
+        GGML_LOG_ERROR("ggml-gaudi: moe-id slot-q4: activation scratch unavailable (%zu + %zu B)\n", xq_bytes,
+                       xd_bytes);
+        return -1;
+    }
+
+    timing &       moe_tm    = timing::get();
+    const uint64_t moe_pass0 = l.pass_count();
+    moe_tm.moe_ops++;
+    scoped_timing moe_op_meas(moe_tm.moe_op);
+
+    const bool merge = backend_knobs::instance().moe_slot_merge();
+    if (merge) {
+        l.exempt_graph_from_op_cut();
+    }
+    if (!merge && l.flush_pass() != 0) {
+        GGML_LOG_ERROR("ggml-gaudi: moe-id slot-q4: pass flush before failed\n");
+        return -1;
+    }
+    {
+        const uint64_t need = static_cast<uint64_t>(l.batch_arena_op_bytes(fp8::kClaimParts)) * 2u;
+        if (need != 0 && (merge ? l.ensure_batch_arena_lazy(need) : l.ensure_batch_arena(need)) != 0) {
+            GGML_LOG_ERROR("ggml-gaudi: moe-id slot-q4: arena reservation failed (need %llu B)\n",
+                           (unsigned long long) need);
+            return -1;
+        }
+    }
+
+    // -- quantize: b {K, b_rows} f32 -> x_q {K, b_rows} i8 + x_d {nb, b_rows} f32
+    {
+        gaudi_launch_desc q = {};
+        q.kernel_name       = "ggml_quantize_q8_1";
+        q.index_space[0]    = (nb_u + 7u) / 8u;  // K35: 8 blocks per work group
+        q.index_space[1]    = b_rows_u;
+        q.n_tok             = b_rows_u;
+        q.parts_hint        = fp8::kClaimParts;
+        q.items_are_streams = true;
+        q.tensors[0]        = fp8_tensor_view(b_va, k_u, b_rows_u, 4);
+        q.tensors[1]        = fp8_tensor_view(xq_va, k_u, b_rows_u, 1);
+        q.tensors[2]        = fp8_tensor_view(xd_va, nb_u, b_rows_u, 4);
+        q.n_inputs          = 1;
+        q.n_outputs         = 2;
+        ggml::gaudi::timing::get().quant_launches++;
+        if (l.launch(q) != 0) {
+            GGML_LOG_ERROR("ggml-gaudi: moe-id slot-q4: activation quant launch failed\n");
+            return -1;
+        }
+    }
+    // -- fused device-routed Q4_0 slot GEMV
+    {
+        gaudi_launch_desc d = {};
+        d.kernel_name       = "ggml_moe_q4_0_slot_gemv_kc";
+        d.index_space[0]    = n_used_u * (spec.n_pad / 256u);
+        d.index_space[1]    = 1u;
+        d.parts_hint        = 24u;
+        d.n_tok             = 1u;
+        d.items_are_streams = true;
+        d.n_inputs          = 5;
+        d.n_outputs         = 1;
+        d.tensors[0]        = fp8_tensor_view(xq_va, k_u, b_rows_u, 1);  // x_q {K, b_rows} i8
+        d.tensors[1]        = fp8_tensor_view(xd_va, nb_u, b_rows_u, 4); // x_d {K/32, b_rows} f32
+        d.tensors[2]        = moe_slot_quant_wq_view(wq_va, spec);       // {wq_plane, n_as}
+        d.tensors[3]        = moe_slot_quant_wd_view(wd_va, spec);       // {wd_plane, n_as} fp16
+        // ids {n_used} i32 at its tensor address, dim0 stride nb0/4 elements
+        d.tensors[4]            = fp8_tensor_view(ids_va, n_used_u, 0, 4);
+        d.tensors[4].strides[0] = static_cast<uint32_t>(ids->nb[0] / sizeof(int32_t));
+        // dst {N, n_used} f32: slot s is column s (element offset s*N)
+        d.tensors[5] = fp8_tensor_view(dst_va, n_u, n_used_u, 4);
+        if (l.launch(d) != 0) {
+            GGML_LOG_ERROR("ggml-gaudi: moe-id slot-q4: slot GEMV launch failed\n");
+            return -1;
+        }
+    }
+    if (!merge && l.flush_pass() != 0) {
+        GGML_LOG_ERROR("ggml-gaudi: moe-id slot-q4: pass flush after failed\n");
+        return -1;
+    }
+    moe_tm.moe_passes += static_cast<size_t>(l.pass_count() - moe_pass0);
+    if (ok.claim_trace()) {
+        GGML_LOG_INFO("ggml-gaudi: moe-id slot-q4: MUL_MAT_ID %s engaged (Q4_0, N=%u K=%u n_as=%u, n_used %u, "
+                      "b_rows %u, %u experts, arena 0x%llx/0x%llx, ids on device, 2 launches)\n",
+                      dst->name[0] != '\0' ? dst->name : "(unnamed)", n_u, k_u, n_as_u, n_used_u, b_rows_u,
+                      spec.n_as, (unsigned long long) wq_va, (unsigned long long) wd_va);
+    }
+    return 1;
+}
+
 static bool gaudi_compute_mul_mat_id(ggml::gaudi::launcher &             l,
                                      ggml_tensor *                       dst,
                                      ggml::gaudi::gaudi_dispatch_state & state) {
@@ -7244,6 +7415,16 @@ static bool gaudi_compute_mul_mat_id(ggml::gaudi::launcher &             l,
             return false;
         }
         if (slot_rc > 0) {
+            return true;
+        }
+    }
+    // h1458: the Q4_0 device-routed slot path, beside route C.
+    {
+        const int qslot_rc = moe_slot_quant_dispatch(l, state, dst);
+        if (qslot_rc < 0) {
+            return false;
+        }
+        if (qslot_rc > 0) {
             return true;
         }
     }

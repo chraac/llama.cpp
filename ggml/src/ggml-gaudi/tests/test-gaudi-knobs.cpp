@@ -2883,3 +2883,109 @@ TEST(knobs, h1457_mme_list_cache_knob_default_on_not_zero) {
         env_writer::setenv(name, saved.c_str(), 1);
     }
 }
+
+// h1458: the Q4_0 slot lane's wiring census. The knob is default ON
+// (not_zero form, parsed once in backend_knobs); the dispatch and the fold
+// call the same shared predicate; the dispatch does no host ids handling and
+// no synchronize; the arena invalidation is wired into both forget and clear.
+TEST(knobs, h1458_moe_slot_quant_predicate_shared_and_arena_invalidation) {
+    using ggml::gaudi::backend_knobs;
+    const char *      name  = "GGML_GAUDI_MOE_SLOT_QUANT";
+    const char *      orig  = std::getenv(name);
+    const std::string saved = orig != nullptr ? orig : "";
+
+    env_writer::unsetenv(name);
+    EXPECT_TRUE(backend_knobs::instance().moe_slot_quant()) << "unset defaults ON";
+    env_writer::setenv(name, "", 1);
+    EXPECT_TRUE(backend_knobs::instance().moe_slot_quant()) << "empty is ON";
+    env_writer::setenv(name, "0", 1);
+    EXPECT_FALSE(backend_knobs::instance().moe_slot_quant()) << "\"0\" is OFF";
+    for (const char * v : { "1", "on", "yes", "00" }) {
+        env_writer::setenv(name, v, 1);
+        EXPECT_TRUE(backend_knobs::instance().moe_slot_quant()) << "\"" << v << "\"";
+    }
+    env_writer::unsetenv(name);
+    EXPECT_TRUE(backend_knobs::instance().moe_slot_quant()) << "restored unset is ON";
+    if (orig != nullptr) {
+        env_writer::setenv(name, saved.c_str(), 1);
+    }
+
+    const std::string bknobs = read_file(std::string(GAUDI_SOURCE_DIR) + "/gaudi-backend-knobs.h");
+    ASSERT_FALSE(bknobs.empty());
+    const std::string bknobs_code = strip_cc_comments(bknobs);
+    EXPECT_NE(bknobs_code.find("not_zero(\"GGML_GAUDI_MOE_SLOT_QUANT\")"), std::string::npos)
+        << "the knob is read once in backend_knobs with the not_zero form (default ON)";
+    EXPECT_EQ(bknobs_code.find("knob_getenv(\"GGML_GAUDI_MOE_SLOT_QUANT\")"), std::string::npos);
+
+    const std::string gate = read_file(std::string(GAUDI_SOURCE_DIR) + "/gaudi-moe-slot-gate.h");
+    ASSERT_FALSE(gate.empty());
+    EXPECT_NE(gate.find("inline bool moe_slot_quant_node(const ggml_tensor * node)"), std::string::npos);
+    EXPECT_NE(gate.find("backend_knobs::instance().moe_slot_quant()"), std::string::npos);
+    EXPECT_NE(gate.find("inline bool moe_slot_quant_arena_present(const ggml_tensor * w)"), std::string::npos);
+
+    const std::string fold = read_file(std::string(GAUDI_SOURCE_DIR) + "/gaudi-pass-fold.h");
+    ASSERT_FALSE(fold.empty());
+    const size_t f0 = fold.find("inline bool gaudi_pass_node_content_dependent(");
+    ASSERT_NE(f0, std::string::npos);
+    const size_t      f1        = fold.find("gaudi_pass_graph_content_dependent", f0);
+    ASSERT_NE(f1, std::string::npos);
+    const std::string fold_body = fold.substr(f0, f1 - f0);
+    EXPECT_NE(fold_body.find("moe_slot_quant_node(node)"), std::string::npos)
+        << "the fold must call the shared Q4_0 slot predicate";
+
+    const std::string ops = read_file(std::string(GAUDI_SOURCE_DIR) + "/gaudi-ops.cpp");
+    ASSERT_FALSE(ops.empty());
+    const size_t q0 = ops.find("static int moe_slot_quant_dispatch(");
+    ASSERT_NE(q0, std::string::npos);
+    const size_t      q1             = ops.find("static bool gaudi_compute_mul_mat_id(", q0);
+    ASSERT_NE(q1, std::string::npos);
+    const std::string quant_dispatch = strip_cc_comments(ops.substr(q0, q1 - q0));
+    EXPECT_NE(quant_dispatch.find("moe_slot_quant_node(dst)"), std::string::npos)
+        << "the dispatch must call the shared quantized slot predicate";
+    for (const char * forbidden :
+         { "group_rows", "ids->data", "moe_read_bytes", "memcpy", "gaudi_session_copy_h2d",
+           "set_rows_f32", "synchronize()" }) {
+        EXPECT_EQ(quant_dispatch.find(forbidden), std::string::npos)
+            << "the quantized slot dispatch must not use " << forbidden;
+    }
+    EXPECT_NE(quant_dispatch.find("\"ggml_quantize_q8_1\""), std::string::npos);
+    EXPECT_NE(quant_dispatch.find("\"ggml_moe_q4_0_slot_gemv_kc\""), std::string::npos);
+    EXPECT_NE(quant_dispatch.find("moe_slot_quant_wq_view("), std::string::npos);
+    EXPECT_NE(quant_dispatch.find("moe_slot_quant_wd_view("), std::string::npos);
+    EXPECT_NE(quant_dispatch.find("n_used_u * (spec.n_pad / 256u)"), std::string::npos);
+    EXPECT_NE(quant_dispatch.find("kMoeSlotQuantScratchSlotBase"), std::string::npos);
+    EXPECT_NE(quant_dispatch.find("l.exempt_graph_from_op_cut()"), std::string::npos);
+    EXPECT_NE(quant_dispatch.find("d.items_are_streams = true;"), std::string::npos);
+    EXPECT_NE(quant_dispatch.find("d.parts_hint        = 24u;"), std::string::npos);
+
+    // no production source outside backend_knobs names the knob literal
+    for (const char * file : { "gaudi-ops.cpp", "ggml-gaudi.cpp", "gaudi-pass-fold.h",
+                               "gaudi-moe-slot-gate.h", "gaudi-repack.cpp" }) {
+        const std::string text = read_file(std::string(GAUDI_SOURCE_DIR) + "/" + file);
+        ASSERT_FALSE(text.empty()) << file;
+        const std::string code = strip_cc_comments(text);
+        EXPECT_EQ(code.find("GGML_GAUDI_MOE_SLOT_QUANT"), std::string::npos)
+            << file << " must not name the knob (backend_knobs owns the one read)";
+    }
+
+    // forget and clear both drop the arena entry and clear its geometry
+    const std::string repack = read_file(std::string(GAUDI_SOURCE_DIR) + "/gaudi-repack.cpp");
+    ASSERT_FALSE(repack.empty());
+    const std::string repack_code = strip_cc_comments(repack);
+    const size_t      fg0 = repack_code.find("void gaudi_gemv_repack_forget(");
+    ASSERT_NE(fg0, std::string::npos);
+    const size_t      fg1 = repack_code.find("\n}", fg0);
+    ASSERT_NE(fg1, std::string::npos);
+    const std::string forget_body = repack_code.substr(fg0, fg1 - fg0);
+    EXPECT_NE(forget_body.find("entry_clear(ar, ex->moe_slot_arena.entry, ex->moe_slot_arena.has, -1)"),
+              std::string::npos);
+    EXPECT_NE(forget_body.find("ex->moe_slot_arena.clear()"), std::string::npos);
+    const size_t      ec0 = repack_code.find("void gaudi_repack_extra_clear(");
+    ASSERT_NE(ec0, std::string::npos);
+    const size_t      ec1 = repack_code.find("\n}", ec0);
+    ASSERT_NE(ec1, std::string::npos);
+    const std::string clear_body = repack_code.substr(ec0, ec1 - ec0);
+    EXPECT_NE(clear_body.find("entry_clear(ar, ex.moe_slot_arena.entry, ex.moe_slot_arena.has, -1)"),
+              std::string::npos);
+    EXPECT_NE(clear_body.find("ex.moe_slot_arena.clear()"), std::string::npos);
+}

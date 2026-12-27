@@ -284,16 +284,19 @@ inline uint64_t gaudi_pass_words_fast(const ggml_tensor * const * nodes, int n_n
 // the fused device-routed kernel reads the ids at their tensor address, the
 // three launches are fixed by shape, and the ids contents never reach the
 // host. Such a node is therefore not content-dependent and its graph folds,
-// stores and replays like a dense graph. Every other MUL_MAT_ID (knob off,
-// prefill, another shape or scale form, no MME plane or row_mult) and every
-// ADD_ID keeps the content-dependent rule.
+// stores and replays like a dense graph. h1458 adds the quantized Q4_0 slot
+// predicate (moe_slot_quant_node, the same shared header): its two launches
+// (quantize + slot GEMV) are fixed by shape and ids are read on the device
+// from the tensor-level plane arena. Every other MUL_MAT_ID (knob off,
+// prefill, another shape/type/no arena, or the shipped host-grouped route)
+// and every ADD_ID keeps the content-dependent rule.
 // ---------------------------------------------------------------------------
 inline bool gaudi_pass_node_content_dependent(const ggml_tensor * node, const router_chain_plan * router_plan = nullptr) {
     if (node == nullptr || !gaudi_pass_node_fast(node) || (router_plan != nullptr && router_plan->absorbed(node))) {
         return false;
     }
     if (node->op == GGML_OP_MUL_MAT_ID) {
-        return !moe_slot_tpc_node(node);
+        return !moe_slot_tpc_node(node) && !moe_slot_quant_node(node);
     }
     return node->op == GGML_OP_ADD_ID;
 }

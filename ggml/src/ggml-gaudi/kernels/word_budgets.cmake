@@ -121,4 +121,12 @@ set(WORD_BUDGETS
     # are .LBB0_4 (sum of squares) = 8 cw and .LBB0_6 (normalise+scale+store)
     # = 22 cw; the binding (largest innermost) body is 22. Slot bound 6.
     "rms_norm_scale_f32         22"
+
+    # h1458: the Q4_0 device-routed MoE slot GEMV (own ELF). Re-derived from
+    # the build's artifact (container tpc-clang 2.7.33, -Wall -march=gaudi2
+    # -O2) with docker-gaudi/tools/tpcasm_slots.py: 383 words, 2 loops; the
+    # binding innermost loop .LBB0_8 (32-element block loop) is 94 cycle-words,
+    # 259 ops, slot lower bound 89. (The shipped dense gemv_q4_0_zp body on
+    # the same tool is 96 cw / 202 words.)
+    "moe_q4_0_slot_gemv_kc      94"
 )

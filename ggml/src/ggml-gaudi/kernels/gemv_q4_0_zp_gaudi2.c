@@ -71,7 +71,11 @@
 // tail store is predicated on it, so the last block never writes past the
 // caller's buffer.
 
+#if defined(GAUDI_H1441_HOST_TWIN)
+#include "../tests/h1441-host-twin-shim.h"
+#else
 #include "sync_gaudi2.h"
+#endif
 
 void main(tensor x_q, tensor x_d, tensor w_q, tensor w_d, tensor output, tensor mailbox, tensor dep_idx, tensor word)
 {

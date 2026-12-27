@@ -177,4 +177,12 @@ set(SPILL_BUDGETS
     # body, so the epilogue's extra load+mul adds no register pressure. The row
     # pins the figure so a regression cannot slide under the default 40.
     "rms_norm_scale_f32           16  0  0"
+    # h1458: the Q4_0 device-routed MoE slot GEMV (own ELF). Measured on the
+    # build artifact (tpc-clang 2.7.33, -Wall -march=gaudi2 -O2): 20 VRF,
+    # 0 B VLM, 64 B SLM (32 SRF). The SLM spill is the scalar setup's 16
+    # precomputed unrolled-j byte offsets, materialized once before the item
+    # loop and reloaded per item; the binding 32-element block loop .LBB0_8
+    # contains zero st_l/ld_l. 0 VLM is the hard gate and holds (same
+    # SLM-setup-only class recorded for gemv_q4_0_lanes_gu / splitk4).
+    "moe_q4_0_slot_gemv_kc        20  0 64"
 )

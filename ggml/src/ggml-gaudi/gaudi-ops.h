@@ -125,6 +125,30 @@ struct repack_entry {
 // natural plane serves the >= 4-column prefill tile and the D4 gate/up pair;
 // the block-128 plane serves the decode Q4_0 MUL_MAT (h266). `src` inside each
 // entry is the stale check; `has_*` says which planes exist.
+// h1458: the contiguous per-tensor natural-plane arena for the Q4_0
+// device-routed MoE decode path. `entry.allocs` = {w_q arena, w_d arena}, each
+// n_as planes; slice e sits at e * plane bytes/elements. `src` is the whole
+// tensor's device VA (the stale check, like the dense planes); the geometry is
+// stored so a shape change invalidates the arena. Built eagerly for every
+// expert on the first expert repack of a slot-eligible tensor under the
+// GGML_GAUDI_MOE_SLOT_QUANT knob (gaudi_moe_expert_repack). The state lives
+// beside the per-expert lazy entries and shares their release/invalidation
+// path (gaudi_gemv_repack_forget / gaudi_repack_extra_clear).
+struct moe_slot_quant_arena_state {
+    repack_entry entry;
+    bool         has  = false;
+    uint32_t     k    = 0;
+    uint32_t     n    = 0;
+    uint32_t     n_as = 0;
+    void         clear() {
+        entry = repack_entry{};
+        has   = false;
+        k     = 0;
+        n     = 0;
+        n_as  = 0;
+    }
+};
+
 struct gaudi_tensor_extra {
     repack_entry natural;
     repack_entry blk128;
@@ -167,6 +191,8 @@ struct gaudi_tensor_extra {
         bool         has_natural = false;
     };
     std::vector<moe_expert_entry> moe_experts;
+    // h1458: the Q4_0 slot lane's contiguous per-tensor plane arena.
+    moe_slot_quant_arena_state moe_slot_arena;
 };
 
 // Gaudi2 rounds EVERY hlthunk_device_memory_alloc up to the DRAM page size
@@ -319,6 +345,10 @@ struct gaudi_dispatch_state {
     // ffn gate and up, Kcur and Vcur) write different planes and the launcher
     // orders neither through the other. Reset at graph entry beside the D6 key.
     uint32_t fused_in_graph = 0;
+    // h1458: the Q4_0 slot lane's two alternating activation scratch slots
+    // (quantize -> slot GEMV pair). Per-graph like fused_in_graph, reset at
+    // graph entry; the chosen slot is a function of node order only.
+    uint32_t moe_slot_quant_in_graph = 0;
 
     // h1410: per-chunk TPC placement for a batched MUL_MAT_ID op's TPC routes.
     // moe_tpc_offset rotates the chunk's partitions onto a disjoint TPC subset;

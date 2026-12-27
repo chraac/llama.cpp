@@ -33,6 +33,7 @@
 struct int5 {
     int v[5];
     int operator[](int i) const { return v[i]; }
+    int & operator[](int i) { return v[i]; }
     int5 operator+(const int5 & o) const {
         int5 r = {{ 0, 0, 0, 0, 0 }};
         for (int i = 0; i < 5; i++) {
@@ -776,4 +777,263 @@ static inline void v_f8_st_tnsr(int5 c, tensor t, minifloat256 f) {
             d[base + (long) l * step] = f.v[l];
         }
     }
+}
+
+
+// ---------------------------------------------------------------------------
+// h1458 slot kernel lane: the Q4_0 integer-lane intrinsics used by the shipped
+// dense body (gemv_q4_0_zp_gaudi2.c) and the new slot-indexed MoE body. The
+// scalar models follow the measured maps the kernels document:
+//   * char256/uchar256 are 256 i8/u8 lanes; uchar512 is the all-low (.v1) /
+//     all-high (.v2) nibble split the u4 convert produces;
+//   * int256 is four 64-lane int32 vectors (v1..v4 = accumulator lanes
+//     0..63, 64..127, 128..191, 192..255);
+//   * the x2 i8 MAC deinterleaves operands four ways: output lane L reads
+//     operand position p = 4*(L&63) + 2*((L>>7)&1) + ((L>>6)&1), the same
+//     map the host repack inverts; the zero-point operand is applied to the
+//     second operand of each pair (b/d), matching the card probe recorded in
+//     gemv_q4_0_zp_gaudi2.c;
+//   * a 128-lane f16 tensor load + convert(..., SW_LINEAR) yields two linear
+//     64-lane f32 halves (elements row0..row0+63, then row0+64..row0+127),
+//     the order the dense Q4_0 body multiplies and stores; loads past dims[0]
+//     read the descriptor padding value 0;
+//   * v_f32_{mul,mac}_x2_b pair a 128-lane operand with two 64-lane operands,
+//     half v1 against the first and v2 against the second; the MAC is the
+//     single-rounding fma the shim's scalar v_f32_mac_b uses.
+// ---------------------------------------------------------------------------
+struct char256;
+struct uchar256;
+struct uchar512;
+struct float128;
+struct int256;
+struct half128;
+
+struct char256 {
+    int8_t v[256];
+    char256() { std::memset(v, 0, sizeof(v)); }
+    explicit char256(const uchar256 & u);
+};
+struct uchar256 {
+    uint8_t v[256];
+    uchar256() { std::memset(v, 0, sizeof(v)); }
+    explicit uchar256(int s) { std::memset(v, (unsigned char) s, sizeof(v)); }
+    explicit uchar256(const char256 & c) { std::memcpy(v, c.v, sizeof(v)); }
+    operator char256() const;
+};
+inline char256::char256(const uchar256 & u) { std::memcpy(v, u.v, sizeof(v)); }
+inline uchar256::operator char256() const {
+    char256 r;
+    std::memcpy(r.v, v, sizeof(v));
+    return r;
+}
+struct uchar512 {
+    uchar256 v1;
+    uchar256 v2;
+    uchar512() = default;
+    uchar512(int z) { (void) z; }
+};
+struct float128 {
+    float64 v1;
+    float64 v2;
+};
+struct int256 {
+    int64 v1;
+    int64 v2;
+    int64 v3;
+    int64 v4;
+};
+struct half128 {
+    uint16_t v[128];
+    half128() { std::memset(v, 0, sizeof(v)); }
+};
+
+// TPC tensor load over 256 i8 bytes along dim0. The tensor's element_size is
+// 1 for a byte plane; lanes past dims[0] (or with a coordinate outside axes
+// 1..4) read 0, the descriptor padding value.
+static inline char256 v_i8_ld_tnsr_b(int5 c, tensor t) {
+    char256     r;
+    const long  base     = h1441_host_base(c, t) * (long) t->elem_size;
+    const long  step     = (long) t->strides[0] * (long) t->elem_size;
+    const uint8_t * d    = (const uint8_t *) t->data;
+    bool        axes_ok  = true;
+    for (int ax = 1; ax < 5; ax++) {
+        if (t->dims[ax] > 0 && (c.v[ax] < 0 || c.v[ax] >= t->dims[ax])) {
+            axes_ok = false;
+        }
+    }
+    const int n0 = t->dims[0];
+    for (int l = 0; l < 256; l++) {
+        const int r0 = c.v[0] + l;
+        r.v[l]       = (axes_ok && r0 >= 0 && r0 < n0) ? (int8_t) d[base + (long) l * step] : (int8_t) 0;
+    }
+    return r;
+}
+
+// scalar byte broadcast (x_q[k, c]); reads one signed byte at the address.
+static inline char256 v_i8_ld_g(const float * p) {
+    const int8_t b = *(const int8_t *) p;
+    char256      r;
+    for (int l = 0; l < 256; l++) {
+        r.v[l] = b;
+    }
+    return r;
+}
+
+// all-low / all-high nibble split (convert.u4 all_lanes target_type=uint8).
+static inline uchar512 v_convert_u4_to_u8_all_b(uchar256 packed, int a0, uchar512 income, int a1, int a2) {
+    (void) a0;
+    (void) a1;
+    (void) a2;
+    uchar512 r = income;
+    for (int l = 0; l < 256; l++) {
+        r.v1.v[l] = (uint8_t) (packed.v[l] & 0x0Fu);
+        r.v2.v[l] = (uint8_t) ((packed.v[l] >> 4) & 0x0Fu);
+    }
+    return r;
+}
+
+static inline int h1441_host_x2_pos(int lane) {
+    return 4 * (lane & 63) + 2 * ((lane >> 7) & 1) + ((lane >> 6) & 1);
+}
+
+static inline void h1441_host_i256_set(int256 & a, int lane, int32_t value) {
+    const int field = lane >> 6;
+    const int l     = lane & 63;
+    switch (field) {
+        case 0: a.v1.v[l] = value; break;
+        case 1: a.v2.v[l] = value; break;
+        case 2: a.v3.v[l] = value; break;
+        default: a.v4.v[l] = value; break;
+    }
+}
+
+static inline int32_t h1441_host_i256_get(int256 a, int lane) {
+    const int field = lane >> 6;
+    const int l     = lane & 63;
+    switch (field) {
+        case 0: return a.v1.v[l];
+        case 1: return a.v2.v[l];
+        case 2: return a.v3.v[l];
+        default: return a.v4.v[l];
+    }
+}
+
+// mac.i8 x2 with an optional zero point on the second operand of each pair.
+static inline int256 h1441_host_mac_x2_zp(char256 a, char256 b, char256 c, char256 d, int32_t zp, int256 acc) {
+    int256 r = acc;
+    for (int lane = 0; lane < 256; lane++) {
+        const int p = h1441_host_x2_pos(lane);
+        const int32_t term = (int32_t) a.v[p] * ((int32_t) b.v[p] + zp) +
+                             (int32_t) c.v[p] * ((int32_t) d.v[p] + zp);
+        h1441_host_i256_set(r, lane, h1441_host_i256_get(acc, lane) + term);
+    }
+    return r;
+}
+static inline int256 v_i8_mac_x2_zp_b(char256 a, char256 b, char256 c, char256 d, int32_t zp, int256 acc) {
+    return h1441_host_mac_x2_zp(a, b, c, d, zp, acc);
+}
+static inline int256 v_i8_mac_x2_b(char256 a, char256 b, char256 c, char256 d, int256 acc) {
+    return h1441_host_mac_x2_zp(a, b, c, d, 0, acc);
+}
+
+static inline float256 convert_int256_to_float256(int256 a, int switches) {
+    (void) switches;
+    float256 r;
+    for (int field = 0; field < 4; field++) {
+        const int64 & src = field == 0 ? a.v1 : field == 1 ? a.v2 : field == 2 ? a.v3 : a.v4;
+        float64 &     dst = field == 0 ? r.v1 : field == 1 ? r.v2 : field == 2 ? r.v3 : r.v4;
+        for (int l = 0; l < 64; l++) {
+            dst.v[l] = (float) src.v[l];
+        }
+    }
+    return r;
+}
+
+static inline float h1441_host_f16_to_f32(uint16_t h) {
+    const uint32_t sign = (uint32_t) (h >> 15) & 1u;
+    const uint32_t exp  = (uint32_t) (h >> 10) & 0x1Fu;
+    const uint32_t frac = (uint32_t) h & 0x3FFu;
+    uint32_t       bits = 0;
+    if (exp == 0) {
+        if (frac == 0) {
+            bits = sign << 31;
+        } else {
+            // subnormal: normalise into an f32
+            uint32_t m = frac;
+            int      e = -14;
+            while ((m & 0x400u) == 0) {
+                m <<= 1;
+                --e;
+            }
+            m &= 0x3FFu;
+            bits = (sign << 31) | ((uint32_t) (e + 127) << 23) | (m << 13);
+        }
+    } else if (exp == 31) {
+        bits = (sign << 31) | 0x7F800000u | (frac << 13);
+    } else {
+        bits = (sign << 31) | ((exp + 112u) << 23) | (frac << 13);
+    }
+    float f;
+    std::memcpy(&f, &bits, 4);
+    return f;
+}
+
+// 128-lane f16 tensor load along dim0, linear element order; lanes past
+// dims[0] read 0.
+static inline half128 v_f16_ld_tnsr_b(int5 c, tensor t) {
+    half128 r;
+    const long base = h1441_host_base(c, t) * (long) t->elem_size;
+    const long step = (long) t->strides[0] * (long) t->elem_size;
+    const uint8_t * d = (const uint8_t *) t->data;
+    bool axes_ok = true;
+    for (int ax = 1; ax < 5; ax++) {
+        if (t->dims[ax] > 0 && (c.v[ax] < 0 || c.v[ax] >= t->dims[ax])) {
+            axes_ok = false;
+        }
+    }
+    const int n0 = t->dims[0];
+    for (int l = 0; l < 128; l++) {
+        const int r0 = c.v[0] + l;
+        if (axes_ok && r0 >= 0 && r0 < n0) {
+            uint16_t h;
+            std::memcpy(&h, d + base + (long) l * step, 2);
+            r.v[l] = h;
+        } else {
+            r.v[l] = 0;
+        }
+    }
+    return r;
+}
+
+// SW_LINEAR: element i -> lane i; first 64 elements into .v1, next 64 into
+// .v2. (The TPC default swizzle de-interleaves; every Q4_0 body passes
+// SW_LINEAR.)
+static inline float128 convert_half128_to_float128(half128 h, int switches) {
+    (void) switches;
+    float128 r;
+    for (int l = 0; l < 64; l++) {
+        r.v1.v[l] = h1441_host_f16_to_f32(h.v[l]);
+        r.v2.v[l] = h1441_host_f16_to_f32(h.v[64 + l]);
+    }
+    return r;
+}
+
+// wide x2 f32 pair forms: v1 against the first 64-lane operand, v2 against the
+// second.
+static inline float128 v_f32_mul_x2_b(float128 a, float64 b1, float64 b2) {
+    float128 r;
+    for (int l = 0; l < 64; l++) {
+        r.v1.v[l] = a.v1.v[l] * b1.v[l];
+        r.v2.v[l] = a.v2.v[l] * b2.v[l];
+    }
+    return r;
+}
+
+static inline float128 v_f32_mac_x2_b(float128 a, float64 b1, float64 b2, float128 c) {
+    float128 r;
+    for (int l = 0; l < 64; l++) {
+        r.v1.v[l] = std::fmaf(a.v1.v[l], b1.v[l], c.v1.v[l]);
+        r.v2.v[l] = std::fmaf(a.v2.v[l], b2.v[l], c.v2.v[l]);
+    }
+    return r;
 }

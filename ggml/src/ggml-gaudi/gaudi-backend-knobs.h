@@ -336,6 +336,14 @@ class backend_knobs {
     // Read once here; the dispatch reads the getter, never the environment.
     bool moe_slot_wide() const { return moe_slot_wide_; }
 
+    // h1458: GGML_GAUDI_MOE_SLOT_QUANT — the Q4_0 device-routed MoE decode
+    // path (gaudi-moe-slot-gate.h moe_slot_quant_node). DEFAULT ON since the
+    // flagless flip (not_zero form): unset, empty and any value but exactly
+    // "0" are ON; the literal "0" is the same-binary opt-out. Read once here;
+    // the dispatch and the pass-cache fold go through the shared predicate,
+    // never the environment.
+    bool moe_slot_quant() const { return moe_slot_quant_; }
+
     // h1452: GGML_GAUDI_MOE_SLOT_MERGE — let a route-C MoE op join the
     // surrounding pass instead of flushing the pass before and after itself.
     // Default ON (not_zero form, h1452 lane): unset, empty and any value but
@@ -475,6 +483,8 @@ class backend_knobs {
         // h1451 Stage B: default ON, "0" off, needs the Stage A knob.
         router_norm_fused_  = not_zero("GGML_GAUDI_ROUTER_NORM_FUSED");
 
+        // h1458: default ON, exactly "0" off (see the getter).
+        moe_slot_quant_     = not_zero("GGML_GAUDI_MOE_SLOT_QUANT");
         // h1452: default ON, "0" off (see the getter).
         moe_slot_merge_     = not_zero("GGML_GAUDI_MOE_SLOT_MERGE");
         // h1452: default ON, "0" off (see the getter).
@@ -569,6 +579,7 @@ class backend_knobs {
     bool        claim_scale_decode_ = true;
     bool        moe_slot_tpc_     = true;
     bool        moe_slot_wide_    = true;
+    bool        moe_slot_quant_   = true;
     bool        router_norm_exact_ = true;
     bool        router_norm_fused_ = true;
 

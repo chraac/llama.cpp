@@ -1466,6 +1466,9 @@ struct ggml_backend_gaudi_context {
         // h1355: the fused route's per-graph slot counter (two scratch slots,
         // alternating); like the D6 key it is per-graph and nothing else.
         ctx->dispatch.fused_in_graph = 0;
+        // h1458: the Q4_0 slot lane's two alternating activation scratch slots,
+        // keyed on the same per-graph node order.
+        ctx->dispatch.moe_slot_quant_in_graph = 0;
         // h275: build the blk128 weight planes at graph entry rather than on the
         // first decode MUL_MAT, which charged the one-time repack to llama-cli's
         // Generation window. Every graph is walked: the warmup split carries only

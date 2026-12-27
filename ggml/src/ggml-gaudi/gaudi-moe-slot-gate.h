@@ -58,6 +58,7 @@
 #include "gaudi-backend-knobs.h"
 #include "gaudi-fp8.h"
 #include "gaudi-moe-id.h"
+#include "gaudi-moe-slot-quant.h"
 #include "gaudi-ops.h"
 
 #include "../ggml-impl.h"  // ggml_get_src_scale, ggml_prec_get_src
@@ -175,6 +176,115 @@ inline bool moe_slot_tpc_node(const ggml_tensor * node) {
         return false;
     }
     return moe_slot_mme_plane_present(as);
+}
+
+// ---------------------------------------------------------------------------
+// h1458: the Q4_0 device-routed slot path's form/predicate. Same two callers
+// as route C: the dispatch (moe_slot_quant_dispatch in gaudi-ops.cpp) and the
+// pass-cache fold (gaudi-pass-node-content-dependent in gaudi-pass-fold.h).
+// Pure, no env read, no device access.
+// ---------------------------------------------------------------------------
+inline bool moe_slot_quant_weight_form(const ggml_tensor * w) {
+    if (w == nullptr || w->type != GGML_TYPE_Q4_0 || w->ne[3] != 1) {
+        return false;
+    }
+    if (w->ne[0] <= 0 || w->ne[1] <= 0 || w->ne[2] <= 1) {
+        return false;
+    }
+    if ((w->ne[1] % 256) != 0) {
+        return false;
+    }
+    if (!moe::quant_weight_k_ok(w->type, w->ne[0])) {
+        return false;
+    }
+    if (w->nb[0] != ggml_type_size(w->type) ||
+        w->nb[1] != ggml_row_size(w->type, w->ne[0])) {
+        return false;
+    }
+    if (w->nb[2] < static_cast<size_t>(w->ne[1]) * static_cast<size_t>(w->nb[1])) {
+        return false;
+    }
+    return true;
+}
+
+// The tensor-level plane arena present and complete for w. The arena is filled
+// eagerly for every expert before any slot pass can be stored, so a valid
+// arena is all the kernel needs; completeness is a tensor property, never
+// dependent on the token's ids.
+inline bool moe_slot_quant_arena_present(const ggml_tensor * w) {
+    if (w == nullptr || w->data == nullptr) {
+        return false;
+    }
+    const gaudi_tensor_extra * ex = static_cast<const gaudi_tensor_extra *>(w->extra);
+    if (ex == nullptr || !ex->moe_slot_arena.has) {
+        return false;
+    }
+    const moe_slot_quant_arena_state & st = ex->moe_slot_arena;
+    if (st.entry.src != static_cast<uint64_t>(reinterpret_cast<uintptr_t>(w->data)) ||
+        st.entry.allocs.size() < 2 || st.entry.allocs[0].va == 0 || st.entry.allocs[1].va == 0) {
+        return false;
+    }
+    moe_slot_quant_arena_spec spec;
+    if (!moe_slot_quant_arena_spec_of(w->type, static_cast<uint32_t>(w->ne[0]),
+                                      static_cast<uint32_t>(w->ne[1]),
+                                      static_cast<uint32_t>(w->ne[2]), &spec)) {
+        return false;
+    }
+    return st.k == spec.k && st.n == spec.n && st.n_as == spec.n_as;
+}
+
+// The shared MUL_MAT_ID Q4_0 slot-path predicate. True iff `node` takes the
+// quantized device-routed slot path. Called by the dispatch and the pass-cache
+// content-dependence rule; pure, no device access and no environment read.
+// Conditions: the strict opt-in knob on; Q4_0 [K, N, n_as] with the quantized
+// dense-row form and N % 256 == 0; n_tok == 1; b dense F32 [K, b_rows, 1]; ids
+// I32 [n_used, 1] whole-int32 strides, n_used % b_rows == 0; dst dense F32
+// [N, n_used, 1]; no scale side tensors; the tensor-level plane arena present.
+inline bool moe_slot_quant_node(const ggml_tensor * node) {
+    if (node == nullptr || node->op != GGML_OP_MUL_MAT_ID) {
+        return false;
+    }
+    if (!backend_knobs::instance().moe_slot_quant()) {
+        return false;
+    }
+    const ggml_tensor * as  = node->src[0];
+    const ggml_tensor * b   = node->src[1];
+    const ggml_tensor * ids = node->src[2];
+    if (as == nullptr || b == nullptr || ids == nullptr) {
+        return false;
+    }
+    if (!moe_slot_quant_weight_form(as)) {
+        return false;
+    }
+    const int64_t K      = as->ne[0];
+    const int64_t N      = as->ne[1];
+    const int64_t n_as   = as->ne[2];
+    const int64_t n_used = ids->ne[0];
+    if (b->type != GGML_TYPE_F32 || !ggml_is_contiguous(b) || b->ne[3] != 1 ||
+        b->ne[0] != K || b->ne[1] <= 0 || b->ne[2] != 1) {
+        return false;
+    }
+    if (ids->type != GGML_TYPE_I32 || ids->ne[1] != 1 || ids->ne[2] != 1 || ids->ne[3] != 1 ||
+        n_used <= 0 || ids->nb[0] == 0 || ids->nb[1] == 0 || (ids->nb[0] % 4) != 0 ||
+        (ids->nb[1] % 4) != 0 || (n_used % b->ne[1]) != 0) {
+        return false;
+    }
+    if (node->type != GGML_TYPE_F32 || !ggml_is_contiguous(node) || node->ne[0] != N ||
+        node->ne[1] != n_used || node->ne[2] != 1 || node->ne[3] != 1) {
+        return false;
+    }
+    if (ggml_get_src_scale(node, 0) != nullptr || ggml_get_src_scale(node, 1) != nullptr) {
+        return false;
+    }
+    if (n_as > 0xFFFFFFFFll || n_used > 0xFFFFFFFFll || K > 0xFFFFFFFFll || N > 0xFFFFFFFFll) {
+        return false;
+    }
+    moe_slot_quant_arena_spec spec;
+    if (!moe_slot_quant_arena_spec_of(as->type, static_cast<uint32_t>(K), static_cast<uint32_t>(N),
+                                      static_cast<uint32_t>(n_as), &spec)) {
+        return false;
+    }
+    return moe_slot_quant_arena_present(as);
 }
 
 }  // namespace ggml::gaudi

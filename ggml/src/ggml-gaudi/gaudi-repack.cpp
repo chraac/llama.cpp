@@ -583,8 +583,10 @@ bool moe_expert_repack_host(ggml_type type, const void * src_base, size_t expert
 
 #if defined(__GNUC__) || defined(__clang__)
 
+#include "gaudi-backend-knobs.h"
 #include "gaudi-hlthunk-session.h"
 #include "gaudi-hlthunk-shim.h"
+#include "gaudi-moe-slot-quant.h"
 #include "gaudi-prof.h"
 #include "gaudi-scal-operands.h"  // h738: seam-on repack chunks from global_hbm
 
@@ -1838,6 +1840,117 @@ uint64_t gaudi_mxfp4_lut(ggml::gaudi::gaudi_dispatch_state & state, int fd) {
     return mxfp4_lut_ensure(state, fd);
 }
 
+// h1458: eager per-tensor fill of the Q4_0 slot lane's contiguous natural-plane
+// arena. Caller holds ar.mu and has checked the knob/type/geometry. Two
+// allocations hold ALL n_as expert slices (w_q, w_d); every slice is built
+// from the device weight in one pass, so once the arena exists every expert a
+// later token can route to is present and the pass-cache fold may replay the
+// node with new ids. Installs the arena on the tensor's extra and returns
+// expert `expert`'s slice through `out` (natural_hit for the dense
+// host-grouped route still works: out->natural.src is the slice's device VA
+// and its two allocs point at this expert's slices inside the arena).
+static bool moe_slot_arena_ensure_locked(gaudi_arena & ar, int fd, const struct ggml_tensor * as, uint32_t expert,
+                                         const moe_slot_quant_arena_spec & spec, gaudi_tensor_extra * ex,
+                                         gaudi_tensor_extra * out) {
+    moe_slot_quant_arena_state & st = ex->moe_slot_arena;
+    if (st.has) {
+        const bool match = st.entry.src == static_cast<uint64_t>(reinterpret_cast<uintptr_t>(as->data)) &&
+                           st.k == spec.k && st.n == spec.n && st.n_as == spec.n_as &&
+                           st.entry.allocs.size() >= 2 && st.entry.allocs[0].va != 0 &&
+                           st.entry.allocs[1].va != 0;
+        if (match) {
+            const uint64_t slice_va = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(as->data)) +
+                                      static_cast<uint64_t>(expert) * as->nb[2];
+            out->natural     = repack_entry{};
+            out->natural.fd  = fd;
+            out->natural.src = slice_va;
+            repack_alloc sq = st.entry.allocs[0];
+            repack_alloc sd = st.entry.allocs[1];
+            sq.va = sq.va + moe_slot_quant_wq_slice_offset(spec, expert);
+            sd.va = sd.va + moe_slot_quant_wd_slice_offset(spec, expert) * 2ull;
+            out->natural.allocs = { sq, sd };
+            out->has_natural    = true;
+            return true;
+        }
+        entry_clear(ar, st.entry, st.has, fd);
+        st.clear();
+    }
+    ggml::gaudi::hlthunk_session & s = ggml::gaudi::gaudi_session_for_fd(fd);
+    std::vector<uint8_t> host_wq;
+    std::vector<uint8_t> host_wd;
+    std::vector<uint8_t> raw;
+    std::vector<uint8_t> w_q;
+    std::vector<uint8_t> w_d;
+    std::vector<uint8_t> w_m;
+    try {
+        host_wq.assign(static_cast<size_t>(spec.wq_total_bytes), 0);
+        host_wd.assign(static_cast<size_t>(spec.wd_total_bytes), 0);
+        raw.resize(spec.src_bytes);
+    } catch (const std::exception &) {
+        GGML_LOG_WARN("ggml-gaudi: Q4_0 slot arena: host buffer allocation failed (%llu B)\n",
+                      (unsigned long long) (spec.wq_total_bytes + spec.wd_total_bytes));
+        return false;
+    }
+    for (uint32_t e = 0; e < spec.n_as; ++e) {
+        const uint64_t slice_va = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(as->data)) +
+                                  static_cast<uint64_t>(e) * as->nb[2];
+        if (!s.copy_d2h(raw.data(), slice_va, spec.src_bytes)) {
+            GGML_LOG_ERROR("ggml-gaudi: Q4_0 slot arena: reading %s[%u] failed\n",
+                           as->name[0] != '\0' ? as->name : "(unnamed)", e);
+            return false;
+        }
+        uint32_t n_pad = 0;
+        if (!moe_expert_repack_host(as->type, raw.data(), 0, 0, spec.k, spec.n, w_q, w_d, w_m, n_pad) ||
+            n_pad != spec.n_pad || w_q.size() != spec.wq_plane_bytes ||
+            w_d.size() != static_cast<size_t>(spec.wd_plane_elems) * 2u || !w_m.empty()) {
+            GGML_LOG_ERROR("ggml-gaudi: Q4_0 slot arena: host repack failed at expert %u\n", e);
+            return false;
+        }
+        std::memcpy(host_wq.data() + static_cast<size_t>(e) * spec.wq_plane_bytes, w_q.data(),
+                    spec.wq_plane_bytes);
+        std::memcpy(host_wd.data() + static_cast<size_t>(e) * spec.wd_plane_elems * 2u, w_d.data(),
+                    static_cast<size_t>(spec.wd_plane_elems) * 2u);
+    }
+    repack_alloc aq = repack_alloc_device(ar, fd, static_cast<size_t>(spec.wq_total_bytes));
+    repack_alloc ad = repack_alloc_device(ar, fd, static_cast<size_t>(spec.wd_total_bytes));
+    if (aq.va == 0 || ad.va == 0) {
+        GGML_LOG_WARN("ggml-gaudi: Q4_0 slot arena: %.1f MiB allocation failed — arena unavailable\n",
+                      (spec.wq_total_bytes + spec.wd_total_bytes) / 1024.0 / 1024.0);
+        repack_release_allocs(fd, { aq, ad });
+        return false;
+    }
+    if (!s.copy_h2d(aq.va, host_wq.data(), static_cast<size_t>(spec.wq_total_bytes)) ||
+        !s.copy_h2d(ad.va, host_wd.data(), static_cast<size_t>(spec.wd_total_bytes))) {
+        GGML_LOG_ERROR("ggml-gaudi: Q4_0 slot arena: upload failed\n");
+        repack_release_allocs(fd, { aq, ad });
+        return false;
+    }
+    repack_entry re;
+    re.fd   = fd;
+    re.src  = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(as->data));
+    re.allocs.push_back(aq);
+    re.allocs.push_back(ad);
+    st.k    = spec.k;
+    st.n    = spec.n;
+    st.n_as = spec.n_as;
+    entry_set(ar, st.entry, st.has, std::move(re));
+    GGML_LOG_INFO("ggml-gaudi: Q4_0 slot arena %s: %u experts, %.1f + %.1f MiB\n",
+                  as->name[0] != '\0' ? as->name : "(unnamed)", spec.n_as, spec.wq_total_bytes / 1024.0 / 1024.0,
+                  spec.wd_total_bytes / 1024.0 / 1024.0);
+    const uint64_t slice_va = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(as->data)) +
+                              static_cast<uint64_t>(expert) * as->nb[2];
+    out->natural         = repack_entry{};
+    out->natural.fd      = fd;
+    out->natural.src     = slice_va;
+    repack_alloc sq      = aq;
+    repack_alloc sd      = ad;
+    sq.va = aq.va + moe_slot_quant_wq_slice_offset(spec, expert);
+    sd.va = ad.va + moe_slot_quant_wd_slice_offset(spec, expert) * 2ull;
+    out->natural.allocs = { sq, sd };
+    out->has_natural    = true;
+    return true;
+}
+
 // h1408: per-expert natural-plane repack of a 3-D quantized expert weight.
 // Keyed on the whole tensor's extra (one moe_experts entry per expert, stale
 // check = the slice VA as->data + e*nb[2]) and copied into `out` so a
@@ -1867,6 +1980,20 @@ bool gaudi_moe_expert_repack(gaudi_arena & ar, int fd, const struct ggml_tensor 
     if (ex == nullptr) {
         no_repack_slot(as);
         return false;
+    }
+    // h1458: under the strict opt-in slot knob, a slot-eligible Q4_0 expert
+    // tensor gets its full contiguous arena eagerly on the first expert
+    // repack; the dense host-grouped route still executes on the returned
+    // slice until the predicate sees the complete arena.
+    if (as->type == GGML_TYPE_Q4_0 && backend_knobs::instance().moe_slot_quant()) {
+        moe_slot_quant_arena_spec aspec;
+        if (moe_slot_quant_arena_spec_of(as->type, k, n, static_cast<uint32_t>(as->ne[2]), &aspec)) {
+            if (moe_slot_arena_ensure_locked(ar, fd, as, expert, aspec, ex, out)) {
+                return true;
+            }
+            GGML_LOG_WARN("ggml-gaudi: moe expert repack: Q4_0 slot arena failed for %s; falling back to "
+                          "per-expert planes\n", as->name[0] != '\0' ? as->name : "(unnamed)");
+        }
     }
     try {
         if (ex->moe_experts.size() < static_cast<size_t>(as->ne[2])) {
@@ -1951,6 +2078,9 @@ void gaudi_gemv_repack_forget(ggml::gaudi::gaudi_arena & ar, const struct ggml_t
         entry_clear(ar, me.natural, me.has_natural, -1);
     }
     ex->moe_experts.clear();
+    // h1458: the Q4_0 slot arena shares the same lifetime/stale check.
+    entry_clear(ar, ex->moe_slot_arena.entry, ex->moe_slot_arena.has, -1);
+    ex->moe_slot_arena.clear();
 }
 
 // D17: free_buffer releases everything its tensors' extras own (the buffer's
@@ -1967,6 +2097,9 @@ void gaudi_repack_extra_clear(ggml::gaudi::gaudi_arena & ar, ggml::gaudi::gaudi_
         entry_clear(ar, me.natural, me.has_natural, -1);
     }
     ex.moe_experts.clear();
+    // h1458: the Q4_0 slot arena shares the same lifetime/stale check.
+    entry_clear(ar, ex.moe_slot_arena.entry, ex.moe_slot_arena.has, -1);
+    ex.moe_slot_arena.clear();
 }
 
 #else
