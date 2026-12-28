@@ -34,6 +34,7 @@
 #include "gaudi-hlthunk-session.h"  // gaudi_session_for_fd: register the shim
 #include "gaudi-sched-arc.h"        // gaudi_sched_arc_debug_mode_enter/release
 #include "gaudi-ops.h"              // h1266: knob_getenv (the seam knob)
+#include "gaudi-session-knobs.h"    // h1466: GGML_GAUDI_ARC_DEBUG (read once)
 #include "vendor/scal/gaudi2_fw_config.h"  // h1317 Item 15: ARC_FW_* synapse config
 
 #include <cstdio>
@@ -103,7 +104,12 @@ void scal_operands::destroy() {
     // pointers into it, and a device is opened once per process (the probes
     // keep it loaded the same way).
     if (owned_ && fd_ >= 0) {
-        gaudi_sched_arc_debug_mode_release(fd_);
+        // h1466: release only the debug-mode hold this handle actually took
+        // (debug_held_); an open() with GGML_GAUDI_ARC_DEBUG off took none.
+        if (debug_held_) {
+            gaudi_sched_arc_debug_mode_release(fd_);
+            debug_held_ = false;
+        }
         fd_ = -1;
     }
 }
@@ -115,14 +121,21 @@ std::unique_ptr<scal_operands> scal_operands::open(int fd) {
         return nullptr;
     }
 
-    // scal_init requires the device in debug mode (h295's order: debug mode,
-    // then the production FW). Idempotent / refcounted per fd.
-    if (!gaudi_sched_arc_debug_mode_enter(fd)) {
+    // h1466: the debug-mode enter is behind GGML_GAUDI_ARC_DEBUG (strict
+    // opt-in, default OFF; read once in session_knobs). h295 recorded that
+    // scal_init required the device in debug mode (debug mode, then the
+    // production FW); with the knob OFF this enter is skipped and scal_init
+    // still runs — the OFF arm is therefore an experiment, not a proven path.
+    // Idempotent / refcounted per fd. The handle records whether it took the
+    // hold so destroy() releases only a hold it owns.
+    const bool arc_debug = session_knobs::instance().arc_debug();
+    if (arc_debug && !gaudi_sched_arc_debug_mode_enter(fd)) {
         return nullptr;
     }
 
     std::unique_ptr<scal_operands> ops(new scal_operands());
-    ops->fd_ = fd;  // so destroy() releases the debug-mode hold on any failure
+    ops->fd_ = fd;  // so destroy() releases the debug hold this handle took on any failure
+    ops->debug_held_ = arc_debug;
 
     // one dlopen + symbol resolve per scal context (kept on the shim, borrowed
     // by the stream / copy / MME-stream / completion helpers)

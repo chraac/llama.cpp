@@ -152,12 +152,17 @@ scal_stream * scal_stream::find(int fd) {
 }
 
 bool scal_stream::init(std::string * err) {
-    // get_hw_block is debug-mode gated on this driver — enter before mapping
-    if (dbg_ != nullptr && !dbg_->enter(fd_)) {
+    // h1466: get_hw_block is debug-mode gated on this driver, but entering ARC
+    // debug mode is behind GGML_GAUDI_ARC_DEBUG (strict opt-in, default OFF;
+    // read once in session_knobs). With the knob ON this is the shipped
+    // behaviour; with it OFF no SET_MODE is issued and teardown releases only
+    // a hold this stream actually took (debug_held_).
+    const bool want_debug = dbg_ != nullptr && session_knobs::instance().arc_debug();
+    if (want_debug && !dbg_->enter(fd_)) {
         set_err(err, "debug-mode enter failed");
         return false;
     }
-    debug_held_ = dbg_ != nullptr;
+    debug_held_ = want_debug;
 
     dccm_ = map_arc_block(fd_, ARC0_DCCM0_BASE, &dccm_size_);
     if (dccm_ == nullptr) {

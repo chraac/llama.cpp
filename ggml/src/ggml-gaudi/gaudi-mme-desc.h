@@ -377,22 +377,31 @@ class launcher;
 inline bool mme_submit_fp16_abt(launcher & l, const mme::desc_shape & shape, const mme::seam_operands & ops,
                                 uint64_t * wall_us = nullptr, std::string * error = nullptr,
                                 mme::desc_dtype dtype = mme::desc_dtype::fp16, bool skip_sob_wait = false,
-                                bool trace = true);
+                                bool trace = true, bool enter_arc_debug = true);
 inline bool mme_submit_fp16_ab(launcher & l, const mme::desc_shape & shape, const mme::seam_operands & ops,
                                uint64_t * wall_us = nullptr, std::string * error = nullptr,
                                mme::desc_dtype dtype = mme::desc_dtype::fp16, bool skip_sob_wait = false,
-                               bool trace = true);
+                               bool trace = true, bool enter_arc_debug = true);
 
 namespace detail {
 
 // the engine's completion sign: it increments the descriptor's sync object
 // (so0Addr, dword 0x144) once per list. There is no CS on the raw ECB
 // carrier, so this read is the witness (the h495 probes' `rd()` path).
-inline bool mme_sob_read(int fd, uint32_t sob32, uint32_t * out) {
-    hl_debug_args mode{};
-    mode.op     = GAUDI_HL_DEBUG_OP_SET_MODE;
-    mode.enable = 1;
-    hlthunk_debug(fd, &mode);
+inline bool mme_sob_read(int fd, uint32_t sob32, uint32_t * out, bool enter_arc_debug = true) {
+    // h1466: entering ARC debug mode is behind GGML_GAUDI_ARC_DEBUG (strict
+    // opt-in, default OFF). Production callers pass
+    // session_knobs::instance().arc_debug(); the default true keeps the
+    // bring-up probe rungs (whose callers already hold the mode) unchanged.
+    // With it false no SET_MODE is issued (the READBLOCK still runs, and
+    // succeeds only if another holder already has the device in debug mode;
+    // otherwise the caller's existing failure path reports it).
+    if (enter_arc_debug) {
+        hl_debug_args mode{};
+        mode.op     = GAUDI_HL_DEBUG_OP_SET_MODE;
+        mode.enable = 1;
+        hlthunk_debug(fd, &mode);
+    }
     hl_debug_params_read_block rb{};
     // so0Addr is the low 32 bits of an SM object address; dcore0's block is
     // 0x1000007FFC100000, so the full address is that OR the low bits.
@@ -410,7 +419,7 @@ inline bool mme_sob_read(int fd, uint32_t sob32, uint32_t * out) {
 
 inline bool mme_submit_fp16_sense(launcher & l, const mme::desc_shape & shape, const mme::seam_operands & ops,
                                   uint64_t * wall_us, std::string * error, mme::desc_dtype dtype, bool skip_sob_wait,
-                                  bool trace, bool w_transposed) {
+                                  bool trace, bool w_transposed, bool enter_arc_debug) {
     const int fd = l.device_fd();
     auto fail = [&](const char * what) {
         if (error != nullptr) {
@@ -484,7 +493,7 @@ inline bool mme_submit_fp16_sense(launcher & l, const mme::desc_shape & shape, c
     // reads and the same 2 s poll, in the same order.
     uint32_t sob_before = 0;
     if (!skip_sob_wait) {
-        if (!detail::mme_sob_read(fd, ops.sob32, &sob_before)) {
+        if (!detail::mme_sob_read(fd, ops.sob32, &sob_before, enter_arc_debug)) {
             return fail("SOB read before dispatch failed");
         }
     }
@@ -537,7 +546,7 @@ inline bool mme_submit_fp16_sense(launcher & l, const mme::desc_shape & shape, c
     const auto deadline = t0 + std::chrono::seconds(2);
     uint32_t   sob_now  = sob_before;
     while (sob_now == sob_before && std::chrono::steady_clock::now() < deadline) {
-        if (!detail::mme_sob_read(fd, ops.sob32, &sob_now)) {
+        if (!detail::mme_sob_read(fd, ops.sob32, &sob_now, enter_arc_debug)) {
             return fail("SOB read during the wait failed");
         }
     }
@@ -572,16 +581,16 @@ inline bool mme_submit_fp16_sense(launcher & l, const mme::desc_shape & shape, c
 
 inline bool mme_submit_fp16_abt(launcher & l, const mme::desc_shape & shape, const mme::seam_operands & ops,
                                 uint64_t * wall_us, std::string * error, mme::desc_dtype dtype, bool skip_sob_wait,
-                                bool trace) {
+                                bool trace, bool enter_arc_debug) {
     return mme_submit_fp16_sense(l, shape, ops, wall_us, error, dtype, skip_sob_wait, trace,
-                                 /*w_transposed=*/true);
+                                 /*w_transposed=*/true, enter_arc_debug);
 }
 
 inline bool mme_submit_fp16_ab(launcher & l, const mme::desc_shape & shape, const mme::seam_operands & ops,
                                uint64_t * wall_us, std::string * error, mme::desc_dtype dtype, bool skip_sob_wait,
-                               bool trace) {
+                               bool trace, bool enter_arc_debug) {
     return mme_submit_fp16_sense(l, shape, ops, wall_us, error, dtype, skip_sob_wait, trace,
-                                 /*w_transposed=*/false);
+                                 /*w_transposed=*/false, enter_arc_debug);
 }
 
 // h1337 Item 1 — the pass-program transport. The claim's MME dispatch can ride

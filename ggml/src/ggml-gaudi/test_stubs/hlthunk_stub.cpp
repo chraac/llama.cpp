@@ -1034,8 +1034,13 @@ int hlthunk_get_hw_block(int fd, uint64_t block_address, uint32_t * block_size, 
     if (block_size == nullptr || handle == nullptr) {
         return -1;
     }
-    // the hw-block ioctl is debug-mode gated on the real driver; same gate here
-    if (!hlthunk_stub_debug_mode_get()) {
+    // h1466: the real driver maps the ARC0 DCCM0 / ACP blocks without debug
+    // mode (card evidence: scal_stream acquire succeeds with
+    // GGML_GAUDI_ARC_DEBUG off, so the hw-block ioctl is not gated for these
+    // two blocks). Keep the debug-mode gate for the other modelled blocks
+    // (the card does not cover them).
+    const bool arc0_stream_block = block_address == gsc::ARC0_DCCM0_BASE || block_address == gsc::ARC0_ACP_ENG_BASE;
+    if (!hlthunk_stub_debug_mode_get() && !arc0_stream_block) {
         return -1;
     }
 

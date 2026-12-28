@@ -3970,8 +3970,10 @@ static bool mme_mul_mat_claim(ggml::gaudi::launcher & l,
         }
         const bool submitted =
             q4_copy_ab
-                ? mme_submit_fp16_ab(l, shape, ops, &wall, &err, dt, /*skip_sob_wait=*/cg_on, trace)
-                : mme_submit_fp16_abt(l, shape, ops, &wall, &err, dt, /*skip_sob_wait=*/cg_on, trace);
+                ? mme_submit_fp16_ab(l, shape, ops, &wall, &err, dt, /*skip_sob_wait=*/cg_on, trace,
+                                     session_knobs::instance().arc_debug())
+                : mme_submit_fp16_abt(l, shape, ops, &wall, &err, dt, /*skip_sob_wait=*/cg_on, trace,
+                                      session_knobs::instance().arc_debug());
         if (!submitted) {
             GGML_LOG_ERROR("ggml-gaudi: mme-mulmat seam: submit: %s\n", err.empty() ? "(no reason)" : err.c_str());
             return false;
@@ -5066,7 +5068,7 @@ static bool fp8_mul_mat_core(ggml::gaudi::launcher & l, const fp8_claim_operands
             uint64_t               wall = 0;
             std::string            err;
             if (!mme_submit_fp16_abt(l, shape, ops, &wall, &err, mme::desc_dtype::fp8_143_c_bf16,
-                                     /*skip_sob_wait=*/false, trace)) {
+                                     /*skip_sob_wait=*/false, trace, session_knobs::instance().arc_debug())) {
                 GGML_LOG_ERROR("ggml-gaudi: mme-mulmat seam: fp8 claim: submit: %s\n",
                                err.empty() ? "(no reason)" : err.c_str());
                 return false;
@@ -6974,7 +6976,7 @@ static bool moe_bf16_mme_chunk(ggml::gaudi::launcher &              l,
             uint64_t                wall  = 0;
             std::string             err;
             if (!mme_submit_fp16_abt(l, shape, ops, &wall, &err, mme::desc_dtype::bf16_c_bf16,
-                                     /*skip_sob_wait=*/false, trace)) {
+                                     /*skip_sob_wait=*/false, trace, session_knobs::instance().arc_debug())) {
                 GGML_LOG_ERROR("ggml-gaudi: moe-id: bf16 mme chunk: submit: %s\n",
                                err.empty() ? "(no reason)" : err.c_str());
                 return false;

@@ -24,6 +24,7 @@
 
 #include "gaudi-scal-tpc-pass.h"
 #include "gaudi-scal-pass-knobs.h"  // h1327: the scal-pass knobs, read once per process
+#include "gaudi-session-knobs.h"    // h1466: GGML_GAUDI_ARC_DEBUG (read once)
 
 #include "gaudi-ecb-list.h"
 #include "gaudi-hlthunk-session.h"  // h1317: the per-fd scal shim + copy transport
@@ -2413,7 +2414,7 @@ bool scal_tpc_pass_submit(hlthunk_session & sess, const scal_pass_chunk * chunks
     // rule). expected_delta == 0 means "submit, do not wait".
     uint32_t seed = 0;
     if (o.expected_delta != 0) {
-        if (!detail::mme_sob_read(fd, o.sob_addr, &seed)) {
+        if (!detail::mme_sob_read(fd, o.sob_addr, &seed, session_knobs::instance().arc_debug())) {
             return refusef(err, "cannot read sync object 0x%08x before the submit", o.sob_addr);
         }
     }
@@ -2654,7 +2655,7 @@ bool scal_tpc_pass_submit(hlthunk_session & sess, const scal_pass_chunk * chunks
                            "not arrive",
                            o.sob_addr, (uint32_t) (now - seed), o.expected_delta, o.timeout_us);
         }
-        if (!detail::mme_sob_read(fd, o.sob_addr, &now)) {
+        if (!detail::mme_sob_read(fd, o.sob_addr, &now, session_knobs::instance().arc_debug())) {
             return refusef(err, "cannot read sync object 0x%08x during the wait", o.sob_addr);
         }
         if ((uint32_t) (now - seed) < o.expected_delta) {

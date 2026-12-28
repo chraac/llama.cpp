@@ -3025,10 +3025,12 @@ class hlthunk_launcher final : public launcher {
             return;
         }
         uint32_t   v401 = 0, v400 = 0;
-        const bool r401 =
-            detail::mme_sob_read(session_->fd(), (uint32_t) (smsync::sob_addr(0, 0x401) & 0xFFFFFFFFull), &v401);
-        const bool r400 =
-            detail::mme_sob_read(session_->fd(), (uint32_t) (smsync::sob_addr(0, 0x400) & 0xFFFFFFFFull), &v400);
+        const bool r401 = detail::mme_sob_read(session_->fd(),
+                                               (uint32_t) (smsync::sob_addr(0, 0x401) & 0xFFFFFFFFull), &v401,
+                                               session_knobs::instance().arc_debug());
+        const bool r400 = detail::mme_sob_read(session_->fd(),
+                                               (uint32_t) (smsync::sob_addr(0, 0x400) & 0xFFFFFFFFull), &v400,
+                                               session_knobs::instance().arc_debug());
         fprintf(stderr, "[mme-diag] %s pass=%llu cast401=%s%u mme400=%s%u\n", when,
                 (unsigned long long) batch_inflight_pass_, r401 ? "" : "?", r401 ? v401 : 0u, r400 ? "" : "?",
                 r400 ? v400 : 0u);
@@ -6879,10 +6881,18 @@ class hlthunk_launcher final : public launcher {
     // (sm_objs::mon_arm_word: sid:8@0 | mask:8@8 | sop:1@16 | sod:15@17), the
     // producers' SOBs and the consumer queues' fence registers.
     bool order_dbg_read(uint64_t addr, uint32_t * out) {
-        hl_debug_args mode{};
-        mode.op     = GAUDI_HL_DEBUG_OP_SET_MODE;
-        mode.enable = 1;
-        hlthunk_debug(session_->fd(), &mode);
+        // h1466: entering ARC debug mode is behind GGML_GAUDI_ARC_DEBUG
+        // (strict opt-in, default OFF). With it OFF the read is attempted only
+        // when another holder already has the device in debug mode; no
+        // SET_MODE is ever issued here unless the knob is ON.
+        if (session_knobs::instance().arc_debug()) {
+            hl_debug_args mode{};
+            mode.op     = GAUDI_HL_DEBUG_OP_SET_MODE;
+            mode.enable = 1;
+            hlthunk_debug(session_->fd(), &mode);
+        } else if (session_ == nullptr || !session_->debug().active()) {
+            return false;
+        }
         hl_debug_params_read_block rb{};
         rb.cfg_address  = addr;
         rb.user_address = (uint64_t) (uintptr_t) out;
@@ -7506,9 +7516,11 @@ class hlthunk_launcher final : public launcher {
             if ((mme_diag_ & 16u) != 0u) {
                 uint32_t   v401 = 0xFFFFFFFFu, v400 = 0xFFFFFFFFu;
                 const bool r401 = detail::mme_sob_read(session_->fd(),
-                                                       (uint32_t) (smsync::sob_addr(0, 0x401) & 0xFFFFFFFFull), &v401);
+                                                       (uint32_t) (smsync::sob_addr(0, 0x401) & 0xFFFFFFFFull), &v401,
+                                                       session_knobs::instance().arc_debug());
                 const bool r400 = detail::mme_sob_read(session_->fd(),
-                                                       (uint32_t) (smsync::sob_addr(0, 0x400) & 0xFFFFFFFFull), &v400);
+                                                       (uint32_t) (smsync::sob_addr(0, 0x400) & 0xFFFFFFFFull), &v400,
+                                                       session_knobs::instance().arc_debug());
                 fprintf(stderr, "[mme-diag] pre-submit pass=%llu cast401=%s%u mme400=%s%u\n",
                         (unsigned long long) batch_passes_, r401 ? "" : "?", r401 ? v401 : 0u, r400 ? "" : "?",
                         r400 ? v400 : 0u);

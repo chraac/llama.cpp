@@ -30,6 +30,14 @@
 
 namespace ggml::gaudi {
 
+// h1466: GGML_GAUDI_ARC_DEBUG, the ARC debug-mode opt-in (SET_MODE enable=1
+// for scal_init and the sched-arc transport). Strict opt-in: unset, empty and
+// exactly "0" are OFF; any other non-empty value is ON. Pure parse so the host
+// test can pin every arm; the table reads it once in its constructor.
+inline bool arc_debug_knob_on(const char * v) {
+    return v != nullptr && v[0] != '\0' && std::strcmp(v, "0") != 0;
+}
+
 class session_knobs {
   public:
     static session_knobs & instance() {
@@ -116,6 +124,13 @@ class session_knobs {
     // "0".
     bool scal_copy() const { return scal_copy_; }
     bool mme_stream_submit() const { return mme_stream_submit_; }
+
+    // GGML_GAUDI_ARC_DEBUG: ARC debug mode (SET_MODE enable=1) for scal_init
+    // (scal_operands::open), the scal stream's ARC block mapping and the
+    // sched-arc transport. STRICT OPT-IN, default OFF: unset, empty and
+    // exactly "0" are OFF; any other non-empty value is ON. Read once here;
+    // no pass or launch path reads the environment.
+    bool arc_debug() const { return arc_debug_; }
 
     // ---- gaudi-launch-hlthunk.cpp -----------------------------------------
 
@@ -241,6 +256,7 @@ class session_knobs {
         // other value is ON.
         scal_copy_         = scal_knob_follows_pass("GGML_GAUDI_SCAL_COPY");
         mme_stream_submit_ = set_not_zero("GGML_GAUDI_MME_STREAM_SUBMIT");
+        arc_debug_         = arc_debug_knob_on(str("GGML_GAUDI_ARC_DEBUG"));
 
         lpre_split_ = str("GGML_GAUDI_LPRE_SPLIT");
 
@@ -318,6 +334,7 @@ class session_knobs {
     bool     mme_transport_sched_   = false;
     bool     scal_copy_             = false;
     bool     mme_stream_submit_     = false;
+    bool     arc_debug_             = false;
 
     const char * lpre_split_        = nullptr;
     bool     require_luts_          = false;

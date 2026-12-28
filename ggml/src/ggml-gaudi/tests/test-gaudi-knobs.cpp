@@ -3107,3 +3107,87 @@ TEST(knobs, h1458_moe_slot_quant_q8_knob_default_on_and_wiring) {
     // Q4_0's arena log line text stays byte-identical for the existing scripts.
     EXPECT_NE(repack_code.find("ggml-gaudi: %s slot arena %s: %u experts, %.1f + %.1f MiB"), std::string::npos);
 }
+
+// h1466: GGML_GAUDI_ARC_DEBUG — the ARC debug-mode opt-in (strict opt-in,
+// default OFF: unset / empty / exactly "0" are OFF; any other non-empty value
+// is ON). Pins the pure parse, the session_knobs table read and the gated
+// shipped enter points; the release paths keep their held-only flags.
+TEST(knobs, h1466_arc_debug_knob_parse_and_table) {
+    using ggml::gaudi::arc_debug_knob_on;
+    using ggml::gaudi::session_knobs;
+    const char *      name  = "GGML_GAUDI_ARC_DEBUG";
+    const char *      orig  = std::getenv(name);
+    const std::string saved = orig != nullptr ? orig : "";
+
+    EXPECT_FALSE(arc_debug_knob_on(nullptr));
+    EXPECT_FALSE(arc_debug_knob_on(""));
+    EXPECT_FALSE(arc_debug_knob_on("0"));
+    EXPECT_TRUE(arc_debug_knob_on("1"));
+    EXPECT_TRUE(arc_debug_knob_on("yes"));
+    EXPECT_TRUE(arc_debug_knob_on("00"));
+    EXPECT_TRUE(arc_debug_knob_on("on"));
+
+    env_writer::unsetenv(name);
+    EXPECT_FALSE(session_knobs::instance().arc_debug()) << "unset defaults OFF";
+    env_writer::setenv(name, "", 1);
+    EXPECT_FALSE(session_knobs::instance().arc_debug()) << "empty is OFF";
+    env_writer::setenv(name, "0", 1);
+    EXPECT_FALSE(session_knobs::instance().arc_debug()) << "\"0\" is OFF";
+    for (const char * v : { "1", "on", "yes", "00", "0x0" }) {
+        env_writer::setenv(name, v, 1);
+        EXPECT_TRUE(session_knobs::instance().arc_debug()) << "\"" << v << "\"";
+    }
+    env_writer::unsetenv(name);
+    EXPECT_FALSE(session_knobs::instance().arc_debug()) << "restored unset is OFF";
+    if (orig != nullptr) {
+        env_writer::setenv(name, saved.c_str(), 1);
+    }
+
+    const std::string sk = read_file(std::string(GAUDI_SOURCE_DIR) + "/gaudi-session-knobs.h");
+    ASSERT_FALSE(sk.empty());
+    const std::string sk_code = strip_cc_comments(sk);
+    EXPECT_NE(sk_code.find("arc_debug_knob_on(str(\"GGML_GAUDI_ARC_DEBUG\"))"), std::string::npos)
+        << "the knob is read once in session_knobs";
+    EXPECT_NE(sk_code.find("bool arc_debug() const"), std::string::npos) << "the knob getter exists";
+    EXPECT_EQ(sk_code.find("knob_getenv(\"GGML_GAUDI_ARC_DEBUG\")"), std::string::npos)
+        << "only the table's str() helper reads the knob";
+
+    for (const char * file : { "gaudi-scal-operands.cpp", "gaudi-scal-stream.cpp", "gaudi-sched-arc.cpp",
+                               "gaudi-hlthunk-session.cpp", "gaudi-launch-hlthunk.cpp", "gaudi-ops.cpp",
+                               "gaudi-scal-tpc-pass.cpp" }) {
+        const std::string text = read_file(std::string(GAUDI_SOURCE_DIR) + "/" + file);
+        ASSERT_FALSE(text.empty()) << file;
+        const std::string code = strip_cc_comments(text);
+        EXPECT_NE(code.find("arc_debug()"), std::string::npos)
+            << file << " must gate its ARC debug-mode enter on session_knobs::arc_debug()";
+        EXPECT_EQ(code.find("knob_getenv(\"GGML_GAUDI_ARC_DEBUG\")"), std::string::npos)
+            << file << " must not read the knob directly";
+    }
+    // mme-desc.h has no knob dependency (it is also linked into the card-free
+    // descriptor tests): its SOB read takes the flag from the production callers.
+    const std::string mme = read_file(std::string(GAUDI_SOURCE_DIR) + "/gaudi-mme-desc.h");
+    ASSERT_FALSE(mme.empty());
+    const std::string mme_code = strip_cc_comments(mme);
+    EXPECT_NE(mme_code.find("enter_arc_debug"), std::string::npos)
+        << "mme_sob_read must take the ARC debug-mode enter flag";
+    EXPECT_EQ(mme_code.find("GGML_GAUDI_ARC_DEBUG"), std::string::npos)
+        << "mme-desc.h must stay knob-table free";
+
+    // A handle releases only a hold it took.
+    const std::string operands =
+        read_file(std::string(GAUDI_SOURCE_DIR) + "/gaudi-scal-operands.cpp");
+    ASSERT_FALSE(operands.empty());
+    const std::string operands_code = strip_cc_comments(operands);
+    EXPECT_NE(operands_code.find("debug_held_"), std::string::npos)
+        << "scal_operands destroys only a debug hold open() took";
+    const std::string stream = read_file(std::string(GAUDI_SOURCE_DIR) + "/gaudi-scal-stream.cpp");
+    ASSERT_FALSE(stream.empty());
+    const std::string stream_code = strip_cc_comments(stream);
+    EXPECT_NE(stream_code.find("debug_held_"), std::string::npos)
+        << "scal_stream tears down only a debug hold init() took";
+    const std::string sched = read_file(std::string(GAUDI_SOURCE_DIR) + "/gaudi-sched-arc.cpp");
+    ASSERT_FALSE(sched.empty());
+    const std::string sched_code = strip_cc_comments(sched);
+    EXPECT_NE(sched_code.find("GGML_GAUDI_ARC_DEBUG is off"), std::string::npos)
+        << "sched-arc dispatch refuses by name when the knob is off";
+}

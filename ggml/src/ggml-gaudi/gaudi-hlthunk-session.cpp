@@ -520,7 +520,13 @@ void hlthunk_session::log_pdma_qman_witness(const char * tag) {
     if (!qman_restore_enabled() || !ok() || gaudi_hlthunk_is_stub()) {
         return;
     }
-    if (!qman_debug_mode_set_) {
+    // h1466: the witness reads need ARC debug mode; never enter it unless
+    // GGML_GAUDI_ARC_DEBUG is on (strict opt-in, default OFF). With the knob
+    // OFF this is a no-op unless another holder already entered debug mode.
+    if (!session_knobs::instance().arc_debug() && !debug_.active()) {
+        return;
+    }
+    if (!qman_debug_mode_set_ && session_knobs::instance().arc_debug()) {
         hl_debug_args mode{};
         mode.op     = GAUDI_HL_DEBUG_OP_SET_MODE;
         mode.enable = 1;
@@ -1504,9 +1510,10 @@ bool hlthunk_session::copy_d2h_direct(void * dst, uint64_t src_va, size_t size) 
 // registry, so it is destroyed FIRST and every session (and its scal ring /
 // scal copy buffers) dies while scal and the fd are still alive.
 //
-// The one exception is GGML_GAUDI_SCAL_OPERANDS: scal_operands::open() enters
-// debug mode and binds the operands shim through gaudi_session_for_fd() from
-// the device CONSTRUCTOR (gaudi-scal-operands.cpp:105,156), i.e. while the
+// The one exception is GGML_GAUDI_SCAL_OPERANDS: scal_operands::open() binds
+// the operands shim through gaudi_session_for_fd() from the device CONSTRUCTOR
+// (h1466: it enters debug mode only when GGML_GAUDI_ARC_DEBUG is on, default
+// OFF) (gaudi-scal-operands.cpp:105,156), i.e. while the
 // device registry is still being constructed. This cache then COMPLETES first
 // and the device registry completes last, so the registry (and its
 // ~ggml_backend_gaudi_device_impl, which runs scal_destroy and hlthunk_close)

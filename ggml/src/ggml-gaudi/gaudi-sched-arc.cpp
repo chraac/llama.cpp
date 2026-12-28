@@ -25,6 +25,7 @@
 #include "gaudi-sched-arc.h"
 
 #include "gaudi-hlthunk-session.h"  // h612: the per-fd session owns the debug state
+#include "gaudi-session-knobs.h"    // h1466: GGML_GAUDI_ARC_DEBUG (read once)
 
 #include "ggml-impl.h"
 
@@ -103,6 +104,16 @@ bool gaudi_sched_arc_debug_mode_active(int fd) {
 }
 
 bool gaudi_sched_arc_dispatch_ecb(int fd, uint64_t cb_dev_va, uint32_t cb_size, uint32_t qid) {
+    // h1466: the sched-arc envelope needs ARC debug mode (SET_MODE enable=1,
+    // then SCHED_SUBMIT_BUF); that mode is strict opt-in behind
+    // GGML_GAUDI_ARC_DEBUG (default OFF). Refuse before any debug ioctl rather
+    // than entering debug mode itself.
+    if (!session_knobs::instance().arc_debug()) {
+        GGML_LOG_ERROR("ggml-gaudi: sched-arc: dispatch refused: GGML_GAUDI_ARC_DEBUG is off "
+                       "(ARC debug mode disabled; set GGML_GAUDI_ARC_DEBUG=1 to enable the "
+                       "sched-arc transport)\n");
+        return false;
+    }
     const uint32_t cpu   = gaudi2_queue_to_arc_cpu(qid);
     const uint32_t group = gaudi2_arc_cpu_to_eng_group(cpu);
     if (cpu == GAUDI2_ARC_CPU_INVALID || group == ENG_GROUP_INVALID) {

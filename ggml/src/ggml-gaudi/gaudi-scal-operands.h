@@ -131,6 +131,7 @@ class scal_operands {
 
     int    fd_   = -1;
     bool   owned_ = true;    // false when adopt() borrowed the handle (no destroy)
+    bool   debug_held_ = false;  // h1466: open() took the ARC debug-mode hold
     std::unique_ptr<scal_iface> iface_;  // libscal.so dlopen + symbols, once
     void * scal_        = nullptr;  // scal_handle_t
     void * pool_        = nullptr;  // scal_pool_handle_t (global_hbm)

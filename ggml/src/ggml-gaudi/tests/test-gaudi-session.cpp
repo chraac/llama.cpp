@@ -157,6 +157,7 @@ struct env_guard {
 
 TEST_F(SessionTest, UserCbSubmitAndCopyRoundTrip) {
     env_guard       env("GAUDI_SUBMIT", "sched");
+    env_guard       arc("GGML_GAUDI_ARC_DEBUG", "1");  // h1466: sched-arc needs the opt-in
     hlthunk_session s;
     ASSERT_TRUE(s.attach(SessionTest::fd));
 
@@ -196,6 +197,7 @@ TEST_F(SessionTest, UserCbSubmitAndCopyRoundTrip) {
 
 TEST_F(SessionTest, AllocCbSubmitsJournaledPayload) {
     env_guard       env("GAUDI_SUBMIT", "sched");
+    env_guard       arc("GGML_GAUDI_ARC_DEBUG", "1");  // h1466: sched-arc needs the opt-in
     hlthunk_session s;
     ASSERT_TRUE(s.attach(SessionTest::fd));
 
@@ -321,6 +323,7 @@ TEST_F(SessionTest, SubmitAtGroupRefusesNonLegacyTransports) {
 
 TEST_F(SessionTest, SchedArcEntersDebugMode) {
     env_guard       env("GAUDI_SUBMIT", "sched");
+    env_guard       arc("GGML_GAUDI_ARC_DEBUG", "1");  // h1466: the knob gates the enter
     hlthunk_session s;
     ASSERT_TRUE(s.attach(SessionTest::fd));
 
@@ -340,6 +343,31 @@ TEST_F(SessionTest, SchedArcEntersDebugMode) {
     ASSERT_NE(seq, 0u);
     EXPECT_EQ(debug_mode(), 1u);
     ASSERT_TRUE(s.wait(seq, hlthunk_session::default_timeout_us));
+    s.free_cb(cb);
+}
+
+// h1466: with GGML_GAUDI_ARC_DEBUG off (the default) the sched-arc transport
+// refuses by name before any debug ioctl: no SET_MODE, nothing journaled.
+TEST_F(SessionTest, SchedArcRefusesWhenArcDebugOff) {
+    env_guard       env("GAUDI_SUBMIT", "sched");
+    env_guard       arc("GGML_GAUDI_ARC_DEBUG", "0");
+    hlthunk_session s;
+    ASSERT_TRUE(s.attach(SessionTest::fd));
+
+    // start from a known debug-off state (the stub models the SET_MODE gate)
+    hl_debug_args off{};
+    off.op     = GAUDI_HL_DEBUG_OP_SET_MODE;
+    off.enable = 0;
+    ASSERT_EQ(hlthunk_debug(SessionTest::fd, &off), 0);
+
+    cb::builder b;
+    b.nop();
+    hlthunk_session::cb_buffer cb;
+    ASSERT_TRUE(s.alloc_cb(cb, b.bytes().size()));
+    memcpy(cb.host, b.bytes().data(), b.bytes().size());
+    const uint64_t seq = s.submit(cb, (uint32_t) b.bytes().size(), s.launch_qid());
+    EXPECT_EQ(seq, 0u) << "sched-arc must refuse when GGML_GAUDI_ARC_DEBUG is off";
+    EXPECT_EQ(journal.count(), 0u) << "nothing may reach the device on refusal";
     s.free_cb(cb);
 }
 
