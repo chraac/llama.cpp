@@ -282,7 +282,8 @@ if (GGML_GAUDI_TESTS)
         # routed sources for raw GGML_GAUDI_* getenv sites; a planted raw
         # getter must be flagged (the census bites). Card-free.
         add_executable(test-gaudi-knobs tests/test-gaudi-knobs.cpp
-            tests/test-gaudi-kxn-strip.cpp tests/test-gaudi-fp8.cpp tests/test-gaudi-moe-id.cpp)
+            tests/test-gaudi-kxn-strip.cpp tests/test-gaudi-fp8.cpp tests/test-gaudi-moe-id.cpp
+            tests/test-gaudi-q8-xp-knobs.cpp)
         target_include_directories(test-gaudi-knobs PRIVATE
             ${CMAKE_CURRENT_SOURCE_DIR}
             ${CMAKE_CURRENT_SOURCE_DIR}/..
@@ -564,6 +565,19 @@ if (GGML_GAUDI_TESTS)
         target_link_libraries(test-gaudi-moe-f8-slot-twin-kc PRIVATE GTest::gtest_main)
         add_test(NAME test-gaudi-moe-f8-slot-twin-kc COMMAND test-gaudi-moe-f8-slot-twin-kc)
 
+        # h1462: host twin for the Q8_0 packed-activation-plane pair
+        # (GGML_GAUDI_Q8_XP): the pack producer + xp GEMV against the shipped
+        # quantizer + `_c` GEMV, compiling all four real kernel sources under
+        # the h1441 scalar shim, bitwise at two accepted shapes and one shape
+        # the dispatch predicate refuses. Host-only.
+        add_executable(test-gaudi-q8-xp-twin tests/test-gaudi-q8-xp-twin.cpp)
+        target_include_directories(test-gaudi-q8-xp-twin PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}/tests
+            ${CMAKE_CURRENT_SOURCE_DIR})
+        target_compile_options(test-gaudi-q8-xp-twin PRIVATE -ffp-contract=off)
+        target_link_libraries(test-gaudi-q8-xp-twin PRIVATE GTest::gtest_main)
+        add_test(NAME test-gaudi-q8-xp-twin COMMAND test-gaudi-q8-xp-twin)
+
         # h1458 Q4_0 device-routed MoE slot body: host twin compiling the new
         # slot kernel AND the shipped dense Q4_0 zp body under the h1441 scalar
         # shim, comparing them bit for bit at both MoE shapes with adjacent,
@@ -622,6 +636,21 @@ if (GGML_GAUDI_TESTS)
             ${CMAKE_CURRENT_SOURCE_DIR}/..)
         target_link_libraries(test-gaudi-moe-q8-slot-card PRIVATE ggml ${CMAKE_DL_LIBS})
         target_link_options(test-gaudi-moe-q8-slot-card PRIVATE "LINKER:--no-as-needed")
+
+        # h1462 Item 2: model-free card cell for the Q8_0 packed-activation-
+        # plane pair (GGML_GAUDI_Q8_XP): shipped quantize_q8_1 + lanes_c
+        # against pack_xp + lanes_xp on the production descriptors at the 1B
+        # and 27B covered shapes (and the 2048x8192 cross-check), bitwise
+        # outputs + x_q/x_d bytes, median chain wall per chain and the
+        # falsifier inputs; names the loaded kernels and skips cleanly with
+        # no device.
+        add_executable(test-gaudi-q8-xp-card tests/test-gaudi-q8-xp-card.cpp)
+        target_include_directories(test-gaudi-q8-xp-card PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}/tests
+            ${CMAKE_CURRENT_SOURCE_DIR}
+            ${CMAKE_CURRENT_SOURCE_DIR}/..)
+        target_link_libraries(test-gaudi-q8-xp-card PRIVATE ggml ${CMAKE_DL_LIBS})
+        target_link_options(test-gaudi-q8-xp-card PRIVATE "LINKER:--no-as-needed")
 
         # h1450 route C: host twin for the per-column dynamic FP8 scale pair
         # (kernels/fp8_amax_cols_f32_gaudi2.c and fp8_quant_dyn_cols_f32_gaudi2.c),

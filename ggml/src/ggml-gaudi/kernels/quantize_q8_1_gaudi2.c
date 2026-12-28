@@ -64,7 +64,11 @@
 // descriptor pad value 0 (K20, so amax 0 and q 0 for the phantom blocks) and
 // the stores are cut to the real extent.
 
+#if defined(GAUDI_H1441_HOST_TWIN)
+#include "../tests/h1441-host-twin-shim.h"
+#else
 #include "sync_gaudi2.h"
+#endif
 
 #define K35_BLOCKS_PER_ITEM 8
 

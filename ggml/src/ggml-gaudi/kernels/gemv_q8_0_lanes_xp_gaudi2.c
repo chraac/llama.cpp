@@ -65,7 +65,11 @@
 // dep_idx, word) with x_pack inserted after x_d. x_q and x_d are retained in
 // the signature but are NOT read by this body.
 
+#if defined(GAUDI_H1441_HOST_TWIN)
+#include "../tests/h1441-host-twin-shim.h"
+#else
 #include "sync_gaudi2.h"
+#endif
 
 void main(tensor x_q, tensor x_d, tensor x_pack, tensor w_q, tensor w_d, tensor output, tensor mailbox, tensor dep_idx, tensor word)
 {

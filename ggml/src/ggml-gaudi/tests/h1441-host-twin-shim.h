@@ -823,13 +823,27 @@ struct half128;
 struct char256 {
     int8_t v[256];
     char256() { std::memset(v, 0, sizeof(v)); }
+    // scalar broadcast (the TPC scalar-to-vector form `(char256) K`)
+    char256(int s) { std::memset(v, (int8_t) (s & 0xFF), sizeof(v)); }
     explicit char256(const uchar256 & u);
+    // h1462: vector bitcasts used by the Q8_0 packed-plane pair: a `char256`
+    // and a `float64` are both 256 bytes; the TPC C cast is a reinterpretation
+    // of the register bits.
+    char256(const float64 & f) { std::memcpy(v, &f, sizeof(v)); }
+    operator float64() const {
+        float64 r;
+        std::memcpy(&r, v, sizeof(r));
+        return r;
+    }
 };
 struct uchar256 {
     uint8_t v[256];
     uchar256() { std::memset(v, 0, sizeof(v)); }
-    explicit uchar256(int s) { std::memset(v, (unsigned char) s, sizeof(v)); }
+    // h1462: implicit scalar broadcast for the uncast arguments the Q8_0 pack
+    // producer writes (`v_u8_and_b(lane8, 0x38)`).
+    uchar256(int s) { std::memset(v, (unsigned char) s, sizeof(v)); }
     explicit uchar256(const char256 & c) { std::memcpy(v, c.v, sizeof(v)); }
+    uchar256(const float64 & f) { std::memcpy(v, &f, sizeof(v)); }
     operator char256() const;
 };
 inline char256::char256(const uchar256 & u) { std::memcpy(v, u.v, sizeof(v)); }
@@ -1048,4 +1062,232 @@ static inline float128 v_f32_mac_x2_b(float128 a, float64 b1, float64 b2, float1
         r.v2.v[l] = std::fmaf(a.v2.v[l], b2.v[l], c.v2.v[l]);
     }
     return r;
+}
+
+// ---------------------------------------------------------------------------
+// h1462: the Q8_0 packed-plane pair intrinsics — the shipped quantizer and
+// pack producer (kernels/quantize_q8_1_gaudi2.c and tests/
+// quantize_q8_1_packprobe_gaudi2.c -DPACK=1 -DXD_IN_PLANE=1) and the shipped
+// `_c` / new `_xp` Q8_0 GEMV bodies. The models follow the pinned TPC rules:
+//   * read_lane_id_4b_b: f32 lane l = l (0..63); read_lane_id_1b_b: byte
+//     lane l = l (0..255).
+//   * v_f32_shuffle_b: the direction byte is read at byte offset 4*l and the
+//     source lane is (l & ~15) | (bit5(dir) ? 8 : 0) | (dir & 7) inside the
+//     destination lane's own 16-lane group (shuf_probe_test.cpp:52-57).
+//   * v_i8_shuffle_b: source = 64*(l>>6) + (dir & 0x7f), group-relative
+//     (s4_probe_test.cpp; card s4_probe in gaudi-bringup.cpp).
+//   * v_i8_mov_dual_group_all_b: each of the four 64-B groups copies source
+//     group sdg[g] (mask 0xffffffff writes every 8-byte chunk).
+//   * convert_float256_to_char256(SW_LINEAR|SW_RHNE): linear lane order,
+//     round-half-to-even, saturating int8.
+// ---------------------------------------------------------------------------
+#ifndef MkWrA
+#    define MkWrA(w0, w1, w2, w3) (((w0) << 16) | ((w1) << 18) | ((w2) << 20) | ((w3) << 22))
+#endif
+
+static inline uint64 read_lane_id_4b_b() {
+    uint64 r;
+    for (int l = 0; l < 64; l++) {
+        r.v[l] = (uint32_t) l;
+    }
+    return r;
+}
+
+static inline uchar256 read_lane_id_1b_b() {
+    uchar256 r;
+    for (int l = 0; l < 256; l++) {
+        r.v[l] = (uint8_t) l;
+    }
+    return r;
+}
+
+static inline uchar256 v_u8_and_b(uchar256 a, uchar256 b) {
+    uchar256 r;
+    for (int l = 0; l < 256; l++) {
+        r.v[l] = (uint8_t) (a.v[l] & b.v[l]);
+    }
+    return r;
+}
+static inline uchar256 v_u8_or_b(uchar256 a, uchar256 b) {
+    uchar256 r;
+    for (int l = 0; l < 256; l++) {
+        r.v[l] = (uint8_t) (a.v[l] | b.v[l]);
+    }
+    return r;
+}
+static inline uchar256 v_u8_add_b(uchar256 a, uchar256 b) {
+    uchar256 r;
+    for (int l = 0; l < 256; l++) {
+        r.v[l] = (uint8_t) (a.v[l] + b.v[l]);
+    }
+    return r;
+}
+static inline uchar256 v_u8_sub_b(uchar256 a, uchar256 b) {
+    uchar256 r;
+    for (int l = 0; l < 256; l++) {
+        r.v[l] = (uint8_t) (a.v[l] - b.v[l]);
+    }
+    return r;
+}
+static inline uchar256 v_u8_shr_b(uchar256 a, char256 b) {
+    uchar256 r;
+    for (int l = 0; l < 256; l++) {
+        const unsigned s = (unsigned) (uint8_t) b.v[l];
+        r.v[l]           = s >= 8 ? (uint8_t) 0 : (uint8_t) (a.v[l] >> s);
+    }
+    return r;
+}
+static inline char256 v_i8_and_b(char256 a, char256 b) {
+    char256 r;
+    for (int l = 0; l < 256; l++) {
+        r.v[l] = (int8_t) (a.v[l] & b.v[l]);
+    }
+    return r;
+}
+static inline char256 v_i8_or_b(char256 a, char256 b) {
+    char256 r;
+    for (int l = 0; l < 256; l++) {
+        r.v[l] = (int8_t) (a.v[l] | b.v[l]);
+    }
+    return r;
+}
+static inline char256 v_i8_xor_b(char256 a, char256 b) {
+    char256 r;
+    for (int l = 0; l < 256; l++) {
+        r.v[l] = (int8_t) (a.v[l] ^ b.v[l]);
+    }
+    return r;
+}
+
+static inline float64 v_f32_min_b(float64 a, float64 b) {
+    float64 r;
+    for (int l = 0; l < 64; l++) {
+        r.v[l] = std::fmin(a.v[l], b.v[l]);
+    }
+    return r;
+}
+
+static inline float64 v_f32_sel_less_u32_b(uint64 a, uint64 b, float64 c, float64 d) {
+    float64 r;
+    for (int l = 0; l < 64; l++) {
+        r.v[l] = a.v[l] < b.v[l] ? c.v[l] : d.v[l];
+    }
+    return r;
+}
+static inline float64 v_f32_sel_eq_u32_b(uint64 a, uint64 b, float64 c, float64 d) {
+    float64 r;
+    for (int l = 0; l < 64; l++) {
+        r.v[l] = a.v[l] == b.v[l] ? c.v[l] : d.v[l];
+    }
+    return r;
+}
+
+static inline float64 v_f32_shuffle_b(float64 a, uchar256 b, int switches, float64 income) {
+    (void) switches;
+    float64 r;
+    for (int l = 0; l < 64; l++) {
+        const uint8_t d = b.v[4 * l];  // direction byte at byte offset 4*l
+        if ((d & 0x80u) != 0) {
+            const int src = (l & ~15) | ((d & 0x20u) ? 8 : 0) | (int) (d & 0x07u);
+            r.v[l]        = a.v[src];
+        } else {
+            r.v[l] = income.v[l];
+        }
+    }
+    return r;
+}
+
+static inline char256 v_i8_shuffle_b(char256 a, uchar256 b, int switches, char256 income) {
+    (void) switches;
+    char256 r;
+    for (int l = 0; l < 256; l++) {
+        const uint8_t d = b.v[l];
+        if ((d & 0x80u) != 0) {
+            const int src = (l & ~63) + (int) (d & 0x7fu);
+            r.v[l]        = src < 256 ? a.v[src] : income.v[l];
+        } else {
+            r.v[l] = income.v[l];
+        }
+    }
+    return r;
+}
+
+static inline char256 v_i8_mov_dual_group_all_b(char256 a, const uint32_t mask, const int sdg0, const int sdg1,
+                                                const int sdg2, const int sdg3, int switches, char256 income) {
+    (void) switches;
+    const int sdg[4] = { sdg0, sdg1, sdg2, sdg3 };
+    char256   r      = income;
+    for (int g = 0; g < 4; g++) {
+        const int sg = sdg[g] & 3;
+        for (int o = 0; o < 64; o++) {
+            const int  i  = g * 64 + o;
+            const bool wr = ((mask >> (g * 8 + (o / 8))) & 1u) != 0;  // 32 bits: 4 groups x 8 8-B chunks
+            if (wr) {
+                r.v[i] = a.v[sg * 64 + o];
+            }
+        }
+    }
+    return r;
+}
+
+static inline char256 convert_float256_to_char256(float256 a, int options) {
+    (void) options;  // SW_LINEAR | SW_RHNE: linear order, round-half-to-even
+    char256      r;
+    const float64 * fields[4] = { &a.v1, &a.v2, &a.v3, &a.v4 };
+    for (int f = 0; f < 4; f++) {
+        for (int l = 0; l < 64; l++) {
+            const float x = fields[f]->v[l];
+            float       y = std::nearbyintf(x);
+            if (y > 127.0f) {
+                y = 127.0f;
+            }
+            if (y < -128.0f) {
+                y = -128.0f;
+            }
+            r.v[f * 64 + l] = (int8_t) (int) y;
+        }
+    }
+    return r;
+}
+
+static inline void v_i8_st_tnsr(int5 c, tensor t, char256 v) {
+    const long    base = h1441_host_base(c, t) * (long) t->elem_size;
+    const long    step = (long) t->strides[0] * (long) t->elem_size;
+    uint8_t *     d    = (uint8_t *) t->data;
+    bool          axes_ok = true;
+    for (int ax = 1; ax < 5; ax++) {
+        if (t->dims[ax] > 0 && (c.v[ax] < 0 || c.v[ax] >= t->dims[ax])) {
+            axes_ok = false;
+        }
+    }
+    if (!axes_ok) {
+        return;
+    }
+    for (int l = 0; l < 256; l++) {
+        const int r0 = c.v[0] + l;
+        if (r0 >= 0 && r0 < t->dims[0]) {
+            d[base + (long) l * step] = (uint8_t) v.v[l];
+        }
+    }
+}
+
+static inline void v_i8_st_tnsr_partial(int5 c, tensor t, char256 v, int last, int first) {
+    const long    base = h1441_host_base(c, t) * (long) t->elem_size;
+    const long    step = (long) t->strides[0] * (long) t->elem_size;
+    uint8_t *     d    = (uint8_t *) t->data;
+    bool          axes_ok = true;
+    for (int ax = 1; ax < 5; ax++) {
+        if (t->dims[ax] > 0 && (c.v[ax] < 0 || c.v[ax] >= t->dims[ax])) {
+            axes_ok = false;
+        }
+    }
+    if (!axes_ok) {
+        return;
+    }
+    for (int l = first; l <= last && l < 256; l++) {
+        const int r0 = c.v[0] + l;
+        if (r0 >= 0 && r0 < t->dims[0]) {
+            d[base + (long) l * step] = (uint8_t) v.v[l];
+        }
+    }
 }

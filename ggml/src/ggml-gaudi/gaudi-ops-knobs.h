@@ -29,6 +29,7 @@
 // falls back to 0.
 // Strings are the environment's pointers (stable for the process lifetime).
 
+#include "gaudi-q8-xp-gate.h"  // h1462: GGML_GAUDI_Q8_XP parse/predicate/name choice
 #include "gaudi-d4-kernel-name.h"  // d4_pair_kernel_name, copy_packed_kernel_name, the xd predicates
 #include "gaudi-bf16-gemv-gate.h"  // h1422: the pure BF16 decode GEMV shape gate (auto default)
 #include "gaudi-f32-gemv-gate.h"
@@ -255,6 +256,14 @@ class ops_knobs {
     const char *     q4_tok_kernel() const { return q4_tok_kernel_; }
     const char *     mx_kernel() const { return mx_kernel_; }
     const char *     q8_kernel() const { return q8_kernel_; }
+    // h1462: GGML_GAUDI_Q8_XP, the Q8_0 packed-activation-plane decode pair
+    // (producer ggml_quantize_q8_1_pack_xp + reader ggml_gemv_q8_0_lanes_xp).
+    // DEFAULT ON since the flagless flip (not_zero, as
+    // GGML_GAUDI_MOE_SLOT_QUANT_Q8): unset / empty / any value but exactly
+    // "0" are ON; exactly "0" is the same-binary opt-out (OFF). Decode only
+    // (n_tok == 1) and only when the shipped choice would be the single-slot
+    // `_c` body; see gaudi-q8-xp-gate.h.
+    bool             q8_xp() const { return q8_xp_; }
     const char *     q4k_kernel() const { return q4k_kernel_; }
     const char *     q5k_kernel() const { return q5k_kernel_; }
     const char *     q6k_kernel() const { return q6k_kernel_; }
@@ -583,6 +592,11 @@ class ops_knobs {
         q4_tok_kernel_ = str("GGML_GAUDI_Q4_TOK_KERNEL");
         mx_kernel_     = str("GGML_GAUDI_MX_KERNEL");
         q8_kernel_     = str("GGML_GAUDI_Q8_KERNEL");
+        // h1462: Q8_XP is DEFAULT ON (not_zero: unset/empty/any value but
+        // exactly "0" on; exactly "0" off), read once here through the table's
+        // knob_getenv, as GGML_GAUDI_MOE_SLOT_QUANT_Q8 is; no env read on the
+        // dispatch path.
+        q8_xp_         = not_zero("GGML_GAUDI_Q8_XP");
         q4k_kernel_    = str("GGML_GAUDI_Q4K_KERNEL");
         q5k_kernel_    = str("GGML_GAUDI_Q5K_KERNEL");
         q6k_kernel_    = str("GGML_GAUDI_Q6K_KERNEL");
@@ -744,6 +758,7 @@ class ops_knobs {
     const char *     q4_tok_kernel_        = nullptr;
     const char *     mx_kernel_            = nullptr;
     const char *     q8_kernel_            = nullptr;
+    bool             q8_xp_                = true;
     const char *     q4k_kernel_           = nullptr;
     const char *     q5k_kernel_           = nullptr;
     const char *     q6k_kernel_           = nullptr;

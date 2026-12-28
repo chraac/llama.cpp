@@ -68,7 +68,11 @@
 // descriptor pad value 0 (K20, so amax 0 and q 0 for the phantom blocks) and
 // the stores are cut to the real extent.
 
+#if defined(GAUDI_H1441_HOST_TWIN)
+#include "../../tests/h1441-host-twin-shim.h"
+#else
 #include "sync_gaudi2.h"
+#endif
 
 // ---- h270 ablation: does the packed plane fit INSIDE the quantizer? -------
 // The blk128 GEMV is 9.7-18.0 % faster at every 27B decode shape, but the

@@ -43,6 +43,7 @@
 #include "gaudi-router-chain.h"  // h1451 Stage B: the fused router chain plan + armed helper
 #include "gaudi-q6-kernel-name.h"
 #include "gaudi-q8-kernel-name.h"
+#include "gaudi-q8-xp-gate.h"  // h1462: GGML_GAUDI_Q8_XP decode predicate + names
 #include "gaudi-qids.h"           // h597: gaudi2_qid_dcore for the MME sync-object address
 #include "gaudi-repack.h"
 #include "gaudi-scal-stream.h"    // h766: scal_cg_{seed,wait}_compute (GGML_GAUDI_MME_CG)
@@ -5419,6 +5420,33 @@ static bool gaudi_compute_mul_mat(ggml::gaudi::launcher &             l,
         const bool     skip_quant = skip_knob && !fuse && q4_blk128 && n_tok == 1 &&
                                 !q4_xd_in_plane_reader_only() && !bias_would_pair &&
                                 !(d4_on() && d4_q4_on()) && l.real_device();
+        // h1462: the Q8_0 packed-activation-plane pair (GGML_GAUDI_Q8_XP,
+        // DEFAULT ON, exactly "0" off). The pure predicate (gaudi-q8-xp-gate.h)
+        // admits ONLY a decode Q8_0 dense launch whose shipped choice is the
+        // single-slot `_c` body: no prefill (n_tok != 1), no explicit
+        // GGML_GAUDI_Q8_KERNEL seam, no split-K, no MoE slice, no D4/V+K pair
+        // half (those are held/fused into the natural-plane `_gu` body), real
+        // device only, and only while the shared D6 plane is the stuffed one.
+        // Plane availability is checked below; a missing plane falls back to
+        // the shipped chain (see q8_xp).
+        const char * const q8_xp_sk_env = ops_knobs::instance().splitk();
+        const bool         q8_xp_sk_all = q8_xp_sk_env != nullptr && q8_xp_sk_env[0] != '\0' &&
+                                          strcmp(q8_xp_sk_env, "1") == 0;
+        const bool q8_xp_pair_half = (d4_on() && d4_half(dst) != 0) || (vk_on() && vk_half(dst) != 0);
+        const ggml::gaudi::q8_xp_plan q8_xp_inputs = {
+            /*knob*/ ops_knobs::instance().q8_xp(),
+            /*q8*/ w->type == GGML_TYPE_Q8_0,
+            /*n_tok*/ n_tok,
+            /*k*/ k,
+            /*nb*/ nb,
+            /*moe_slice*/ moe_slice,
+            /*real_device*/ l.real_device(),
+            /*splitk*/ q8_xp_sk_all && (n_pad / 256u) < 32u,
+            /*pair_half*/ q8_xp_pair_half,
+            /*seam*/ ops_knobs::instance().q8_kernel(),
+            /*shared_plane_stuffed*/ !q4_xd_in_plane_reader_only(),
+        };
+        const bool q8_xp_want = ggml::gaudi::q8_xp_eligible(q8_xp_inputs);
         if (skip_quant) {
             static std::atomic<bool> skip_logged{ false };
             if (!skip_logged.exchange(true)) {
@@ -5636,6 +5664,18 @@ static bool gaudi_compute_mul_mat(ggml::gaudi::launcher &             l,
         if (q4_blk128) {
             x_q_blk = d6_hit ? d6_ent.x_q_blk.va() :
                                ggml::gaudi::gaudi_q4_0_blk128_plane(state, l.device_fd(), k, n_tok, x);
+        } else if (q8_xp_want) {
+            // h1462: the same per-activation packed plane the Q4_0 blk128
+            // route uses (nb*1024 B; the xp producer is dtype-agnostic). A
+            // D6 hit reuses the plane its cached quantize wrote; if the hit
+            // entry has no plane (a D6 record stored by a shipped
+            // quantizer), q8_xp falls back to the shipped `_c` chain below.
+            x_q_blk = d6_hit ? d6_ent.x_q_blk.va() :
+                               ggml::gaudi::gaudi_q4_0_blk128_plane(state, l.device_fd(), k, n_tok, x);
+        }
+        const bool q8_xp = q8_xp_want && x_q_blk != 0;
+        if (trace && q8_xp_want && !q8_xp) {
+            fprintf(stderr, "ggml-gaudi: q8 xp trace: packed plane unavailable; keeping the shipped _c chain\n");
         }
         if (skip_quant && trace && !d6_hit) {
             fprintf(stderr, "ggml-gaudi: q4 trace: quantize SKIPPED (skip-quant probe; the GEMV reads a stale plane)\n");
@@ -5650,9 +5690,15 @@ static bool gaudi_compute_mul_mat(ggml::gaudi::launcher &             l,
             // h1253: the state is two-state (xp | xr), so xp is "not
             // reader-only".
             const bool                     quant_pack_xp = quant_pack && !q4_xd_in_plane_reader_only();
-            q.kernel_name    = quant_pack ? (quant_pack_xp ? "ggml_quantize_q8_1_pack_xp" : "ggml_quantize_q8_1_pack") :
+            // h1462: the Q8_0 xp pair's producer writes the stuffed plane into
+            // the same x_q_blk arena; q8_xp is decode-only (the predicate).
+            const bool                     quant_q8_xp   = q8_xp;
+            q.kernel_name    = (quant_pack || quant_q8_xp) ?
+                                   ((quant_pack_xp || quant_q8_xp) ?
+                                        ggml::gaudi::Q8_XP_PRODUCER :
+                                        "ggml_quantize_q8_1_pack") :
                                affine     ? "ggml_quantize_q8_1s" :
-                                            "ggml_quantize_q8_1";
+                                            ggml::gaudi::Q8_PRODUCER;
             // K35: both vector quantizers own 8 blocks (256 elements)
             // per work item (keep in sync with K35_BLOCKS_PER_ITEM in
             // the kernels).
@@ -5676,7 +5722,7 @@ static bool gaudi_compute_mul_mat(ggml::gaudi::launcher &             l,
             };
             q.n_inputs  = 1;
             q.n_outputs = 2;
-            if (quant_pack) {
+            if (quant_pack || quant_q8_xp) {
                 // the blk128 packed activation plane: 4 x 256 B per
                 // 32-k block, the map the GEMV body reads
                 q.tensors[3] = {
@@ -5718,8 +5764,8 @@ static bool gaudi_compute_mul_mat(ggml::gaudi::launcher &             l,
                 // h270: the record knows whether the packed plane exists, so a
                 // q/k/v trio (one activation) re-reads this exact buffer
                 // instead of launching a producer.
-                quant_cache_store(state, l, x, k, n_tok, affine, x_q, x_d, x_s, quant_pack ? x_q_blk : 0, x_dev_addr,
-                                  x_dev_bytes);
+                quant_cache_store(state, l, x, k, n_tok, affine, x_q, x_d, x_s,
+                                  (quant_pack || quant_q8_xp) ? x_q_blk : 0, x_dev_addr, x_dev_bytes);
             }
         }
 
@@ -6010,7 +6056,7 @@ static bool gaudi_compute_mul_mat(ggml::gaudi::launcher &             l,
                                                                      (q4t_split ? "ggml_gemv_q4_0_lanes_tok_zw4_csplit" :
                                                                                   "ggml_gemv_q4_0_lanes_tok_zw4")) :
                                                            "ggml_gemv_q4_0_zp")))) :
-                       q8_choice.name);
+                       (q8_xp ? ggml::gaudi::Q8_XP_BODY : q8_choice.name));
         // h1249: name the FIRST launched Q4_0 decode body once per
         // process, so a log says which ELF ran and which gate value
         // selected it. "unset" means the variable was absent or
@@ -6038,6 +6084,17 @@ static bool gaudi_compute_mul_mat(ggml::gaudi::launcher &             l,
                     "ggml-gaudi: Q8 decode body: %s "
                     "(gate GGML_GAUDI_Q8_KERNEL='%s')\n",
                     d.kernel_name, q8_gate);
+                // h1462: GGML_GAUDI_Q8_XP engagement proof rides the existing
+                // once-per-process guard so the xp path adds no new per-launch
+                // state. Only a launch that actually took the packed-plane pair
+                // reaches this with q8_xp set, so the line names the real
+                // reader/producer.
+                if (q8_xp) {
+                    GGML_LOG_INFO(
+                        "ggml-gaudi: Q8 xp plane ENGAGED (decode: reader %s, producer %s, "
+                        "gate GGML_GAUDI_Q8_XP)\n",
+                        ggml::gaudi::Q8_XP_BODY, ggml::gaudi::Q8_XP_PRODUCER);
+                }
             }
         }
         // h1249: GGML_GAUDI_D4_Q4 fuses gate/up on the NATURAL
@@ -6179,6 +6236,35 @@ static bool gaudi_compute_mul_mat(ggml::gaudi::launcher &             l,
                 };
                 d.tensors[4] = gaudi_tensor_view(dst, l.device_fd());
                 d.n_inputs   = 4;
+            } else if (q8_xp) {
+                // h1462: the packed-plane pair's 5-in / 1-out descriptor:
+                //   x_q {K, n_tok}, x_d {nb, n_tok}, x_pack {nb*1024, n_tok},
+                //   w_q natural plane, w_d natural plane, output.
+                // The reader takes the activation codes AND the block scale
+                // from x_pack (x_q / x_d are retained in the signature but not
+                // read); weights are the natural plane, unchanged.
+                d.tensors[0] = {
+                    x_q, { k, n_tok, 0, 0, 0 },
+                     1, {}
+                };
+                d.tensors[1] = {
+                    x_d, { nb, n_tok, 0, 0, 0 },
+                     4, {}
+                };
+                d.tensors[2] = {
+                    x_q_blk, { nb * 1024, n_tok, 0, 0, 0 },
+                     1, {}
+                };
+                d.tensors[3] = {
+                    w_q, { n_pad * k, 0, 0, 0, 0 },
+                     1, {}
+                };
+                d.tensors[4] = {
+                    w_d, { n_pad, nb, 0, 0, 0 },
+                     2, {}
+                };
+                d.tensors[5] = gaudi_tensor_view(dst, l.device_fd());
+                d.n_inputs   = 5;
             } else if (q8_bc) {
                 d.tensors[0] = {
                     x_q, { k / 4, n_tok, 0, 0, 0 },
@@ -6190,7 +6276,7 @@ static bool gaudi_compute_mul_mat(ggml::gaudi::launcher &             l,
                      1, {}
                 };
             }
-            if (!q4_blk128 && !q4t_blk128probe) {
+            if (!q4_blk128 && !q4t_blk128probe && !q8_xp) {
                 d.tensors[1] = {
                     x_d, { nb, n_tok, 0, 0, 0 },
                      4, {}
@@ -6222,6 +6308,8 @@ static bool gaudi_compute_mul_mat(ggml::gaudi::launcher &             l,
                      4, {}
                 };
                 d.n_inputs = 4;
+            } else if (q8_xp) {
+                // h1462: all six operands were set in the q8_xp branch above.
             } else {
                 d.tensors[4] = gaudi_tensor_view(dst, l.device_fd());
                 d.n_inputs   = 4;
