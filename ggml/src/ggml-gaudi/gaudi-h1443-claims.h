@@ -50,10 +50,11 @@
 // transposed operand's non-unit dim0 stride is not walked: ne[0] == 1 has no
 // second element, and gaudi_tensor_view_strided pins strides[0] = 0 in that
 // case (h1293). The h1448 lane (h1448-concat-convstate, 3b6025ffd1) admitted
-// the form behind GGML_GAUDI_CLAIM_CONCAT_CONV_STATE; its gate (2026-12-24,
+// a conv-state form behind its own knob; its gate (2026-12-24,
 // aligned F8, 8 rounds) measured tg128 10.4413 with the claim against 10.6713
 // without (-2.16 %, 95 % CI -2.98..-1.33 %), so it stays on the CPU by
-// default and the lane is not merged. The conv-state branch refuses outright
+// default and the lane is not merged (that knob has no reader and is no
+// longer forwarded). The conv-state branch refuses outright
 // before any other form check, with one stable reason string kept verbatim
 // from h1443 for log compatibility (the string is not the accurate reason).
 //
