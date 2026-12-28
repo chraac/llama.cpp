@@ -313,67 +313,48 @@ TEST(knobs, env_snapshot_sees_a_change_after_it_is_applied) {
     }
 }
 
-// h1332: the scal-pass default flip (2026-12-10). One shared compare decides
-// GGML_GAUDI_SCAL_PASS (ON unless exactly "0"); GGML_GAUDI_SCAL_OPERANDS and
-// GGML_GAUDI_SCAL_COPY follow it when unset/empty and never override an
-// explicit value; GGML_GAUDI_SCAL_PASS_ROUTE defaults to vendor and follows the
-// pass knob back to the raw ring only under the explicit opt-out. All three
-// readers are init-time, so the env_writer's table reload makes each arm
-// observable here. (The vendor route's invalid-value warning + fallback is
-// pinned through the submit path in test-gaudi-scal-stream.)
+// h1332/h1465: the scal default. GGML_GAUDI_SCAL_OPERANDS and
+// GGML_GAUDI_SCAL_COPY follow one rule: unset or empty is ON, exactly "0" is
+// OFF, any other value is ON. GGML_GAUDI_SCAL_PASS_ROUTE defaults to vendor and
+// "0" is the explicit raw-ring opt-out. All readers are init-time, so the
+// env_writer's table reload makes each arm observable here. (The vendor route's
+// invalid-value warning + fallback is pinned through the submit path in
+// test-gaudi-scal-stream.)
 TEST(knobs, scal_pass_defaults_and_opt_out) {
     auto clear = [] {
         // Route first: a stale invalid value in the host env would otherwise
         // make the table reload print its named warning while the others clear.
         env_writer::unsetenv("GGML_GAUDI_SCAL_PASS_ROUTE");
-        env_writer::unsetenv("GGML_GAUDI_SCAL_PASS");
         env_writer::unsetenv("GGML_GAUDI_SCAL_OPERANDS");
         env_writer::unsetenv("GGML_GAUDI_SCAL_COPY");
     };
     clear();
 
-    // all four unset: the pass, the seam, the copy transport and the vendor
-    // route are selected.
-    EXPECT_FALSE(ggml::gaudi::scal_pass_knob_off());
+    // all unset: the seam, the copy transport and the vendor route are selected.
     EXPECT_TRUE(ggml::gaudi::scal_knob_follows_pass("GGML_GAUDI_SCAL_OPERANDS"));
     EXPECT_TRUE(ggml::gaudi::session_knobs::instance().scal_copy());
     EXPECT_EQ((int) ggml::gaudi::scal_pass_knobs::instance().submit_route(),
               (int) ggml::gaudi::scal_pass_route::vendor);
 
-    // the explicit opt-out: GGML_GAUDI_SCAL_PASS=0 turns all of them off / raw,
-    // i.e. exactly the pre-change backend.
-    env_writer::setenv("GGML_GAUDI_SCAL_PASS", "0", 1);
-    EXPECT_TRUE(ggml::gaudi::scal_pass_knob_off());
-    EXPECT_FALSE(ggml::gaudi::scal_knob_follows_pass("GGML_GAUDI_SCAL_OPERANDS"));
-    EXPECT_FALSE(ggml::gaudi::scal_knob_follows_pass("GGML_GAUDI_SCAL_COPY"));
-    EXPECT_FALSE(ggml::gaudi::session_knobs::instance().scal_copy());
-    EXPECT_EQ((int) ggml::gaudi::scal_pass_knobs::instance().submit_route(),
-              (int) ggml::gaudi::scal_pass_route::raw_ring);
+    // empty is ON too.
+    env_writer::setenv("GGML_GAUDI_SCAL_OPERANDS", "", 1);
+    EXPECT_TRUE(ggml::gaudi::scal_knob_follows_pass("GGML_GAUDI_SCAL_OPERANDS"));
 
-    // an explicit operands/copy value still wins over the pass opt-out.
+    // any explicit value other than exactly "0" is ON.
     env_writer::setenv("GGML_GAUDI_SCAL_OPERANDS", "1", 1);
     env_writer::setenv("GGML_GAUDI_SCAL_COPY", "1", 1);
     EXPECT_TRUE(ggml::gaudi::scal_knob_follows_pass("GGML_GAUDI_SCAL_OPERANDS"));
     EXPECT_TRUE(ggml::gaudi::session_knobs::instance().scal_copy());
 
-    // ... and an explicit "0" is OFF even with the pass on.
-    env_writer::unsetenv("GGML_GAUDI_SCAL_PASS");
+    // exactly "0" is OFF.
     env_writer::setenv("GGML_GAUDI_SCAL_OPERANDS", "0", 1);
     env_writer::setenv("GGML_GAUDI_SCAL_COPY", "0", 1);
     EXPECT_FALSE(ggml::gaudi::scal_knob_follows_pass("GGML_GAUDI_SCAL_OPERANDS"));
     EXPECT_FALSE(ggml::gaudi::session_knobs::instance().scal_copy());
 
-    // the pass value: unset and empty are ON; only the literal "0" is OFF.
-    env_writer::unsetenv("GGML_GAUDI_SCAL_PASS");
-    EXPECT_FALSE(ggml::gaudi::scal_pass_knob_off());
-    env_writer::setenv("GGML_GAUDI_SCAL_PASS", "", 1);
-    EXPECT_FALSE(ggml::gaudi::scal_pass_knob_off());
-    env_writer::setenv("GGML_GAUDI_SCAL_PASS", "1", 1);
-    EXPECT_FALSE(ggml::gaudi::scal_pass_knob_off());
-    env_writer::setenv("GGML_GAUDI_SCAL_PASS", "00", 1);
-    EXPECT_FALSE(ggml::gaudi::scal_pass_knob_off());
-    env_writer::setenv("GGML_GAUDI_SCAL_PASS", "0", 1);
-    EXPECT_TRUE(ggml::gaudi::scal_pass_knob_off());
+    // anything else, including "00", is ON.
+    env_writer::setenv("GGML_GAUDI_SCAL_OPERANDS", "00", 1);
+    EXPECT_TRUE(ggml::gaudi::scal_knob_follows_pass("GGML_GAUDI_SCAL_OPERANDS"));
 
     // the route's explicit values still win ("0" is the raw-ring opt-out).
     env_writer::setenv("GGML_GAUDI_SCAL_PASS_ROUTE", "0", 1);

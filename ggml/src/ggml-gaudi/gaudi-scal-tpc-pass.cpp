@@ -2033,8 +2033,8 @@ bool scal_tpc_pass_submit(hlthunk_session & sess, const scal_pass_chunk * chunks
         knobs.uses_ecb_area() ? scal_pass_list_home::ecb_area : o.list_home;
     // h1317/h1332: the submit transport. `vendor` is the pass DEFAULT since
     // 2026-12-10 (the card-proven route for this program shape); the raw ccb
-    // ring is the explicit opt-out (GGML_GAUDI_SCAL_PASS_ROUTE=0, or unset with
-    // GGML_GAUDI_SCAL_PASS=0). The list home and staging are common.
+    // ring is the explicit opt-out (GGML_GAUDI_SCAL_PASS_ROUTE=0). The list
+    // home and staging are common.
     const scal_pass_route route = knobs.submit_route();
 
     // h1322 lever E2: the list-layer cache is engaged only on the scal-DRAM home

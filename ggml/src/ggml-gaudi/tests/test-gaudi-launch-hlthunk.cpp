@@ -692,14 +692,12 @@ TEST(LaunchForm, VendorWaitAndVendorOpScopeThePrefixToTheirClass) {
     env_writer::unsetenv("GGML_GAUDI_TPC_LAUNCH_FORM");
 }
 
-// h1332: the pass defers to the configured default only when the operand shim
-// is up. On the CI stub (no scal_init) a flagless launcher has scal_pass_on_
-// true but no scal session, so the pass must not engage and the scal-pass
-// default launch form must not be armed: the process keeps our form. The same
-// holds under the explicit legacy opt-out GGML_GAUDI_SCAL_PASS=0.
+// h1332/h1465: the pass arms the scal-pass default only when the scal session
+// is up. On the CI stub (no scal_init) a flagless launcher has no scal session,
+// so the pass must not engage and the scal-pass default launch form must not
+// be armed: the process keeps our form.
 TEST_F(HlthunkLauncherTest, DefaultScalPassCannotEngageWithoutTheShim) {
     env_writer::unsetenv("GGML_GAUDI_TPC_LAUNCH_FORM");
-    env_writer::unsetenv("GGML_GAUDI_SCAL_PASS");
     tpc::tpc_launch_form_reset_for_test();
     {
         std::unique_ptr<launcher> l{ create_launcher(launch_mode::HLTHUNK) };
@@ -708,16 +706,6 @@ TEST_F(HlthunkLauncherTest, DefaultScalPassCannotEngageWithoutTheShim) {
             << "no scal session on the stub, so the pass default cannot arm";
         EXPECT_EQ(tpc::tpc_launch_form().form, 0u) << "the launcher keeps our form";
     }
-
-    env_writer::setenv("GGML_GAUDI_SCAL_PASS", "0", 1);
-    tpc::tpc_launch_form_reset_for_test();
-    {
-        std::unique_ptr<launcher> l{ create_launcher(launch_mode::HLTHUNK) };
-        ASSERT_NE(l, nullptr);
-        EXPECT_FALSE(tpc::tpc_scal_pass_default_armed()) << "the explicit opt-out never arms the pass default";
-        EXPECT_EQ(tpc::tpc_launch_form().form, 0u);
-    }
-    env_writer::unsetenv("GGML_GAUDI_SCAL_PASS");
     tpc::tpc_launch_form_reset_for_test();
 }
 
@@ -1191,43 +1179,6 @@ TEST_F(HlthunkLauncherTest, SteadyStateLaunchDoesNoHostRemap) {
     EXPECT_EQ(t.unmap_cb.n, 1u) << "its LIN_DMA command buffer";
 
     env_writer::unsetenv("GGML_GAUDI_TPC_PARTS");
-}
-
-// S26 item 0: a launch's completion value is (generation << 8) | index, and
-// both fields are exactly as wide as the hardware. These are the predicates
-// the launcher's arm path evaluates, so the two silent-corruption cases — an
-// 8-bit index wrap inside one pass and a 7-bit generation wrap across 127
-// passes — are pinned on the host, no device needed.
-TEST(OrderFenceValue, IndexFitsTheEightBitField) {
-    using namespace ggml::gaudi::smsync;
-    EXPECT_TRUE(fence_index_fits(1));
-    EXPECT_TRUE(fence_index_fits(255));
-    EXPECT_TRUE(fence_index_fits(256));   // indices 0..255: 256 launches is the max
-    EXPECT_FALSE(fence_index_fits(257));  // (257 - 1) & 0xFF == 0 aliases launch 0
-    EXPECT_FALSE(fence_index_fits(0));    // the arm has no target without a launch
-    EXPECT_EQ(fence_so_value(1, 0), 0x100u);
-    EXPECT_EQ(fence_so_value(127, 255), 0x7FFFu);
-    // the largest legal count encodes index 255, i.e. exactly the 15-bit field
-    EXPECT_EQ(fence_so_value(127, 256 - 1), 0x7FFFu);
-    // what the guard exists to prevent: index 256 wraps to the first launch
-    EXPECT_EQ(fence_so_value(1, 257 - 1) & 0xFFu, 0u);
-}
-
-TEST(OrderFenceValue, GenerationWrapsAt127) {
-    using namespace ggml::gaudi::smsync;
-    EXPECT_EQ(fence_generation(0), 1u);
-    EXPECT_EQ(fence_generation(126), 127u);
-    EXPECT_EQ(fence_generation(127), 1u);
-    EXPECT_FALSE(fence_generation_wrap(0));  // a fresh process starts from zeroed SOBs
-    EXPECT_FALSE(fence_generation_wrap(1));
-    EXPECT_FALSE(fence_generation_wrap(126));
-    EXPECT_TRUE(fence_generation_wrap(127));
-    EXPECT_TRUE(fence_generation_wrap(254));
-    EXPECT_FALSE(fence_generation_wrap(255));
-    // why the wrap needs the reset: cycle 1's last pass leaves (127 << 8) | 255,
-    // which is >= every target of cycle 2 (generation 1 is 0x1xx)
-    EXPECT_GT(fence_so_value(fence_generation(126), 255),
-              fence_so_value(fence_generation(127), 255));
 }
 
 // ---------------------------------------------------------------------------

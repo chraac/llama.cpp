@@ -77,18 +77,16 @@ class scal_pass_knobs {
     }
 
     // h1317/h1332: GGML_GAUDI_SCAL_PASS_ROUTE selects the submit transport.
-    // Unset or empty -> the pass DEFAULT, vendor (2026-12-10). It follows
-    // GGML_GAUDI_SCAL_PASS for the opt-out: under GGML_GAUDI_SCAL_PASS=0 (and
-    // this knob unset) the route is the raw ccb ring, exactly as before the
-    // flip. Exactly "0" -> the raw ring (explicit). "vendor" -> the vendor's
-    // own scal_stream_submit on compute0 (the card-proven route for this
-    // program shape, §11.213). Any other value is a named warning and the new
-    // default (vendor). A string compare, not env_on (which reads "0" as ON).
+    // Unset or empty -> the pass DEFAULT, vendor (2026-12-10). Exactly "0" ->
+    // the raw ring (explicit). "vendor" -> the vendor's own scal_stream_submit
+    // on compute0 (the card-proven route for this program shape, §11.213). Any
+    // other value is a named warning and the default (vendor). A string
+    // compare, not env_on (which reads "0" as ON).
     scal_pass_route submit_route() {
         return read(submit_route_, []() -> scal_pass_route {
             const char * v = knob_getenv("GGML_GAUDI_SCAL_PASS_ROUTE");
             if (v == nullptr || v[0] == '\0') {
-                return scal_pass_knob_off() ? scal_pass_route::raw_ring : scal_pass_route::vendor;
+                return scal_pass_route::vendor;
             }
             if (std::strcmp(v, "0") == 0) {
                 return scal_pass_route::raw_ring;

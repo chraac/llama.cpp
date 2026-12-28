@@ -486,8 +486,8 @@ struct tpc_launch_form_state {
 };
 
 // h1317 Item 36: the scal-pass engagement, a process-wide flag. The launcher
-// constructor arms it (GGML_GAUDI_SCAL_PASS on AND the scal session up) before
-// any build_program call; tpc_launch_form() reads it at call time, so the
+// constructor arms it (the scal session is up) before any build_program call;
+// tpc_launch_form() reads it at call time, so the
 // default is in force for every program the process builds after arming.
 inline bool & tpc_scal_pass_default_armed_slot() {
     static bool armed = false;
@@ -669,12 +669,12 @@ inline void tpc_launch_form_reset_for_test() {
 }
 
 // h1337 Item 3 fix: whether the per-partition `so.message` word is patched into
-// a TPC command buffer. The S26 ordering-fence path writes it; the armed MME
-// cast (GGML_GAUDI_MME_IN_PASS) writes it too, independent of the fence, so its
-// +1 producer signal reaches the descriptor. The default path writes nothing.
-// Pure and card-free, so a host test pins the decision the launcher applies.
-inline bool tpc_so_msg_written(bool order_fence, bool order_so_write, bool order_signal_qman, bool mme_cast) {
-    return (order_fence && order_so_write && !order_signal_qman) || mme_cast;
+// a TPC command buffer. The armed MME cast (GGML_GAUDI_MME_IN_PASS) writes it,
+// so its +1 producer signal reaches the descriptor. The default path writes
+// nothing. Pure and card-free, so a host test pins the decision the launcher
+// applies.
+inline bool tpc_so_msg_written(bool mme_cast) {
+    return mme_cast;
 }
 
 inline program_layout build_program(cb::builder & b, const tpc::desc & d, uint64_t kernel_va,

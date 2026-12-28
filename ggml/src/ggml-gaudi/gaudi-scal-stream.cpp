@@ -1085,9 +1085,8 @@ bool gaudi_dispatch_ecb_raw(int fd, const gaudi_raw_dispatch & raw) {
 // ===========================================================================
 
 bool scal_copy::enabled() {
-    // h1332: unset/empty follows GGML_GAUDI_SCAL_PASS (ON unless it is exactly
-    // "0"); exactly "0" is OFF; any other value is ON. Same follow rule as the
-    // operands seam; an explicit value is never overridden.
+    // h1332: unset/empty is ON; exactly "0" is OFF; any other value is ON.
+    // Same follow rule as the operands seam.
     return session_knobs::instance().scal_copy();
 }
 

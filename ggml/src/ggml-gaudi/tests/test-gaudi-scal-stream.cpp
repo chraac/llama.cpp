@@ -1669,12 +1669,10 @@ TEST_F(ScalStreamTest, ScalTpcPassRingStreamKnob) {
     EXPECT_EQ(scal_stream::acquire(fd)->stream_id(), CCB_DEFAULT_STREAM_ID);
 }
 
-// h1317/h1332: the route knob. The default flipped to the vendor route on
+// h1317/h1332/h1465: the route knob. The default flipped to the vendor route on
 // 2026-12-10: unset / empty select `vendor` (refused by name here because the
 // CI stub has no operand shim), "0" is the explicit raw-ring opt-out, and an
-// unknown value is a named warning + the new vendor default. Under
-// GGML_GAUDI_SCAL_PASS=0 the unset route follows the pass knob back to the raw
-// ring, i.e. exactly the pre-flip behaviour.
+// unknown value is a named warning + the new vendor default.
 TEST_F(ScalStreamTest, ScalTpcPassRouteDefaultsToVendorAndZeroIsTheOptOut) {
     uint8_t  src[16] = {};
     uint8_t  dst[16] = {};
@@ -1693,9 +1691,8 @@ TEST_F(ScalStreamTest, ScalTpcPassRouteDefaultsToVendorAndZeroIsTheOptOut) {
     EXPECT_EQ(std::string(scal_pass_route_name(scal_pass_route::raw_ring)), "raw_ring");
     EXPECT_EQ(std::string(scal_pass_route_name(scal_pass_route::vendor)), "vendor");
 
-    // (a) unset route with the pass knob unset -> the vendor default. The stub
-    // has no shim, so the submit refuses by name: no ring, no packet, no run.
-    env_writer::unsetenv("GGML_GAUDI_SCAL_PASS");
+    // (a) unset route -> the vendor default. The stub has no shim, so the
+    // submit refuses by name: no ring, no packet, no run.
     env_writer::unsetenv("GGML_GAUDI_SCAL_PASS_ROUTE");
     ggml::gaudi::scal_pass_knobs::instance().reset();  // h1327: the knobs are read once per process
     std::string        err;
@@ -1732,18 +1729,7 @@ TEST_F(ScalStreamTest, ScalTpcPassRouteDefaultsToVendorAndZeroIsTheOptOut) {
     EXPECT_FALSE(ggml::gaudi::scal_tpc_pass_submit(fd, &chunk, 1, opts, &err, &plan2));
     EXPECT_EQ(plan2.route, scal_pass_route::vendor);
 
-    // (d) GGML_GAUDI_SCAL_PASS=0 with the route unset -> the raw ring: the
-    // opt-out restores the pre-flip route selection.
     env_writer::unsetenv("GGML_GAUDI_SCAL_PASS_ROUTE");
-    env_writer::setenv("GGML_GAUDI_SCAL_PASS", "0", 1);
-    ggml::gaudi::scal_pass_knobs::instance().reset();  // h1327: the knobs are read once per process
-    scal_tpc_pass_plan plan3;
-    err.clear();
-    ASSERT_TRUE(ggml::gaudi::scal_tpc_pass_submit(fd, &chunk, 1, opts, &err, &plan3)) << err;
-    EXPECT_EQ(plan3.route, scal_pass_route::raw_ring);
-
-    env_writer::unsetenv("GGML_GAUDI_SCAL_PASS_ROUTE");
-    env_writer::unsetenv("GGML_GAUDI_SCAL_PASS");
     ggml::gaudi::scal_pass_knobs::instance().reset();  // h1327: the knobs are read once per process
 }
 
@@ -4120,17 +4106,12 @@ TEST(ScalTpcPassWidenFence, HeadFenceShiftsTheProgramBy8) {
     EXPECT_EQ(fenced.bytes().size(), plain.bytes().size() + 8);
 }
 
-// h1337 Item 3 fix: the so.message patch decision. The S26 ordering-fence path
-// writes it; the armed MME cast writes it with no fence (the fix); the default
-// path (no fence, no cast) writes nothing. This is the exact decision the
-// launcher applies at the per-partition CB patch.
+// h1337 Item 3 fix: the so.message patch decision. The armed MME cast writes
+// it; the default path writes nothing. This is the exact decision the launcher
+// applies at the per-partition CB patch.
 TEST(ScalTpcPassCastSoMsg, WrittenForTheArmedCastWithoutTheFence) {
-    // (order_fence, order_so_write, order_signal_qman, mme_cast)
-    EXPECT_FALSE(ggml::gaudi::tpc::tpc_so_msg_written(false, true, false, false));  // default: nothing
-    EXPECT_TRUE(ggml::gaudi::tpc::tpc_so_msg_written(true, true, false, false));   // order-fence: written
-    EXPECT_FALSE(ggml::gaudi::tpc::tpc_so_msg_written(true, false, false, false));  // fence off: nothing
-    EXPECT_TRUE(ggml::gaudi::tpc::tpc_so_msg_written(false, true, false, true));   // armed cast: written
-    EXPECT_TRUE(ggml::gaudi::tpc::tpc_so_msg_written(true, true, false, true));    // both
+    EXPECT_FALSE(ggml::gaudi::tpc::tpc_so_msg_written(false));  // default: nothing
+    EXPECT_TRUE(ggml::gaudi::tpc::tpc_so_msg_written(true));    // armed cast: written
 }
 
 

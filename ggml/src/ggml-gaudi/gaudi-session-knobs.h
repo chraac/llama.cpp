@@ -111,8 +111,7 @@ class session_knobs {
     // GGML_GAUDI_MME_TRANSPORT: exactly "sched".
     bool mme_transport_sched() const { return mme_transport_sched_; }
 
-    // GGML_GAUDI_SCAL_COPY: FOLLOWS GGML_GAUDI_SCAL_PASS when unset or empty
-    // (ON unless the pass knob is exactly "0"); exactly "0" is OFF; any other
+    // GGML_GAUDI_SCAL_COPY: unset or empty is ON; exactly "0" is OFF; any other
     // value is ON. GGML_GAUDI_MME_STREAM_SUBMIT: set, non-empty and not exactly
     // "0".
     bool scal_copy() const { return scal_copy_; }
@@ -123,14 +122,8 @@ class session_knobs {
     // GGML_GAUDI_LPRE_SPLIT: raw string; nullptr/empty = the timer is off.
     const char * lpre_split() const { return lpre_split_; }
 
-    // GGML_GAUDI_L9: exactly "0" restores the pre-L9 producer-queue analysis.
-    bool l9_off() const { return l9_off_; }
-
-    // GGML_GAUDI_ORDER_WDUMP / GGML_GAUDI_REQUIRE_LUTS /
-    // GGML_GAUDI_ORDER_FENCE_TRACE: set and non-empty is ON.
-    bool order_wdump() const { return order_wdump_; }
+    // GGML_GAUDI_REQUIRE_LUTS: set and non-empty is ON.
     bool require_luts() const { return require_luts_; }
-    bool order_fence_trace() const { return order_fence_trace_; }
 
     // GGML_GAUDI_ALLOC_PROBE: raw string; nullptr/empty = off.
     const char * alloc_probe() const { return alloc_probe_; }
@@ -244,18 +237,15 @@ class session_knobs {
             mme_transport_sched_ = std::strcmp(t, "sched") == 0;
         }
 
-        // h1332: unset/empty follows GGML_GAUDI_SCAL_PASS (the default flip);
-        // exactly "0" is OFF; any other value is ON (explicit wins).
+        // h1332: unset/empty is ON (the default); exactly "0" is OFF; any
+        // other value is ON.
         scal_copy_         = scal_knob_follows_pass("GGML_GAUDI_SCAL_COPY");
         mme_stream_submit_ = set_not_zero("GGML_GAUDI_MME_STREAM_SUBMIT");
 
         lpre_split_ = str("GGML_GAUDI_LPRE_SPLIT");
 
-        l9_off_           = off("GGML_GAUDI_L9");
-        order_wdump_      = on("GGML_GAUDI_ORDER_WDUMP");
         require_luts_     = on("GGML_GAUDI_REQUIRE_LUTS");
         alloc_probe_      = str("GGML_GAUDI_ALLOC_PROBE");
-        order_fence_trace_ = on("GGML_GAUDI_ORDER_FENCE_TRACE");
 
         tpc_dcore_mask_ = 0xFu;
         if (const char * v = knob_getenv("GGML_GAUDI_TPC_DCORE_MASK"); v != nullptr && v[0] != '\0') {
@@ -281,11 +271,6 @@ class session_knobs {
     static bool on(const char * n) {
         const char * v = knob_getenv(n);
         return v != nullptr && v[0] != '\0';
-    }
-    // exactly "0"
-    static bool off(const char * n) {
-        const char * v = knob_getenv(n);
-        return v != nullptr && v[0] == '0' && v[1] == '\0';
     }
     // ON unless exactly "0" (unset and empty are ON)
     static bool not_zero(const char * n) {
@@ -335,11 +320,8 @@ class session_knobs {
     bool     mme_stream_submit_     = false;
 
     const char * lpre_split_        = nullptr;
-    bool     l9_off_                = false;
-    bool     order_wdump_           = false;
     bool     require_luts_          = false;
     const char * alloc_probe_       = nullptr;
-    bool     order_fence_trace_     = false;
     uint32_t tpc_dcore_mask_        = 0xFu;
     uint32_t img_slot_              = 0;
     bool     pass_cache_multi_      = true;

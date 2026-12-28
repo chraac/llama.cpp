@@ -22,10 +22,10 @@
 
 // gaudi-scal-operands.cpp — h700: dlopen the scal ABI and hand the device to it
 // (scal_init), so the operand path can allocate from scal's global_hbm pool.
-// The seam follows GGML_GAUDI_SCAL_PASS (h1332: ON by default since 2026-12-10;
-// only an explicit GGML_GAUDI_SCAL_OPERANDS=0, or GGML_GAUDI_SCAL_PASS=0 with the
-// seam unset, turns it off), and when off, this TU makes no dlopen and touches
-// no scal symbol. On non-GNU hosts the whole body is a link-only stub.
+// The seam is ON by default (h1332: 2026-12-10; only an explicit
+// GGML_GAUDI_SCAL_OPERANDS=0 turns it off), and when off, this TU makes no
+// dlopen and touches no scal symbol. On non-GNU hosts the whole body is a
+// link-only stub.
 
 #include "gaudi-scal-operands.h"
 
@@ -72,10 +72,9 @@ void * scal_fw_sync_config_arg(std::string * err) {
 
 namespace {
 
-// h1332: unset or empty FOLLOWS GGML_GAUDI_SCAL_PASS: the seam is ON unless
-// the pass knob is exactly "0" (the legacy opt-out). Exactly "0" is OFF, and
-// any other value is ON. An explicit value is never overridden by the pass
-// knob. Shared with session_knobs' GGML_GAUDI_SCAL_COPY (gaudi-ops.h).
+// h1332: unset or empty is ON (the seam is the default). Exactly "0" is OFF,
+// and any other value is ON. Shared with session_knobs' GGML_GAUDI_SCAL_COPY
+// (gaudi-ops.h).
 bool seam_on() {
     return scal_knob_follows_pass("GGML_GAUDI_SCAL_OPERANDS");
 }
