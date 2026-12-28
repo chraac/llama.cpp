@@ -332,6 +332,78 @@ namespace {
 
 }  // namespace
 
+namespace {
+
+// h1470: exact descriptor identity for the cached launch (GGML_GAUDI_BUILD_SKIP).
+// Field-by-field (never memcmp: the struct has padding), every field that can
+// change the built image. kernel_name is compared by string value.
+bool same_tensor_view(const gaudi_tensor_view & a, const gaudi_tensor_view & b) {
+    if (a.device_addr != b.device_addr || a.element_size != b.element_size ||
+        a.padding_value != b.padding_value) {
+        return false;
+    }
+    for (uint32_t i = 0; i < GAUDI_MAX_DIMS; i++) {
+        if (a.dims[i] != b.dims[i] || a.strides[i] != b.strides[i]) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool same_launch_desc(const gaudi_launch_desc & a, const gaudi_launch_desc & b) {
+    if (a.kernel_name == nullptr || b.kernel_name == nullptr) {
+        return a.kernel_name == b.kernel_name;
+    }
+    if (strcmp(a.kernel_name, b.kernel_name) != 0) {
+        return false;
+    }
+    for (uint32_t i = 0; i < GAUDI_MAX_DIMS; i++) {
+        if (a.index_space[i] != b.index_space[i]) {
+            return false;
+        }
+    }
+    if (a.n_inputs != b.n_inputs || a.n_outputs != b.n_outputs) {
+        return false;
+    }
+    const uint32_t n_tensors = a.n_inputs + a.n_outputs;
+    if (n_tensors > GAUDI_MAX_TENSORS) {
+        return false;
+    }
+    for (uint32_t i = 0; i < n_tensors; i++) {
+        if (!same_tensor_view(a.tensors[i], b.tensors[i])) {
+            return false;
+        }
+    }
+    if (a.parts_hint != b.parts_hint || a.tpc_offset != b.tpc_offset || a.n_tok != b.n_tok ||
+        a.items_are_streams != b.items_are_streams || a.deps_declared != b.deps_declared) {
+        return false;
+    }
+    if (a.sync.mode != b.sync.mode || a.sync.n_records != b.sync.n_records ||
+        a.sync.patch_carry != b.sync.patch_carry) {
+        return false;
+    }
+    for (uint32_t r = 0; r < 3; r++) {
+        if (a.sync.rec[r].va != b.sync.rec[r].va || a.sync.rec[r].elems != b.sync.rec[r].elems ||
+            a.sync.rec[r].es != b.sync.rec[r].es) {
+            return false;
+        }
+    }
+    if (a.raw.present != b.raw.present || a.raw.cb_bytes != b.raw.cb_bytes ||
+        a.raw.cb_dev_va != b.raw.cb_dev_va || a.raw.engine_group != b.raw.engine_group ||
+        a.raw.qid != b.raw.qid || a.raw.target_value != b.raw.target_value ||
+        a.raw.cmpt_group_index != b.raw.cmpt_group_index ||
+        a.raw.recipe_base_index != b.raw.recipe_base_index ||
+        a.raw.recipe_base_offset != b.raw.recipe_base_offset || a.raw.cpu_index != b.raw.cpu_index ||
+        a.raw.static_chunks != b.raw.static_chunks ||
+        a.raw.static_ecb_list_eng_offset_chunks != b.raw.static_ecb_list_eng_offset_chunks ||
+        a.raw.single_static_chunk != b.raw.single_static_chunk) {
+        return false;
+    }
+    return true;
+}
+
+}  // namespace
+
 class hlthunk_launcher final : public launcher {
   public:
     explicit hlthunk_launcher(int fd = -1) {
@@ -596,6 +668,24 @@ class hlthunk_launcher final : public launcher {
         batch_scratch_epoch_ = env_on("GGML_GAUDI_BATCH_SCRATCH_EPOCH");
         cs_single_           = env_not_zero("GGML_GAUDI_CS_SINGLE");
         so_per_part_         = env_not_zero("GGML_GAUDI_SO_PER_PART");
+        // h1470: skip the per-op staging upload when the image already resident
+        // in the destination SRAM ring slot is byte-identical. Default ON now:
+        // unset, empty and any value other than exactly "0" are ON; only the
+        // literal "0" is OFF (env_on treats "0" as ON, so it cannot be used
+        // here). Read once here, never on the launch path.
+        {
+            const char * v = ggml::gaudi::knob_getenv("GGML_GAUDI_RESTAGE_SKIP");
+            restage_skip_  = v == nullptr || v[0] == '\0' || strcmp(v, "0") != 0;
+        }
+        // h1470: reuse the built launch (chunk list + resident image) on an
+        // identical descriptor. Opt-in, default OFF: unset, empty and exactly
+        // "0" are OFF, any other non-empty value is ON; only effective when
+        // GGML_GAUDI_RESTAGE_SKIP is on. Read once here, never on the launch
+        // path.
+        {
+            const char * v = ggml::gaudi::knob_getenv("GGML_GAUDI_BUILD_SKIP");
+            build_skip_    = v != nullptr && v[0] != '\0' && strcmp(v, "0") != 0;
+        }
         if (const char * v = ggml::gaudi::knob_getenv("GGML_GAUDI_DECODE_PARTS"); v != nullptr && v[0] != '\0') {
             decode_parts_knob_ = (int64_t) strtoul(v, nullptr, 0);
         }
@@ -697,6 +787,18 @@ class hlthunk_launcher final : public launcher {
                     "[gaudi-batch-closer] early: %llu early / %llu fallback; tailfold: %llu folded / %llu fallback\n",
                     (unsigned long long) closer_early_passes_, (unsigned long long) closer_early_fallbacks_,
                     (unsigned long long) closer_tailfold_passes_, (unsigned long long) closer_tailfold_fallbacks_);
+        }
+        // h1470: staging skip/upload census, printed once at teardown only when
+        // the knob is on (never on the launch path).
+        if (restage_skip_) {
+            if (build_skip_) {
+                fprintf(stderr, "[gaudi-restage] skips: %llu, uploads: %llu, build_skips: %llu\n",
+                        (unsigned long long) restage_skips_, (unsigned long long) restage_uploads_,
+                        (unsigned long long) restage_build_skips_);
+            } else {
+                fprintf(stderr, "[gaudi-restage] skips: %llu, uploads: %llu\n",
+                        (unsigned long long) restage_skips_, (unsigned long long) restage_uploads_);
+            }
         }
         timing_->dump("hlthunk launcher");
         if (timing_on_) {
@@ -888,6 +990,92 @@ class hlthunk_launcher final : public launcher {
     int launch(const gaudi_launch_desc & d) override {
         if (!ready()) {
             return -1;
+        }
+        // h1470 (GGML_GAUDI_BUILD_SKIP, only with GGML_GAUDI_RESTAGE_SKIP): an
+        // identical descriptor reuses the launch already built into the
+        // resident SRAM image. The fast path is an early return in front of the
+        // whole build region; the normal path below is unchanged.
+        // `restage_recordable` is set only in this knob block, so a
+        // fall-through build records its finished launch at the successful
+        // stage.
+        bool restage_recordable = false;
+        if (build_skip_ && restage_skip_) {
+            if (!batch_ && !pipeline_ && d.raw.present == 0 &&
+                !(session_ != nullptr && session_->scal() != nullptr) && !mme_cast_armed_ &&
+                !mme_cast_chain_next_ && !mme_fence_next_tpc_ && !mme_fence_next_fanout_ &&
+                !per_engine_prefix_active() && restage_launch_.valid &&
+                restage_launch_.decode_parts == decode_parts_for_graph() &&
+                same_launch_desc(d, restage_launch_.desc)) {
+                restage_build_skips_++;
+                const auto & chunks = restage_launch_.chunks;
+                GGML_GAUDI_PROF_SPAN(prof_pass, "pass", d.kernel_name, (long) chunks.size(),
+                                     (long) restage_launch_.parts, -1);
+                scoped_timing compute_t(timing_->compute, timing_on_);
+                if (restage_launch_.group_cs) {
+                    const uint64_t seq = session_->submit_at_group(chunks.data(), (uint32_t) chunks.size());
+                    if (seq == 0) {
+                        GGML_LOG_ERROR("ggml-gaudi: group launch of %s: submit rejected (%u chunks)\n",
+                                       d.kernel_name, (uint32_t) chunks.size());
+                        return -1;
+                    }
+                    if (pipeline_) {
+                        pending_.push_back(seq);
+                        sram_ring_next_ = (sram_ring_next_ + 1) % sram_ring_;
+                        return 0;
+                    }
+                    uint32_t   st  = 0;
+                    const bool wok = session_->wait(seq, hlthunk_session::default_timeout_us, &st);
+                    if (!wok) {
+                        GGML_LOG_ERROR(
+                            "ggml-gaudi: group launch of %s: CS %llu not completed (status %u,"
+                            " %u chunks)\n",
+                            d.kernel_name, (unsigned long long) seq, st, (uint32_t) chunks.size());
+                        return -1;
+                    }
+                } else {
+                    bool                  ok = true;
+                    std::vector<uint64_t> seqs(chunks.size(), 0);
+                    for (uint32_t i = 0; i < chunks.size() && ok; i++) {
+                        seqs[i] = session_->submit_at(chunks[i].cb_va, chunks[i].cb_size, chunks[i].qid);
+                        ok      = seqs[i] != 0;
+                    }
+                    if (pipeline_) {
+                        for (uint32_t i = 0; i < chunks.size(); i++) {
+                            if (seqs[i] != 0) {
+                                pending_.push_back(seqs[i]);
+                            }
+                        }
+                        sram_ring_next_ = (sram_ring_next_ + 1) % sram_ring_;
+                        return ok ? 0 : -1;  // synchronize() drains what was submitted
+                    }
+                    if (!ok) {
+                        return -1;
+                    }
+                    for (uint32_t i = 0; i < chunks.size() && ok; i++) {
+                        ok = session_->wait(seqs[i], hlthunk_session::default_timeout_us);
+                        if (!ok) {
+                            GGML_LOG_ERROR("ggml-gaudi: launch of %s failed (part %u, seq %llu)\n",
+                                           d.kernel_name, i, (unsigned long long) seqs[i]);
+                        }
+                    }
+                    if (!ok) {
+                        return -1;
+                    }
+                }
+                launches_++;
+                timing_->launches++;
+                scratch_epoch_++;
+                return 0;
+            }
+            // Fall through to the normal build. The resident SRAM image may be
+            // overwritten (or an image-shaping flag changed), so the cached
+            // entry is no longer a safe fast-path candidate; a clean build below
+            // re-records it at its stage.
+            restage_launch_.valid = false;
+            restage_recordable = !batch_ && !pipeline_ && d.raw.present == 0 &&
+                                 !(session_ != nullptr && session_->scal() != nullptr) &&
+                                 !mme_cast_armed_ && !mme_cast_chain_next_ && !mme_fence_next_tpc_ &&
+                                 !mme_fence_next_fanout_ && !per_engine_prefix_active();
         }
         // h579: the l_pre internal split (inert unless GGML_GAUDI_LPRE_SPLIT).
         // The marks partition the l_pre interval; h579_start also times the
@@ -1545,13 +1733,21 @@ class hlthunk_launcher final : public launcher {
                             return -1;
                         }
                     } else if (!batch_) {
-                        slot = so_slot[dslot]++;
-                        if (slot >= so_slots_max) {
-                            GGML_LOG_ERROR(
-                                "ggml-gaudi: SO slot %u on dcore %u is past the %u-slot "
-                                "budget; refusing the launch\n",
-                                slot, dslot, so_slots_max);
-                            return -1;
+                        if (restage_skip_) {
+                            // h1470: a pinned SOB slot keeps the staged image
+                            // byte-identical across launches so the
+                            // resident-image compare can hit; the counter is
+                            // left alone.
+                            slot = 0;
+                        } else {
+                            slot = so_slot[dslot]++;
+                            if (slot >= so_slots_max) {
+                                GGML_LOG_ERROR(
+                                    "ggml-gaudi: SO slot %u on dcore %u is past the %u-slot "
+                                    "budget; refusing the launch\n",
+                                    slot, dslot, so_slots_max);
+                                return -1;
+                            }
                         }
                     }
                     // S13-B: batch mode with the arena keeps slot 0. The
@@ -2232,14 +2428,60 @@ class hlthunk_launcher final : public launcher {
             GGML_GAUDI_PROF_SPAN(prof_stage, "stage", d.kernel_name, (long) stage_off, -1, -1);
             scoped_timing t(timing_->stage, timing_on_);
             const size_t  stage_bytes = stage_off;  // packed extent, see stage_off above
-            const bool    staged      = staging_ready_ ? session_->staging_upload(stage_buf_, sram_base, stage_bytes) :
-                                                         session_->copy_h2d_direct(sram_base, stage_image, stage_bytes);
+            bool          staged      = true;
+            bool          skipped     = false;
+            if (restage_skip_) {
+                // h1470: compare against the copy of what was last staged into
+                // this ring slot; identical bytes mean the destination SRAM
+                // already holds the image.
+                if (restage_images_.size() < (size_t) sram_ring_) {
+                    restage_images_.resize(sram_ring_);
+                }
+                if (ring_slot < restage_images_.size()) {
+                    const restage_image & prev = restage_images_[ring_slot];
+                    if (prev.valid && prev.bytes.size() == stage_bytes &&
+                        (stage_bytes == 0 || memcmp(prev.bytes.data(), stage_image, stage_bytes) == 0)) {
+                        skipped = true;
+                        restage_skips_++;
+                    }
+                }
+            }
+            if (!skipped) {
+                staged = staging_ready_ ? session_->staging_upload(stage_buf_, sram_base, stage_bytes) :
+                                          session_->copy_h2d_direct(sram_base, stage_image, stage_bytes);
+                if (staged && restage_skip_ && ring_slot < restage_images_.size()) {
+                    restage_image & prev = restage_images_[ring_slot];
+                    prev.bytes.assign(stage_image, stage_image + stage_bytes);
+                    prev.valid = true;
+                    restage_uploads_++;
+                }
+            }
             if (!staged) {
                 GGML_LOG_ERROR(
                     "ggml-gaudi: %s: CB staging failed (%u parts, %u sram parts, "
                     "persistent=%d, sram_base=0x%llx, ring slot %u)\n",
                     d.kernel_name, parts, sram_parts_, (int) staging_ready_, (unsigned long long) sram_base, ring_slot);
                 return -1;
+            }
+        }
+
+        // h1470: record the finished launch for BUILD_SKIP. A clean non-batch
+        // build only; the stage succeeded, so the chunks and the resident image
+        // at slot 0 agree. The descriptor's kernel_name pointer is owned by the
+        // caller, so the entry keeps its own copy.
+        if (restage_recordable) {
+            const char * kn     = d.kernel_name != nullptr ? d.kernel_name : "";
+            const size_t kn_len = strnlen(kn, sizeof(restage_launch_.kernel_name));
+            if (kn_len < sizeof(restage_launch_.kernel_name)) {
+                memcpy(restage_launch_.kernel_name, kn, kn_len + 1);
+                restage_launch_.desc             = d;
+                restage_launch_.desc.kernel_name = restage_launch_.kernel_name;
+                restage_launch_.chunks           = chunks;
+                restage_launch_.parts            = parts;
+                restage_launch_.decode_parts     = decode_parts_for_graph();
+                restage_launch_.group_cs         = group_cs;
+                restage_launch_.stage_bytes      = stage_off;
+                restage_launch_.valid            = true;
             }
         }
 
@@ -8292,6 +8534,36 @@ class hlthunk_launcher final : public launcher {
     std::vector<uint32_t>                       tpc_ids_;            // linear TPC indices (0..23) in use
     hlthunk_session::staging_buffer             stage_buf_;          // persistent launch staging image
     bool                                        staging_ready_       = false;
+    // h1470: per-op staging upload skip (GGML_GAUDI_RESTAGE_SKIP, default ON):
+    // host copy of the last image staged into each SRAM ring slot, so a
+    // byte-identical image can skip the upload. Empty and never touched while
+    // the knob is off.
+    struct restage_image {
+        std::vector<uint8_t> bytes;
+        bool                 valid = false;
+    };
+    bool                                        restage_skip_        = false;  // cached GGML_GAUDI_RESTAGE_SKIP
+    std::vector<restage_image>                  restage_images_;                // per SRAM ring slot
+    uint64_t                                    restage_skips_       = 0;
+    uint64_t                                    restage_uploads_     = 0;
+    // h1470: reuse the built launch (GGML_GAUDI_BUILD_SKIP, opt-in, only with
+    // RESTAGE_SKIP): the single launch built from a descriptor, reused when the
+    // next launch's descriptor is identical (same_launch_desc). kernel_name is
+    // an owned copy so the cached descriptor never points at a caller's storage.
+    static constexpr size_t restage_kernel_name_max = 128;
+    struct restage_launch {
+        gaudi_launch_desc                   desc         = {};
+        char                                kernel_name[restage_kernel_name_max] = {};
+        std::vector<hlthunk_session::cb_at> chunks;
+        uint32_t                            parts        = 0;
+        uint32_t                            decode_parts = 0;
+        bool                                group_cs     = false;
+        size_t                              stage_bytes  = 0;
+        bool                                valid        = false;
+    };
+    bool                                        build_skip_          = false;  // cached GGML_GAUDI_BUILD_SKIP
+    restage_launch                              restage_launch_;
+    uint64_t                                    restage_build_skips_ = 0;
     size_t                                      launches_            = 0;
     FILE *                                      img_hash_f_          = nullptr;  // S13 probe (GGML_GAUDI_IMG_HASH)
     const char *                                img_hash_path_       = nullptr;  // h1327: read once at init

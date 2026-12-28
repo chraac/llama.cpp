@@ -420,9 +420,36 @@ static uint32_t expected_kernel_text_size() {
     return load_tpc_elf(buf.data(), buf.size(), probe, err) ? probe.tpc_binary_size : 0;
 }
 
+// h1470: save/restore one backend knob around a test that overrides it, so an
+// externally supplied value (e.g. a both-knobs-off gate) still reaches every
+// other test in the binary.
+struct knob_guard {
+    const char * name;
+    bool         had = false;
+    std::string  saved;
+    explicit knob_guard(const char * n) : name(n) {
+        if (const char * v = ggml::gaudi::env_snapshot::instance().find(n)) {
+            had   = true;
+            saved = v;
+        }
+    }
+    ~knob_guard() {
+        if (had) {
+            env_writer::setenv(name, saved.c_str(), 1);
+        } else {
+            env_writer::unsetenv(name);
+        }
+    }
+};
+
 TEST_F(HlthunkLauncherTest, LaunchSequenceJournaledAndUploadHappensOnce) {
     // single-CTA form: one CB per launch(), which the journal contract below
     // asserts. Partitioning is covered by PartitionedLaunchUsesOneCbPerTpc.
+    // h1470: GGML_GAUDI_RESTAGE_SKIP now defaults ON and skips a byte-identical
+    // restage, so this test (one CB staging copy per launch) opts out before
+    // the launcher is constructed — the knob is read once there.
+    knob_guard restage_guard("GGML_GAUDI_RESTAGE_SKIP");
+    env_writer::setenv("GGML_GAUDI_RESTAGE_SKIP", "0", 1);
     env_writer::setenv("GGML_GAUDI_TPC_PARTS", "1", 1);
     std::unique_ptr<launcher> l{ create_launcher(launch_mode::HLTHUNK) };
     ASSERT_NE(l, nullptr);
@@ -485,6 +512,73 @@ TEST_F(HlthunkLauncherTest, LaunchSequenceJournaledAndUploadHappensOnce) {
     EXPECT_EQ(uploads, 1u) << "kernel ELF must upload once across launches";
     EXPECT_EQ(launches, 2u);
     EXPECT_EQ(copies, 2u) << "one CB staging copy per launch";
+}
+
+// h1470: GGML_GAUDI_RESTAGE_SKIP is default ON: two identical per-op launches
+// stage the launch image once. The first launch copies its CB image into SRAM;
+// the second finds the same ring slot holding the same bytes and skips the
+// upload. The [gaudi-restage] census prints only at launcher teardown and this
+// file has no observer for it, so the stub journal carries the copy count.
+TEST_F(HlthunkLauncherTest, RepeatedIdenticalLaunchStagesOnce) {
+    // The shipped default is what this test pins: clear ambient knob arms
+    // (restored on exit) before the launcher reads them in its constructor.
+    knob_guard restage_guard("GGML_GAUDI_RESTAGE_SKIP");
+    knob_guard build_guard("GGML_GAUDI_BUILD_SKIP");
+    knob_guard parts_guard("GGML_GAUDI_TPC_PARTS");
+    env_writer::unsetenv("GGML_GAUDI_RESTAGE_SKIP");
+    env_writer::unsetenv("GGML_GAUDI_BUILD_SKIP");
+    env_writer::setenv("GGML_GAUDI_TPC_PARTS", "1", 1);
+    std::unique_ptr<launcher> l{ create_launcher(launch_mode::HLTHUNK) };
+    ASSERT_NE(l, nullptr);
+
+    gaudi_launch_desc d = {};
+    d.kernel_name        = "ggml_add_f32";
+    d.index_space[0]     = 64;
+    d.n_inputs           = 2;
+    d.n_outputs          = 1;
+    for (int i = 0; i < 3; i++) {
+        d.tensors[i].device_addr  = 0xA0000000ull + (uint64_t) i * 0x100000;
+        d.tensors[i].dims[0]      = 4096;
+        d.tensors[i].element_size = 4;
+    }
+
+    const uint32_t text_size = expected_kernel_text_size();
+    auto count_stage_copies = [&]() {
+        uint32_t copies = 0;
+        for (uint32_t i = 0; i < journal.count(); i++) {
+            const ggml_gaudi_stub_journal_entry * e = journal.get(i);
+            EXPECT_NE(e, nullptr);
+            if (e != nullptr && count_opcodes(e, PACKET_LIN_DMA) == 1 &&
+                (text_size == 0 || e->lin_dma_size != text_size)) {
+                copies++;  // launch-CB staging copy
+            }
+        }
+        return copies;
+    };
+    auto count_launches = [&]() {
+        uint32_t launches = 0;
+        for (uint32_t i = 0; i < journal.count(); i++) {
+            const ggml_gaudi_stub_journal_entry * e = journal.get(i);
+            EXPECT_NE(e, nullptr);
+            if (e != nullptr && count_opcodes(e, PACKET_WREG_BULK) == 1) {
+                launches++;
+            }
+        }
+        return launches;
+    };
+
+    ASSERT_EQ(l->launch(d), 0);
+    ASSERT_EQ(l->synchronize(), 0);
+    const uint32_t first_copies = count_stage_copies();
+    EXPECT_EQ(first_copies, 1u) << "the first launch stages its CB image once";
+
+    journal.reset();
+    ASSERT_EQ(l->launch(d), 0);
+    ASSERT_EQ(l->synchronize(), 0);
+    const uint32_t second_copies = count_stage_copies();
+    EXPECT_EQ(second_copies, 0u) << "the second identical launch skips the byte-identical restage";
+    EXPECT_EQ(count_launches(), 1u) << "the second launch still submits its compute CB";
+    EXPECT_EQ(first_copies + second_copies, 1u) << "two identical launches stage once";
 }
 
 // h1317 Item 36: the scal-pass default for GGML_GAUDI_TPC_LAUNCH_FORM. The
