@@ -723,6 +723,19 @@ bool mme_mul_mat_kxn_claim(ggml::gaudi::launcher & l,
                            uint32_t k,
                            uint32_t n_tok);
 
+// h1472: the Q8_0 KxN strip sibling (GGML_GAUDI_Q8_KXN, default AUTO: strips
+// only when n_tok > 256; exact "0" is off; any other value forces all
+// n_tok > 1). Reads the same natural plane as the Q8 GEMV through
+// gaudi_q8_0_repack, so it needs the dispatch state's arena. Every guard
+// refuses before any side effect; a refusal falls through to the TPC Q8 path.
+bool mme_mul_mat_q8_kxn_claim(ggml::gaudi::launcher & l,
+                              ggml::gaudi::gaudi_dispatch_state & state,
+                              const struct ggml_tensor * w,
+                              struct ggml_tensor * dst,
+                              uint32_t n,
+                              uint32_t k,
+                              uint32_t n_tok);
+
 // h1403: the native FP8 E4M3 MUL_MAT claim (GGML_GAUDI_FP8, default ON since
 // h1411; GGML_GAUDI_FP8=0 opts out):
 // activation quant (static input scale or dynamic amax/240) -> MME fp8_143

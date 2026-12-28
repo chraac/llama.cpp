@@ -21,6 +21,10 @@
 // GGML_GAUDI_Q4_KXN is the other three-state selector (auto / off / force),
 // kxn_mode in gaudi-kxn-strip.h: unset/empty/"auto" = auto, "0" = off, any
 // other non-empty value = force.
+// GGML_GAUDI_Q8_KXN is the Q8_0 strip sibling's three-state selector
+// (h1472): unset/empty/"auto" = auto (engage only when n_tok > 256, the
+// kKxnQ8AutoMinTok = 257 floor), exactly "0" = off, any other non-empty value
+// = force for every n_tok > 1.
 // GGML_GAUDI_Q4_KXN_STRIP_ROWS is the strip width (uint32_t): unset/empty/
 // "auto"/"full"/"0" = 0 (one strip over all n rows, the h1397 default); the
 // literal "half" = kKxnStripRowsHalf (two equal n/2 strips run as one K=2
@@ -234,6 +238,14 @@ class ops_knobs {
     // "not off" helper.
     kxn_mode         q4_kxn_mode() const { return q4_kxn_mode_; }
     bool             q4_kxn() const { return q4_kxn_mode_ != kxn_mode::off; }
+    // h1472: the Q8_0 multi-token KxN on-the-fly strip route, three-state and
+    // DEFAULT AUTO: unset, empty or exactly "auto" is auto_ (strips only when
+    // n_tok > 256, kKxnQ8AutoMinTok = 257; the user's floor); exactly "0" is
+    // off; any other non-empty value is force (strips for every n_tok > 1, the
+    // A/B control override). Read once in the constructor; the dispatch seam
+    // reads only this member. q8_kxn() is the "not off" helper.
+    kxn_mode         q8_kxn_mode() const { return q8_kxn_mode_; }
+    bool             q8_kxn() const { return q8_kxn_mode_ != kxn_mode::off; }
     // h1397: the strip width for the KxN strip route. 0 is one full-M strip
     // (the default: the single strip dominates 4096-row strips at every
     // n_tok); kKxnStripRowsHalf ("half", h1400) is the two-equal-strip K=2
@@ -573,6 +585,15 @@ class ops_knobs {
                            : std::strcmp(v, "0") == 0                                   ? kxn_mode::off
                                                                                         : kxn_mode::force;
         }
+        // h1472: Q8_KXN: three-state, default AUTO, with the n_tok > 256
+        // floor in kxn_q8_claim_guards. Unset, empty or exactly "auto" is
+        // auto_; exactly "0" is off; any other non-empty text is force.
+        {
+            const char * v = str("GGML_GAUDI_Q8_KXN");
+            q8_kxn_mode_   = v == nullptr || v[0] == '\0' || std::strcmp(v, "auto") == 0 ? kxn_mode::auto_
+                           : std::strcmp(v, "0") == 0                                   ? kxn_mode::off
+                                                                                        : kxn_mode::force;
+        }
         // h1397: Q4_KXN_STRIP_ROWS: unset/empty/"auto"/"full"/"0" is 0 (one
         // full-M strip, the default); the literal "half" is the h1400 two-equal
         // strip K=2 pair sentinel; a positive decimal multiple of 512 is that
@@ -748,6 +769,7 @@ class ops_knobs {
     bool             cast_unroll_          = false;
     kxn_mode         q4_kxn_mode_         = kxn_mode::auto_;
     uint32_t         q4_kxn_strip_rows_   = 0u;
+    kxn_mode         q8_kxn_mode_         = kxn_mode::auto_;
     const char *     gemv_sp_kernel_       = nullptr;
     bool             cpy_packed_           = true;
     const char *     fa_kernel_            = "ggml_flash_attn_ext_f32_chains2";
