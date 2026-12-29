@@ -51,7 +51,7 @@
 // h1472: the Q8_0 sibling (GGML_GAUDI_Q8_KXN) reads the Q8_0 natural plane
 // (the decode GEMV's w_q / w_d, one byte per weight) through the same strip
 // decomposition and the same serial chain, with the user's floor: AUTO engages
-// only when n_tok > 256 (kKxnQ8AutoMinTok = 257); exact "0" is off; any other
+// only when n_tok >= 32 (kKxnQ8AutoMinTok = 32); exact "0" is off; any other
 // non-empty value forces every n_tok > 1. It adds the kernel's own
 // row0 % 256 == 0 requirement (already implied by the 512-row strip base) and
 // its own volumes: n_pad = ceil(n/256)*256 (the natural plane's 256-row
@@ -78,9 +78,10 @@
 namespace ggml::gaudi {
 
 inline constexpr uint32_t kKxnAutoMinTok         = 128u;   // AUTO engages the Q4 strip route from this n_tok
-// h1472: the Q8_0 strip route's AUTO floor (the user's decision): engage only
-// when n_tok > 256, i.e. from 257 tokens on. 256 itself stays on the TPC path.
-inline constexpr uint32_t kKxnQ8AutoMinTok       = 257u;
+// h1472: the Q8_0 strip route's AUTO floor: engage when n_tok >= 32 (h1476
+// moved the floor from 257 to 32 after the 27B Q8 sweep found the strip route
+// faster from 32 tokens on; below 32 it stays on the TPC/copy path).
+inline constexpr uint32_t kKxnQ8AutoMinTok       = 32u;
 // The legacy fixed split width (the h1392-h1396 5-strip 27B decomposition);
 // GGML_GAUDI_Q4_KXN_STRIP_ROWS=4096 selects it. The default is 0 = one
 // full-M strip (kxn_strip_decompose's strip_rows == 0).
@@ -373,7 +374,7 @@ inline kxn_refusal kxn_claim_guards(const kxn_guard_inputs & g) {
 }
 
 // h1472: the Q8_0 strip sibling's guard set. Same order and spirit as the Q4
-// guards above, with the Q8 floor (n_tok > 256 in AUTO), the Q8 weight type
+// guards above, with the Q8 floor (n_tok >= 32 in AUTO), the Q8 weight type
 // and the Q8 natural-plane volumes (one byte per weight, 256-row n_pad).
 enum class kxn_q8_refusal : uint8_t {
     ok = 0,
@@ -408,7 +409,7 @@ inline const char * kxn_q8_refusal_name(kxn_q8_refusal r) {
         case kxn_q8_refusal::knob_off:
             return "knob off";
         case kxn_q8_refusal::n_tok_below_auto:
-            return "n_tok below the Q8 auto floor (<= 256)";
+            return "n_tok below the Q8 auto floor (< 32)";
         case kxn_q8_refusal::n_tok_le_1:
             return "n_tok <= 1";
         case kxn_q8_refusal::weight_type:
