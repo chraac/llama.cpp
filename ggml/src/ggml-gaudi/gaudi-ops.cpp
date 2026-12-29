@@ -4812,7 +4812,20 @@ bool mme_mul_mat_q8_kxn_claim(ggml::gaudi::launcher &                  l,
         const mme::seam_operands ops   = { a16_va, b_va, c_va, mme_sob32, /*bind_sob=*/true };
         gaudi_raw_dispatch       raw{};
         std::string              err;
-        if (!mme_prepare_fp16_ab(l, shape, ops, &raw, mme::desc_dtype::fp16, &err, /*fence=*/true, trace)) {
+        // h1477: opt the Q8 strip claim into CB residency (the same
+        // GGML_GAUDI_MME_CB_RESIDENT gate the dense claim uses; "0" keeps the
+        // legacy shared slot-3 path byte for byte) and time the prepare call.
+        mme::mme_strip_prepare_result resident_result;
+        const auto                    prep_t0  = std::chrono::steady_clock::now();
+        const bool                    prepared = mme_prepare_fp16_ab(
+            l, shape, ops, &raw, mme::desc_dtype::fp16, &err, /*fence=*/true, trace,
+            /*recipe_base_offset=*/0x820, /*cb_override_va=*/0, /*cb_override_bytes=*/0, /*fast_moe=*/false,
+            /*allow_resident=*/true, &resident_result);
+        const auto prep_t1 = std::chrono::steady_clock::now();
+        mme::mme_strip_prepare_note(
+            (uint64_t) std::chrono::duration_cast<std::chrono::nanoseconds>(prep_t1 - prep_t0).count(),
+            resident_result);
+        if (!prepared) {
             gaudi_launcher_clear_pending_mme(l);
             GGML_LOG_ERROR("ggml-gaudi: mme-mulmat seam: Q8 strip claim: prepare strip %u: %s\n", si,
                            err.empty() ? "(no reason)" : err.c_str());

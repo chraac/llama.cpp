@@ -356,6 +356,65 @@ struct mme_resident_cb_builder : mme_cb_resident_builder {
     }
 };
 
+// h1477: strip-claim host instrumentation (the Q8 strip prepare). The claim
+// loop times its mme_prepare_fp16_ab call with one steady_clock pair and
+// records the residency acquire outcome; one summary line prints at process
+// teardown. A namespace-scope inline variable so the line emits even in a
+// process that made zero calls (the ops_on battery). No environment reads.
+struct mme_strip_prepare_stats {
+    uint64_t calls           = 0;
+    uint64_t total_ns        = 0;
+    uint64_t hits            = 0;
+    uint64_t inserted        = 0;
+    uint64_t table_full      = 0;
+    uint64_t allocate_failed = 0;
+    uint64_t upload_failed   = 0;
+    uint64_t build_failed    = 0;
+    uint64_t skipped         = 0;  // resident branch not entered (knob off / not eligible)
+
+    ~mme_strip_prepare_stats() {
+        const uint64_t fallbacks = table_full + allocate_failed + upload_failed;
+        const double   total_us  = (double) total_ns / 1000.0;
+        const double   mean_us   = calls != 0 ? total_us / (double) calls : 0.0;
+        std::fprintf(stderr,
+                     "strip mme prepare: %llu calls, %.1f us total, %.3f us/call mean, hits=%llu, inserted=%llu, "
+                     "fallbacks=%llu, table_full=%llu, allocate_failed=%llu, upload_failed=%llu, build_failed=%llu, "
+                     "skipped=%llu\n",
+                     (unsigned long long) calls, total_us, mean_us, (unsigned long long) hits,
+                     (unsigned long long) inserted, (unsigned long long) fallbacks,
+                     (unsigned long long) table_full, (unsigned long long) allocate_failed,
+                     (unsigned long long) upload_failed, (unsigned long long) build_failed,
+                     (unsigned long long) skipped);
+    }
+};
+
+inline mme_strip_prepare_stats g_strip_prepare_stats;
+
+// Outcome of one strip prepare's residency branch: attempted == false when
+// the resident path was not entered (knob off / launcher not eligible).
+struct mme_strip_prepare_result {
+    bool                   attempted = false;
+    mme_cb_resident_status status    = mme_cb_resident_status::table_full;
+};
+
+inline void mme_strip_prepare_note(uint64_t elapsed_ns, const mme_strip_prepare_result & r) noexcept {
+    mme_strip_prepare_stats & s = g_strip_prepare_stats;
+    s.calls++;
+    s.total_ns += elapsed_ns;
+    if (!r.attempted) {
+        s.skipped++;
+        return;
+    }
+    switch (r.status) {
+        case mme_cb_resident_status::hit: s.hits++; break;
+        case mme_cb_resident_status::inserted: s.inserted++; break;
+        case mme_cb_resident_status::table_full: s.table_full++; break;
+        case mme_cb_resident_status::allocate_failed: s.allocate_failed++; break;
+        case mme_cb_resident_status::build_failed: s.build_failed++; break;
+        case mme_cb_resident_status::upload_failed: s.upload_failed++; break;
+    }
+}
+
 // The card half (defined below, inline): bind -> build/publish both CBs into
 // the launcher's scratch -> gaudi_dispatch_ecb_raw (static_chunks = 2, engine
 // offset 1, ssc = 1) -> wait for the engine's sync object to move. `wall_us`
@@ -623,7 +682,8 @@ inline bool mme_prepare_fp16_sense(launcher & l, const mme::desc_shape & shape, 
                                    bool fence, bool trace, bool w_transposed,
                                    uint32_t recipe_base_offset = 0x820, uint64_t cb_override_va = 0,
                                    uint32_t cb_override_bytes = 0, bool fast_moe = false,
-                                   bool allow_resident = false) {
+                                   bool allow_resident = false,
+                                   mme::mme_strip_prepare_result * strip_result = nullptr) {
     const int fd = l.device_fd();
     auto fail = [&](const char * what) {
         if (error != nullptr) {
@@ -667,6 +727,10 @@ inline bool mme_prepare_fp16_sense(launcher & l, const mme::desc_shape & shape, 
         mme_resident_cb_builder builder;
         builder.trace = trace;
         const mme_cb_resident_result res = gaudi_launcher_mme_cb_resident_acquire(l, key, builder);
+        if (strip_result != nullptr) {
+            strip_result->attempted = true;
+            strip_result->status    = res.status;
+        }
         if (res.status == mme_cb_resident_status::hit || res.status == mme_cb_resident_status::inserted) {
             if (!gaudi_launcher_mme_resident_pending(l, res.token, res.digest)) {
                 return fail("CB image stash failed");
@@ -766,18 +830,22 @@ inline bool mme_prepare_fp16_abt(launcher & l, const mme::desc_shape & shape, co
                                  gaudi_raw_dispatch * raw, mme::desc_dtype dtype, std::string * error,
                                  bool fence = true, bool trace = true, uint32_t recipe_base_offset = 0x820,
                                  uint64_t cb_override_va = 0, uint32_t cb_override_bytes = 0, bool fast_moe = false,
-                                 bool allow_resident = false) {
+                                 bool allow_resident = false,
+                                 mme::mme_strip_prepare_result * strip_result = nullptr) {
     return mme_prepare_fp16_sense(l, shape, ops, raw, dtype, error, fence, trace, /*w_transposed=*/true,
-                                  recipe_base_offset, cb_override_va, cb_override_bytes, fast_moe, allow_resident);
+                                  recipe_base_offset, cb_override_va, cb_override_bytes, fast_moe, allow_resident,
+                                  strip_result);
 }
 
 inline bool mme_prepare_fp16_ab(launcher & l, const mme::desc_shape & shape, const mme::seam_operands & ops,
                                 gaudi_raw_dispatch * raw, mme::desc_dtype dtype, std::string * error,
                                 bool fence = true, bool trace = true, uint32_t recipe_base_offset = 0x820,
                                 uint64_t cb_override_va = 0, uint32_t cb_override_bytes = 0, bool fast_moe = false,
-                                bool allow_resident = false) {
+                                bool allow_resident = false,
+                                mme::mme_strip_prepare_result * strip_result = nullptr) {
     return mme_prepare_fp16_sense(l, shape, ops, raw, dtype, error, fence, trace, /*w_transposed=*/false,
-                                  recipe_base_offset, cb_override_va, cb_override_bytes, fast_moe, allow_resident);
+                                  recipe_base_offset, cb_override_va, cb_override_bytes, fast_moe, allow_resident,
+                                  strip_result);
 }
 
 bool gaudi_launcher_mme_in_pass_ready(launcher & l);
