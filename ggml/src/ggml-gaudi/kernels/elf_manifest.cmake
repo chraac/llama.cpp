@@ -102,10 +102,11 @@ set(ELF_MANIFEST_ROWS
     # no sim test by design.
     "dequant_q4_0_f16_blk128_dhoist|1|0|-||-1||||1"
     # h1472 Item 0: the Q8_0 natural-plane -> f16 strip body (kernels/), the
-    # Q8_0 MME candidate for the bring-up rung DQ8B. Card-only probe, loaded by
-    # name from dequant_q8_0_f16 (GAUDI_DQ8B_KERNEL); no glue blob, no sim test
-    # by design.
-    "dequant_q8_0_f16|1|0|-||-1||||1"
+    # Q8_0 MME candidate for the bring-up rung DQ8B. h1477: the product body is
+    # the mac-permutation r2 body (one-directional zero sign only); direct-ELF
+    # sim twin tests/dequant_q8_0_f16_test.cpp. Card-only, loaded by name from
+    # dequant_q8_0_f16 (GAUDI_DQ8B_KERNEL); no glue blob.
+    "dequant_q8_0_f16|1|0|-|dequant_q8_0_f16|-1||||1"
     # h1441 Item 0: the fused hyper-connection combine (GGML_OP_DSV4_HC_POST,
     # comb == nullptr). Own ELF, 3 in / 1 out; glue + sim twin
     # tests/dsv4_hc_post_f32_test.cpp; dispatched only with GGML_GAUDI_HC_POST.

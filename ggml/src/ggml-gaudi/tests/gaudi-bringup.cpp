@@ -29241,9 +29241,18 @@ int rung_dequant_q4_0_f16_blk128() {
 // is the strip in the MME `ab` B layout {rows, K} with dim0 = rows fastest
 // (element (r, k) at k*rows + r).  Every element is compared bit-for-bit
 // against ggml's dequantize_row_q8_0 + ggml_fp32_to_fp16 on the original Q8_0
-// rows; negative-zero reference elements are counted and must match; a 1 KiB
-// slack past the strip must stay untouched.  Requires row0 % 256 == 0 (the
-// four shapes use the strip contract's 512) and rows % 128 == 0.  Card-only.
+// rows.  h1477 macperm r2 (the shipped body) differs from the reference only
+// in one direction: an exact-zero product that the reference reports as -0
+// (0x8000) becomes +0 (0x0000) (TPC f32 multiply flushes negative*0 to +0).
+// Mismatches are classified per element into three buckets:
+//   (a) ref 0x8000 -> kernel 0x0000   allowed, counted
+//   (b) ref 0x0000 -> kernel 0x8000   forbidden, must be 0
+//   (c) anything else (incl. any NaN/Inf mismatch)  forbidden, must be 0
+// NaN and +-Inf counts are reported separately for the reference and the
+// kernel and must match.  The first few offending elements of (b)/(c) print
+// (strip element index, r, k, ref bits, kernel bits).  A 1 KiB slack past the
+// strip must stay untouched.  Requires row0 % 256 == 0 (the four shapes use
+// the strip contract's 512) and rows % 128 == 0.  Card-only.
 //   GAUDI_DQ8B_RUNS    timed launches per shape (default 30)
 //   GAUDI_DQ8B_WARMUP  warmup launches (default 5)
 //   GAUDI_DQ8B_KERNEL  dequant kernel ELF name selector (default dequant_q8_0_f16)
@@ -29405,7 +29414,12 @@ int rung_dequant_q8_0_f16() {
             hlthunk_memory_unmap(fd, o_va); hlthunk_device_memory_free(fd, o_h);
             delete l; hlthunk_close(fd); return 1;
         }
-        uint64_t checked = 0, bad = 0, slack_bad = 0, negzero_ref = 0, negzero_bad = 0;
+        uint64_t checked = 0, slack_bad = 0, negzero_ref = 0;
+        uint64_t bucket_a = 0;  // ref -0 (0x8000) -> kernel +0 (0x0000): allowed
+        uint64_t bucket_b = 0;  // ref +0 (0x0000) -> kernel -0 (0x8000): forbidden
+        uint64_t bucket_c = 0;  // every other bit difference (incl. NaN/Inf): forbidden
+        uint64_t ref_nan = 0, ref_pinf = 0, ref_ninf = 0;
+        uint64_t got_nan = 0, got_pinf = 0, got_ninf = 0;
         std::vector<block_q8_0> row_blk(B);
         std::vector<float>      ref(K);
         for (uint32_t rl = 0; rl < rows; rl++) {
@@ -29413,20 +29427,46 @@ int rung_dequant_q8_0_f16() {
             memcpy(row_blk.data(), src_host.data() + (size_t) r * row_bytes, row_bytes);
             dequantize_row_q8_0(row_blk.data(), ref.data(), (int64_t) K);
             for (uint32_t k = 0; k < K; k++) {
-                const uint16_t want = (uint16_t) ggml_fp32_to_fp16(ref[k]);
-                const uint16_t have = got[(size_t) k * rows + rl];
-                const bool     negzero = (want == 0x8000u);
-                if (negzero) {
+                const uint16_t want  = (uint16_t) ggml_fp32_to_fp16(ref[k]);
+                const size_t   idx   = (size_t) k * rows + rl;
+                const uint16_t have  = got[idx];
+                const bool     want_nan = (want & 0x7C00u) == 0x7C00u && (want & 0x03FFu) != 0u;
+                const bool     want_inf = (want & 0x7FFFu) == 0x7C00u;
+                const bool     have_nan = (have & 0x7C00u) == 0x7C00u && (have & 0x03FFu) != 0u;
+                const bool     have_inf = (have & 0x7FFFu) == 0x7C00u;
+                if (want_nan) {
+                    ref_nan++;
+                } else if (want_inf) {
+                    if ((want & 0x8000u) != 0u) { ref_ninf++; } else { ref_pinf++; }
+                }
+                if (have_nan) {
+                    got_nan++;
+                } else if (have_inf) {
+                    if ((have & 0x8000u) != 0u) { got_ninf++; } else { got_pinf++; }
+                }
+                if (want == 0x8000u) {
                     negzero_ref++;
                 }
                 if (have != want) {
-                    if (bad < 8) {
-                        printf("[DQ8B] %ux%u row0=%u r=%u k=%u: got 0x%04x want 0x%04x\n",
-                               total_rows, K, row0, r, k, have, want);
-                    }
-                    bad++;
-                    if (negzero) {
-                        negzero_bad++;
+                    if (want == 0x8000u && have == 0x0000u) {
+                        // (a) accepted one-directional h1477 r2 deviation
+                        bucket_a++;
+                    } else if (want == 0x0000u && have == 0x8000u) {
+                        // (b) forbidden reverse sign
+                        if (bucket_b < 8) {
+                            printf("[DQ8B OFFEND] shape %ux%u bucket=b idx=%llu r=%u k=%u "
+                                   "ref=0x%04x kernel=0x%04x\n",
+                                   total_rows, K, (unsigned long long) idx, r, k, want, have);
+                        }
+                        bucket_b++;
+                    } else {
+                        // (c) any other bit difference, including NaN/Inf mismatch
+                        if (bucket_c < 8) {
+                            printf("[DQ8B OFFEND] shape %ux%u bucket=c idx=%llu r=%u k=%u "
+                                   "ref=0x%04x kernel=0x%04x\n",
+                                   total_rows, K, (unsigned long long) idx, r, k, want, have);
+                        }
+                        bucket_c++;
                     }
                 }
                 checked++;
@@ -29437,23 +29477,31 @@ int rung_dequant_q8_0_f16() {
                 slack_bad++;
             }
         }
-        const bool ok = (bad == 0 && slack_bad == 0 && negzero_bad == 0);
+        const bool nan_inf_match = (ref_nan == got_nan && ref_pinf == got_pinf &&
+                                    ref_ninf == got_ninf);
+        const bool ok = (bucket_b == 0 && bucket_c == 0 && nan_inf_match && slack_bad == 0);
         all_ok = all_ok && ok;
 
         const double in_bytes  = (double) rows * K + (double) rows * B * 2.0;
         const double out_bytes = (double) rows * K * 2.0;
         const double traffic   = in_bytes + out_bytes;
         const double gbps      = traffic / (med * 1e-6) / 1e9;
+        const uint64_t nonzero_sign = bucket_b + bucket_c;
         printf("[DQ8B %s] shape %ux%u (row0=%u, rows=%u): compared %llu elements, "
-               "mismatches %llu, slack_bad %llu\n",
+               "nonzero_sign_mismatches %llu (b+c, must be 0), "
+               "bucket_a_ref_neg0_got_pos0 %llu, bucket_b_ref_pos0_got_neg0 %llu, "
+               "bucket_c_other %llu, slack_bad %llu\n",
                ok ? "PASS" : "FAIL", total_rows, K, row0, rows,
-               (unsigned long long) checked, (unsigned long long) bad,
-               (unsigned long long) slack_bad);
-        printf("[DQ8B] shape %ux%u: negative-zero reference elements %llu, "
-               "matched %llu/%llu\n",
-               total_rows, K, (unsigned long long) negzero_ref,
-               (unsigned long long) (negzero_ref - negzero_bad),
-               (unsigned long long) negzero_ref);
+               (unsigned long long) checked, (unsigned long long) nonzero_sign,
+               (unsigned long long) bucket_a, (unsigned long long) bucket_b,
+               (unsigned long long) bucket_c, (unsigned long long) slack_bad);
+        printf("[DQ8B] shape %ux%u: ref_nan %llu ref_pinf %llu ref_ninf %llu "
+               "kernel_nan %llu kernel_pinf %llu kernel_ninf %llu, "
+               "negative-zero reference elements %llu\n",
+               total_rows, K, (unsigned long long) ref_nan,
+               (unsigned long long) ref_pinf, (unsigned long long) ref_ninf,
+               (unsigned long long) got_nan, (unsigned long long) got_pinf,
+               (unsigned long long) got_ninf, (unsigned long long) negzero_ref);
         printf("[DQ8B PERF] shape %ux%u (rows=%u): median %.1f us/run (min %.1f max %.1f), "
                "traffic %.2f MiB (in %.2f + out %.2f) -> %.1f GB/s\n",
                total_rows, K, rows, med, us.front(), us.back(),

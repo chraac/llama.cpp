@@ -2330,7 +2330,7 @@ if (TPC_OBJDUMP)
 endif()
 
 # sim gtests — same binaries run on silicon later via TPC_RUNNER=1
-foreach(t add_f32 mul_f32 scale_f32 rms_norm_f32 swiglu_f32 rope_f32 set_rows_f16 set_rows_f32 shuf_probe x2_probe bc_probe unpack_probe bf16_probe s4_probe ld_probe k35_probe get_rows_f32 copy_f32 copy_packed_f32 concat_f32 shuffle_transpose_f32 gated_delta_net_f32 gated_delta_net_f32_uj8 flash_attn_ext_f32 gemv_f32 gemv_f16 gemv_block_f32 quantize_q8_1 quantize_q8_1s gemv_q4_0 gemv_q4_0_bias gemv_q8_0 gemv_q8_0_lanes_const gemv_q8_0_lanes_c gemv_q8_0_lanes_bc gemv_q8_0_lanes_tok4_bc gemv_mxfp4 gemv_q6_k gemv_q6_k_lanes_c gemv_q4_k gemv_q5_k gemv_iq4_xs gemv_q8_splitk unary_f32 gemm_f16_wide_tok gemv_q4_0_blk128bias gemv_q4_0_blk128bias_xr gemv_q4_0_blk128shuf_xp gemv_q4_0_blk128shuf_xr gdn_block_f32 h1213_glue_registration rms_norm_scale_f32 copy_packed_f32_sqz0probe gemv_q4_0_zp quantize_q8_1_pack_xp gemv_f16a gemv_q4_0_bias_splp ssm_conv_f32 gemv_q8_0_lanes_gu_hoist gated_delta_net_f32_rb16 gated_delta_net_f32_fused dequant_q4_0_f16_blk128 epilogue_probe fp8_kernels gemv_f8_e4m3 gemv_q8_0_lanes_xp gemv_q8_0_lanes_xdp gemv_bf16a_variants sigmoid_exact_f32 dsv4_hc_post_f32 mul_f32_scalar_bcast mul_f32_dim0_bcast scale_f32_exact)
+foreach(t add_f32 mul_f32 scale_f32 rms_norm_f32 swiglu_f32 rope_f32 set_rows_f16 set_rows_f32 shuf_probe x2_probe bc_probe unpack_probe bf16_probe s4_probe ld_probe k35_probe get_rows_f32 copy_f32 copy_packed_f32 concat_f32 shuffle_transpose_f32 gated_delta_net_f32 gated_delta_net_f32_uj8 flash_attn_ext_f32 gemv_f32 gemv_f16 gemv_block_f32 quantize_q8_1 quantize_q8_1s gemv_q4_0 gemv_q4_0_bias gemv_q8_0 gemv_q8_0_lanes_const gemv_q8_0_lanes_c gemv_q8_0_lanes_bc gemv_q8_0_lanes_tok4_bc gemv_mxfp4 gemv_q6_k gemv_q6_k_lanes_c gemv_q4_k gemv_q5_k gemv_iq4_xs gemv_q8_splitk unary_f32 gemm_f16_wide_tok gemv_q4_0_blk128bias gemv_q4_0_blk128bias_xr gemv_q4_0_blk128shuf_xp gemv_q4_0_blk128shuf_xr gdn_block_f32 h1213_glue_registration rms_norm_scale_f32 copy_packed_f32_sqz0probe gemv_q4_0_zp quantize_q8_1_pack_xp gemv_f16a gemv_q4_0_bias_splp ssm_conv_f32 gemv_q8_0_lanes_gu_hoist gated_delta_net_f32_rb16 gated_delta_net_f32_fused dequant_q4_0_f16_blk128 dequant_q8_0_f16 epilogue_probe fp8_kernels gemv_f8_e4m3 gemv_q8_0_lanes_xp gemv_q8_0_lanes_xdp gemv_bf16a_variants sigmoid_exact_f32 dsv4_hc_post_f32 mul_f32_scalar_bcast mul_f32_dim0_bcast scale_f32_exact)
     add_executable(sim-${t} tests/${t}_test.cpp tests/sim_test.hpp)
     target_include_directories(sim-${t} PRIVATE ${HABANATOOLS_INCLUDE} ${CMAKE_CURRENT_SOURCE_DIR}/glue)
     target_link_libraries(sim-${t} PRIVATE ggml_gaudi_kernels_glue
@@ -2345,6 +2345,25 @@ foreach(t add_f32 mul_f32 scale_f32 rms_norm_f32 swiglu_f32 rope_f32 set_rows_f1
             DEQUANT_Q4_0_F16_BLK128_ELF="${CMAKE_CURRENT_BINARY_DIR}/dequant_q4_0_f16_blk128_gaudi2.o")
         add_dependencies(sim-${t} ${t}-elf)
     endif()
+    if(t STREQUAL "dequant_q8_0_f16")
+        # h1477 sim twin: the product Q8_0 dequant body (mac-permutation r2)
+        # read directly as an ELF; natural-plane fixture built by the real host
+        # repack (gaudi-repack.cpp with GAUDI_REPACK_HOST_ONLY), reference
+        # ggml dequantize_row_q8_0 + ggml_fp32_to_fp16. Per-element buckets:
+        # (a) ref -0 -> kernel +0 allowed; (b) ref +0 -> kernel -0 forbidden;
+        # (c) any other bit difference (incl. NaN/Inf mismatch) forbidden.
+        # An extreme-values fixture covers overflow to +-Inf and subnormal f16.
+        target_sources(sim-${t} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../gaudi-repack.cpp)
+        target_include_directories(sim-${t} PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}/..
+            ${CMAKE_CURRENT_SOURCE_DIR}/../..
+            ${CMAKE_CURRENT_SOURCE_DIR}/../../../include)
+        target_compile_definitions(sim-${t} PRIVATE
+            GAUDI_REPACK_HOST_ONLY=1
+            DEQUANT_Q8_0_F16_ELF="${CMAKE_CURRENT_BINARY_DIR}/dequant_q8_0_f16_gaudi2.o")
+        target_link_libraries(sim-${t} PRIVATE ggml-base)
+        add_dependencies(sim-${t} dequant_q8_0_f16-elf)
+    endif()
     if(t MATCHES "^(sigmoid_exact_f32|dsv4_hc_post_f32|mul_f32_scalar_bcast|mul_f32_dim0_bcast|scale_f32_exact)$")
         # h1440 exact-f32 fix: the CPU reference expressions must round once per
         # op (no FMA contraction of mul+add in the hc_post reference).
@@ -2355,6 +2374,16 @@ foreach(t add_f32 mul_f32 scale_f32 rms_norm_f32 swiglu_f32 rope_f32 set_rows_f1
     # actually RUNS it. The gtest binaries were built but never registered.
     add_test(NAME sim-${t} COMMAND sim-${t})
 endforeach()
+
+# h1477: the product Q8_0 dequant twin's planted-reference arm: corrupt one
+# non-zero reference element and require the binary to fail (a gate that has
+# never failed is not a gate).
+if (TARGET sim-dequant_q8_0_f16)
+    add_test(NAME sim-dequant_q8_0_f16-plant COMMAND sim-dequant_q8_0_f16)
+    set_tests_properties(sim-dequant_q8_0_f16-plant PROPERTIES
+        ENVIRONMENT "SIM_PLANT_REF=1"
+        WILL_FAIL TRUE)
+endif()
 
 # h1402 Item 2: the epilogue probe twin (tests/epilogue_probe_test.cpp) reads
 # the built probe ELFs directly (the h1364 dequant twin's direct-ELF pattern,
