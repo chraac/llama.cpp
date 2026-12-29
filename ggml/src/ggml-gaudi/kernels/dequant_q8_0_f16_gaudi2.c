@@ -1,9 +1,9 @@
-// dequant_q8_0_f16_gaudi2.c — h1472 Item 0: Q8_0 natural plane (the decode
-// Q8_0 GEMV's own w_q / w_d planes) -> f16 MME `ab` B strip.
+// dequant_q8_0_f16_gaudi2.c — Q8_0 natural plane (the decode Q8_0 GEMV's own
+// w_q / w_d planes) -> f16 MME `ab` B strip.
 //
-// BRING-UP PROBE body for the h1472 Q8_0 on-the-fly strip route. The source is
-// the Q8_0 NATURAL PLANE only (q8_0_repack_host / q8_repack_ensure): no second
-// repack, no Q8-only plane, no change to the plane the GEMV reads.
+// The source is the Q8_0 NATURAL PLANE only (q8_0_repack_host /
+// q8_repack_ensure): no second repack, no Q8-only plane, no change to the
+// plane the GEMV reads.
 //
 //   w_q : {bytes} i8    natural Q8_0 q plane. For k = b*32 + kk and the
 //                       256-row block blk = row/256:
@@ -25,28 +25,53 @@
 // w_d + row0 f16 elements, so the kernel addresses strip-local rows. row0 must
 // be a 256-row multiple (the strip contract's 512) and rows a 128-row multiple.
 //
-// THE 128-ROW READ OF THE STRIDED BYTES. Inside a 256-row block the natural
-// plane stores the 256 rows of one k as a 256-byte window; within each group
-// of 4 bytes p = 4q + 2*b7 + b6 the rows are q, q+64, q+128, q+192. A 256-byte
-// tensor load is the smallest byte load, so the kernel reads the full 256-row
-// window once per k and serves BOTH 128-row output halves from it:
-//   v_convert_i8_to_f16_all_b(chunk) splits even byte lanes into h.v1 and odd
-//   into h.v2. With the window layout above:
-//     h.v1 lane i = window[2i]   = row      (i>>1) + 128*(i&1)  (0..63 / 128..191)
-//     h.v2 lane i = window[2i+1] = row 64 + (i>>1) + 128*(i&1)  (64..127 / 192..255)
-//   The SWIZZLED (default, options = 0) half128 -> float128 convert is the
-//   exact inverse on those expanded lanes (fold lane 2j -> f.v1[j], 2j+1 ->
-//   f.v2[j]):
-//     qa = convert(h.v1, 0): .v1 = rows 0..63,   .v2 = rows 128..191
-//     qb = convert(h.v2, 0): .v1 = rows 64..127, .v2 = rows 192..255
-//   The two w_d loads widened with SW_LINEAR are fdl (v1 rows 0..63, v2 rows
-//   64..127) and fdh (v1 rows 128..191, v2 rows 192..255). Two x2 multiplies
-//   pair every quarter with its own scale:
-//     m = v_f32_mul_x2_b(qa, fdl.v1, fdh.v1)  -> .v1 rows 0..63,  .v2 128..191
-//     n = v_f32_mul_x2_b(qb, fdl.v2, fdh.v2)  -> .v1 rows 64..127, .v2 192..255
-//   and {m.v1, n.v1} / {m.v2, n.v2} are the contiguous 128-row float128s
-//   (rows 0..127 / 128..255) that SW_LINEAR float128 -> half128 packs into one
-//   256-B store each.
+// BODY. The 256-row q window is read once per k and serves both 128-row output
+// halves. The body has the Q4 dequant shape:
+//   natural half128 codes H -> convert_half128_to_float128(H, SW_LINEAR)
+//   natural half128 scale D -> convert_half128_to_float128(D, SW_LINEAR)
+//   v_f32_mul_b x2 -> convert_float128_to_half128(y, SW_LINEAR | SW_RHNE)
+//   sign fix from H and D -> one 256-B store.
+// Because H, D and the output are all in the same (linear) lane order, the
+// tpc-eliminate-redundant-linearity pass cancels the linearity: the two
+// widenings become one plain swizzled convert each and the narrowing becomes a
+// single D-source convert.f32 -> f16 (no pack.f16, no mov_dg). Q4's assembly
+// shows exactly this shape.
+//
+// DE-INTERLEAVE BEFORE THE MULTIPLY. The natural plane stores the 256 rows of
+// one k as a 256-byte window; within each group of 4 bytes p = 4q + 2*b7 + b6
+// the rows are q, q+64, q+128, q+192 (byte position p holds row (p>>2) +
+// 64*(p&1) + 128*((p>>1)&1)). Splitting the window into its 128 even bytes
+// followed by its 128 odd bytes (chunk' = [chunk[0,2,...,254],
+// chunk[1,3,...,255]]) makes v_convert_i8_to_f16_all_b(chunk') return
+// natural-order half128s
+//   hn.v1 lane i = chunk'[2i]   = row i        (i = 0..127)
+//   hn.v2 lane i = chunk'[2i+1] = row 128 + i  (i = 0..127)
+// (for i < 64 the byte is chunk[4i] / chunk[4i+2]; for i >= 64 it is
+// chunk[4(i-64)+1] / chunk[4(i-64)+3]). Those feed the Q4-shaped multiply with
+// the natural-order scales dl/dh loaded by the same (row_local, b) coordinate
+// pair.
+//
+// Gaudi2 has no half128 even/odd lane compaction switch (PACK reads the every-
+// second valid lanes and writes densely into a selected 16-lane group; the
+// mov_dg_b family with a runtime control value is a later core), so the
+// de-interleave is done before the f16 convert in the byte domain:
+//   DIR    = 0x80 | ((lid & 63) | 1)        even lane 2q -> byte 2q+1 of its
+//                                            own 64-byte dual group
+//                                            (odd output lanes discarded)
+//   eb     = compact_even(chunk)            even bytes 0..127
+//   odd    = v_i8_shuffle_b(chunk, DIR)
+//   ob     = compact_even(odd)              odd  bytes 0..127
+//   chunk' = eb with ob.DG0 -> DG2, ob.DG1 -> DG3 (two full dual-group copies)
+//   compact_even(v): v_i8_pack_b G0, v_i8_pack_b G1, v_i8_mov_dual_group_pack_b
+//                    SW_PACK21  (result in lanes 0..127)
+// The sign mask comes directly from the natural-order code half128 (H & MP),
+// so no float128 code reconversion exists at all.
+//
+// K LOOP. `_Pragma("clang loop unroll_count(2)")` so two 256-byte window loads
+// are in flight while the previous pair is decoded (the rolled loop did not
+// pipeline; Q4's `unroll_count(2)` was its proven depth and `unroll_count(4)`
+// hit VRF 41 + a 2560-B VLM spill). Both loops have even trip counts (paired
+// 16 k, unpaired 32 k).
 //
 // ONE Q8 WINDOW, ONE READ. The index space is (rows/128) * nb flat, b-major
 // (b = it / row_blocks, rb = it % row_blocks; row_blocks = output dim0 / 128),
@@ -67,21 +92,23 @@
 // the f32 multiply is exact and this equals dequantize_row_q8_0 followed by
 // ggml_fp32_to_fp16 bit for bit. The sign fix is the Q4 dequant body's:
 // ((H & P) & 0x80) + ((D & P) & 0x80) wraps to the XOR of the two sign bits
-// in the f16 high byte; H here is the natural-order float128 of the integer
-// codes converted back to half128 with SW_LINEAR, D the loaded f16 scale
-// half128 (its sign mask is hoisted out of the k loop).
+// in the f16 high byte; H is the natural-order half128 of the int8 codes, D
+// the loaded f16 scale half128 (its sign mask is hoisted out of the k loop).
 
 #include "sync_gaudi2.h"
 
-// Store one contiguous 128-row half: QF is the natural-order float128 of the
-// 128 signed int8 codes (v1 = rows 0..63, v2 = 64..127), Y the matching f32
-// products, DS the hoisted high-byte sign mask of the f16 scales. Round once
-// to f16 RHNE, restore sign(q) XOR sign(d) on every lane, store the column.
-#define STORE_HALF(QF, Y, DS, ROW, K)                                          \
+// One contiguous 128-row half, Q4 dequant shape. H is the natural-order
+// half128 of int8 codes (rows 0..127 or 128..255), D the matching natural-order
+// f16 scale half128, DS the hoisted high-byte sign mask (D & MP).
+#define STORE_HALF(H, D, DS, ROW, K)                                           \
     {                                                                          \
-        half128 o_ = convert_float128_to_half128((Y), SW_LINEAR | SW_RHNE);    \
-        const half128 qh_ = convert_float128_to_half128((QF), SW_LINEAR);      \
-        const uchar256 hs_ = v_u8_and_b((uchar256) qh_, MP);                   \
+        const float128 fh_ = convert_half128_to_float128((H), SW_LINEAR);      \
+        const float128 fd_ = convert_half128_to_float128((D), SW_LINEAR);      \
+        float128 y_;                                                           \
+        y_.v1 = v_f32_mul_b(fh_.v1, fd_.v1);                                   \
+        y_.v2 = v_f32_mul_b(fh_.v2, fd_.v2);                                   \
+        half128 o_ = convert_float128_to_half128(y_, SW_LINEAR | SW_RHNE);     \
+        const uchar256 hs_ = v_u8_and_b((uchar256) (H), MP);                   \
         o_ = (half128) v_u8_or_b(v_u8_and_b((uchar256) o_, SIGN_CLR),          \
                                  v_u8_add_b(hs_, (DS)));                       \
         v_f16_st_tnsr((int5) {(ROW), (K), 0, 0, 0}, output, o_);               \
@@ -105,73 +132,71 @@ void main(tensor w_q, tensor w_d, tensor output, tensor mailbox, tensor dep_idx,
     const uchar256 MP   = v_u8_and_b(P, (uchar256) 0x80);
     const uchar256 SIGN_CLR =
         v_u8_or_b(v_u8_sub_b((uchar256) 0xFF, P), v_u8_and_b(P, (uchar256) 0x7F));
+    // Even lane 2q reads byte 2q+1 of its own 64-byte dual group.
+    const uchar256 DIR = v_u8_or_b(v_u8_and_b(lid, (uchar256) 0x3F), (uchar256) 0x81);
 
     for (int it = start[0]; it < end[0]; ++it)
     {
         const int rb   = it % nrb;
         const int b    = it / nrb;
         const int k_half = rb & 1;
-        // rb odd always has its even partner; rb even has a partner unless it
-        // is the unpaired last 128-row block of an odd-row_blocks strip.
         const bool paired = (k_half != 0) || (rb + 1 < nrb);
-        const int  kk0    = (paired && k_half != 0) ? 16 : 0;
-        const int  kk1    = paired ? (k_half != 0 ? 32 : 16) : 32;
-        const bool do_hi  = paired;
-        const int  row_local = (rb >> 1) * 256;  // 256-row window's strip-local row
-        const int  q_blk     = (rb >> 1) * 256;  // its byte offset in the q window
+        const int  row_local = (rb >> 1) * 256;
+        const int  q_blk     = (rb >> 1) * 256;
         const int  k_blk     = b * 32;
 
         const half128  dl  = v_f16_ld_tnsr_b((int5) {row_local, b, 0, 0, 0}, w_d);
-        const float128 fdl = convert_half128_to_float128(dl, SW_LINEAR);
         const uchar256 dsl = v_u8_and_b((uchar256) dl, MP);
-        half128  dh;
-        float128 fdh;
-        uchar256 dsh;
-        if (do_hi)
-        {
-            dh  = v_f16_ld_tnsr_b((int5) {row_local + 128, b, 0, 0, 0}, w_d);
-            fdh = convert_half128_to_float128(dh, SW_LINEAR);
-            dsh = v_u8_and_b((uchar256) dh, MP);
-        }
 
-        for (int kk = kk0; kk < kk1; ++kk)
+        if (paired)
         {
-            const int k = k_blk + kk;
-            const char256 chunk =
-                v_i8_ld_tnsr_b((int5) {k * NP + q_blk, 0, 0, 0, 0}, w_q);
-            const half256 h = v_convert_i8_to_f16_all_b(chunk);
+            const int kk0 = (k_half != 0) ? 16 : 0;
+            const half128  dh  = v_f16_ld_tnsr_b((int5) {row_local + 128, b, 0, 0, 0}, w_d);
+            const uchar256 dsh = v_u8_and_b((uchar256) dh, MP);
 
-            // Swizzled widening: qa = {rows 0..63, rows 128..191},
-            // qb = {rows 64..127, rows 192..255}.
-            const float128 qa = convert_half128_to_float128(h.v1, 0);
-            const float128 qb = convert_half128_to_float128(h.v2, 0);
-            float128 qlo;
-            qlo.v1 = qa.v1;
-            qlo.v2 = qb.v1;
-            if (do_hi)
+            _Pragma("clang loop unroll_count(2)")
+            for (int j = 0; j < 16; ++j)
             {
-                // m = {rows 0..63, 128..191}, n = {rows 64..127, 192..255};
-                // reassemble into the two contiguous 128-row products.
-                const float128 m = v_f32_mul_x2_b(qa, fdl.v1, fdh.v1);
-                const float128 n = v_f32_mul_x2_b(qb, fdl.v2, fdh.v2);
-                float128 ylo;
-                ylo.v1 = m.v1;
-                ylo.v2 = n.v1;
-                STORE_HALF(qlo, ylo, dsl, row_local, k)
-                float128 yhi;
-                yhi.v1 = m.v2;
-                yhi.v2 = n.v2;
-                float128 qhi;
-                qhi.v1 = qa.v2;
-                qhi.v2 = qb.v2;
-                STORE_HALF(qhi, yhi, dsh, row_local + 128, k)
+                const int k = k_blk + kk0 + j;
+                const char256 chunk =
+                    v_i8_ld_tnsr_b((int5) {k * NP + q_blk, 0, 0, 0, 0}, w_q);
+
+                const char256 e0 = v_i8_pack_b(chunk, SW_GROUP_0 | SW_STRIDE_2, (char256) 0);
+                const char256 e1 = v_i8_pack_b(chunk, SW_GROUP_1 | SW_STRIDE_2, e0);
+                const char256 eb = v_i8_mov_dual_group_pack_b(e1, SW_PACK21, (char256) 0);
+                const char256 odd = v_i8_shuffle_b(chunk, DIR, 0, (char256) 0);
+                const char256 o0 = v_i8_pack_b(odd, SW_GROUP_0 | SW_STRIDE_2, (char256) 0);
+                const char256 o1 = v_i8_pack_b(odd, SW_GROUP_1 | SW_STRIDE_2, o0);
+                const char256 ob = v_i8_mov_dual_group_pack_b(o1, SW_PACK21, (char256) 0);
+                char256 c2 = v_i8_mov_dual_group_b(ob, 0xFFFFFFFFu, 0, 2, MkWr(1, 1), eb);
+                c2 = v_i8_mov_dual_group_b(ob, 0xFFFFFFFFu, 1, 3, MkWr(1, 1), c2);
+                const half256 hn = v_convert_i8_to_f16_all_b(c2);
+
+                STORE_HALF(hn.v1, dl, dsl, row_local, k)
+                STORE_HALF(hn.v2, dh, dsh, row_local + 128, k)
             }
-            else
+        }
+        else
+        {
+            _Pragma("clang loop unroll_count(2)")
+            for (int j = 0; j < 32; ++j)
             {
-                float128 ylo;
-                ylo.v1 = v_f32_mul_b(qa.v1, fdl.v1);  // rows 0..63
-                ylo.v2 = v_f32_mul_b(qb.v1, fdl.v2);  // rows 64..127
-                STORE_HALF(qlo, ylo, dsl, row_local, k)
+                const int k = k_blk + j;
+                const char256 chunk =
+                    v_i8_ld_tnsr_b((int5) {k * NP + q_blk, 0, 0, 0, 0}, w_q);
+
+                const char256 e0 = v_i8_pack_b(chunk, SW_GROUP_0 | SW_STRIDE_2, (char256) 0);
+                const char256 e1 = v_i8_pack_b(chunk, SW_GROUP_1 | SW_STRIDE_2, e0);
+                const char256 eb = v_i8_mov_dual_group_pack_b(e1, SW_PACK21, (char256) 0);
+                const char256 odd = v_i8_shuffle_b(chunk, DIR, 0, (char256) 0);
+                const char256 o0 = v_i8_pack_b(odd, SW_GROUP_0 | SW_STRIDE_2, (char256) 0);
+                const char256 o1 = v_i8_pack_b(odd, SW_GROUP_1 | SW_STRIDE_2, o0);
+                const char256 ob = v_i8_mov_dual_group_pack_b(o1, SW_PACK21, (char256) 0);
+                char256 c2 = v_i8_mov_dual_group_b(ob, 0xFFFFFFFFu, 0, 2, MkWr(1, 1), eb);
+                c2 = v_i8_mov_dual_group_b(ob, 0xFFFFFFFFu, 1, 3, MkWr(1, 1), c2);
+                const half256 hn = v_convert_i8_to_f16_all_b(c2);
+
+                STORE_HALF(hn.v1, dl, dsl, row_local, k)
             }
         }
     }
