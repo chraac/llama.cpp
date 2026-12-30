@@ -547,6 +547,20 @@ if (GGML_GAUDI_TESTS)
         target_link_libraries(test-gaudi-ssm-conv-update-twin PRIVATE GTest::gtest_main)
         add_test(NAME test-gaudi-ssm-conv-update-twin COMMAND test-gaudi-ssm-conv-update-twin)
 
+        # h1484 Lane C: host twin for the default GDN recurrence body
+        # (kernels/gated_delta_net_f32_gaudi2.c) after its per-row v scalar
+        # loads became one 64-lane tensor load + v_broadcast_element_f32.
+        # Compiles the new body and the pre-h1484 snapshot
+        # tests/h1484-gdn-scalar-ref.inc under the h1441 shim with
+        # -ffp-contract=off; every attn / state float must be bitwise equal on
+        # the 27B head shapes, 64-wide, padded rows and multi-token, and the
+        # new arm must match an independent double reference. Host-only.
+        add_executable(test-gaudi-gdn-vplane-twin tests/test-gaudi-gdn-vplane-twin.cpp)
+        target_include_directories(test-gaudi-gdn-vplane-twin PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
+        target_compile_options(test-gaudi-gdn-vplane-twin PRIVATE -ffp-contract=off)
+        target_link_libraries(test-gaudi-gdn-vplane-twin PRIVATE GTest::gtest_main)
+        add_test(NAME test-gaudi-gdn-vplane-twin COMMAND test-gaudi-gdn-vplane-twin)
+
         # h1450 item 3: host twin for the MoE slot gather — the index-builder
         # contract + the shipped GET_ROWS body (kernels/get_rows_f32_gaudi2.c)
         # and kernels/moe_slot_gather_gaudi2.c over a synthetic expert plane
@@ -732,6 +746,21 @@ if (GGML_GAUDI_TESTS)
         target_compile_options(test-gaudi-conv-update PRIVATE -ffp-contract=off)
         target_link_libraries(test-gaudi-conv-update PRIVATE GTest::gtest_main ggml)
         target_link_options(test-gaudi-conv-update PRIVATE "LINKER:--no-as-needed")
+
+        # h1484 Lane C: model-free card cell for the default GDN recurrence body
+        # (ggml_gated_delta_net_f32) against the pre-h1484 scalar body staged as
+        # kernels/gdn_oldbody_gaudi2.o (a copy of the baseline ELF; no new ELF is
+        # built). Direct launcher launches on the production 27B geometry; every
+        # attn / s_out float must be bitwise equal, then submit-to-wait launch
+        # timings are interleaved for a median gate (new < old). SKIPs without
+        # a card.
+        add_executable(test-gaudi-gdn-vplane-card tests/test-gaudi-gdn-vplane-card.cpp)
+        target_include_directories(test-gaudi-gdn-vplane-card PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}/tests
+            ${CMAKE_CURRENT_SOURCE_DIR}
+            ${CMAKE_CURRENT_SOURCE_DIR}/..)
+        target_link_libraries(test-gaudi-gdn-vplane-card PRIVATE ggml ${CMAKE_DL_LIBS})
+        target_link_options(test-gaudi-gdn-vplane-card PRIVATE "LINKER:--no-as-needed")
 
         # h1440 Item 3: card cells for the exact SIGMOID claim
         # (GGML_GAUDI_SIGMOID_EXACT + kernels/sigmoid_exact_f32_gaudi2.c).

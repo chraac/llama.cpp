@@ -50,8 +50,48 @@
 // Index space: dim0 = H * GDN_ROW_BLOCKS. Keep GDN_ROW_BLOCKS in sync with
 // the dispatch (gaudi-ops.cpp) and the glue (entry_points.hpp); probe bodies
 // under tests/ that still use 8 are mapped explicitly in the dispatch.
+//
+// h1484 Lane C (2026-12-31): the per-row v[j] scalar global loads
+// (`s_f32_ld_g`, 1 per row per item per token = SV loads/item/token, 6,144 per
+// 27B launch, 48 delta layers -> ~304k/token) are replaced by ONE 64-lane
+// tensor load of the item's row window per token plus an in-register lane
+// broadcast per row:
+//
+//     const float64 vrow = v_f32_ld_tnsr_b((int5) {rb, h, t, 0, 0}, v);
+//     vja = v_broadcast_element_f32(vrow, j - rb);   (and +1, +2, +3)
+//
+// Exactness contract (card-measured rules):
+//   * a 64-lane tensor load walks CONTIGUOUS elements from the coordinate base
+//     (a descriptor stride scales only the coordinate offset; it is NOT a
+//     lane-to-lane step) — gaudi-tpc-strided-tensor-lane-walk;
+//   * the register row of v_f32_ld_tnsr_b IS memory order (xdrow_blk128
+//     witness, 64/64 lanes ok on the card);
+//   * v_broadcast_element_f32 returns the exact bits of lane idx to all 64
+//     lanes (h1237 form C, card-proven in the q4_0/q6_k/q8_0 _xr/_c bodies;
+//     it does not have the 16-lane-group restriction of v_f32_shuffle_b —
+//     gaudi-f32-shuffle-half-bit-rule).
+// v's descriptor has dim0 = S_v with stride 1 (the conv-output view's rows are
+// dense along dim0) and the grid splits S_v into GDN_ROW_BLOCKS = 2 blocks; the
+// glue/dispatch gate admits S_v = 64 or 128, so RP = S_v/2 is 32 or 64. The
+// 64-aligned window base rb = r0 & ~63 covers every row of the block inside one
+// 64-lane row: S_v = 128 -> rb = r0 in {0, 64}, lanes 0..63 in the block's
+// own half; S_v = 64 -> rb = 0 for both blocks, lanes 0..63 are the whole row.
+// All lanes are strictly inside dims[0], so no padding lane is relied on.
+// Row j's value is the same f32 bits the scalar load read and every downstream
+// operation is unchanged -> bitwise the previous body's outputs (host twin
+// tests/test-gaudi-gdn-vplane-twin.cpp on the 27B head shapes, 64-wide, padded
+// rows and multi-token). g and beta keep their scalar loads (outside the row
+// loop; recorded in the h1484 Lane A audit as once per item/token).
 
-#include "sync_gaudi2.h"
+#if defined(GAUDI_H1441_HOST_TWIN)
+// the host twin's coherence pair is opt-in in the shared shim
+#    ifndef GAUDI_H1441_HOST_TWIN_CACHE_OPS
+#        define GAUDI_H1441_HOST_TWIN_CACHE_OPS 1
+#    endif
+#    include "../tests/h1441-host-twin-shim.h"
+#else
+#    include "sync_gaudi2.h"
+#endif
 
 #define GDN_ROW_BLOCKS 2
 
@@ -60,6 +100,7 @@
         cache_invalidate(SW_D);                                                               \
         const float gt = s_f32_ld_g(gen_addr((int5) {0, h, t, 0, 0}, g));                     \
         const float bt = s_f32_ld_g(gen_addr((int5) {0, h, t, 0, 0}, beta));                  \
+        const float64 vrow = v_f32_ld_tnsr_b((int5) {rb, h, t, 0, 0}, v);                     \
         const float64 eg  = v_exp_f32((float64) gt);                                          \
         const float64 bet = (float64) bt;                                                     \
                                                                                               \
@@ -101,10 +142,10 @@
             const float64 mkd = mkqd.v1;                                                       \
             const float64 mqd = mkqd.v2;                                                       \
                                                                                               \
-            const float64 vja = s_f32_ld_g(gen_addr((int5) {j, h, t, 0, 0}, v));              \
-            const float64 vjb = s_f32_ld_g(gen_addr((int5) {j + 1, h, t, 0, 0}, v));          \
-            const float64 vjc = s_f32_ld_g(gen_addr((int5) {j + 2, h, t, 0, 0}, v));          \
-            const float64 vjd = s_f32_ld_g(gen_addr((int5) {j + 3, h, t, 0, 0}, v));          \
+            const float64 vja = v_broadcast_element_f32(vrow, j - rb);                        \
+            const float64 vjb = v_broadcast_element_f32(vrow, j - rb + 1);                    \
+            const float64 vjc = v_broadcast_element_f32(vrow, j - rb + 2);                    \
+            const float64 vjd = v_broadcast_element_f32(vrow, j - rb + 3);                    \
             const float64 da  = v_f32_mul_b(v_f32_sub_b(vja, mka), bet);                      \
             const float64 db  = v_f32_mul_b(v_f32_sub_b(vjb, mkb), bet);                      \
             const float64 dc  = v_f32_mul_b(v_f32_sub_b(vjc, mkc), bet);                      \
@@ -162,6 +203,7 @@ void main(tensor q, tensor k, tensor v, tensor g, tensor beta,
         const int kh = h % HK;
         const int r0 = b * RP;
         const int r1 = r0 + RP;
+        const int rb = r0 & ~63;  // 64-aligned v row-window base (see header)
 
         if (NT > 0)
         {

@@ -1330,3 +1330,47 @@ static inline void v_i8_st_tnsr_partial(int5 c, tensor t, char256 v, int last, i
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// h1484 Lane C: the scalar / special-function intrinsics used by the GDN
+// recurrence twin (kernels/gated_delta_net_f32_gaudi2.c and its pre-h1484
+// snapshot tests/h1484-gdn-scalar-ref.inc). The twin compiles BOTH bodies on
+// this shim and requires them bitwise equal, so these models only need to be
+// deterministic lane-wise functions of the operand; the load/broadcast path
+// under test is the measured hardware model above (v_f32_ld_tnsr_b walks the
+// contiguous row in memory order; v_broadcast_element_f32 replicates lane idx).
+// ---------------------------------------------------------------------------
+// scalar f32 global load (the TPC s_f32_ld_g intrinsic: one element, then a
+// lane broadcast in whatever vector expression consumes it).
+static inline float s_f32_ld_g(const float * p) {
+    return *p;
+}
+
+// lane-wise exp (the TPC special-function vector v_exp_f32).
+static inline float64 v_exp_f32(float64 a) {
+    float64 r;
+    for (int l = 0; l < 64; l++) {
+        r.v[l] = std::exp(a.v[l]);
+    }
+    return r;
+}
+
+// scalar rsqrt broadcast to all 64 lanes (the GDN body's `v_rsqrt_f32((float) SV)`).
+static inline float64 v_rsqrt_f32(float s) {
+    float64 r;
+    const float v = 1.0f / std::sqrt(s);
+    for (int l = 0; l < 64; l++) {
+        r.v[l] = v;
+    }
+    return r;
+}
+
+// widened pair reduce: two independent whole-vector sums in one intrinsic
+// (the GDN body's dot products, mkq/mqa -> v1 / v2). The pairing order is the
+// v_f32_reduce_add butterfly the card-measured reduce uses.
+static inline float128 v_f32_reduce_x2_add(float64 a, float64 b) {
+    float128 r;
+    r.v1 = v_f32_reduce_add(a);
+    r.v2 = v_f32_reduce_add(b);
+    return r;
+}
