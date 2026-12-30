@@ -304,6 +304,22 @@ struct gaudi_dispatch_state {
     std::unordered_map<int, uint64_t>                              rope_dirs;
     std::unordered_map<std::pair<int, uint64_t>, uint64_t, gaudi_pair_hash> rope_tabs;
 
+    // h1479 L3: the decode conv-update weight plane. The loader's 512-token
+    // SSM_CONV placement probe refuses the decode-only claim, so
+    // blk.N.ssm_conv1d.weight is a CPU_Mapped host buffer; one device copy
+    // (ggml {4, ch} layout, flat) is uploaded into the arena on first decode
+    // use so the update kernel reads it from device memory instead of over
+    // PCIe. Keyed by (fd, byte size, tensor data pointer) -> arena VA, like
+    // the repack planes; an arena sub-allocation, so this struct must not
+    // free device memory on destruction.
+    std::unordered_map<std::tuple<int, size_t, uint64_t>, uint64_t, gaudi_tuple_hash> conv_weights;
+
+    // h1479 L3: the decode conv-update f32 shuffle direction table (1536 B:
+    // r1, r2, cA, cB, snA, snB; gaudi-conv-update-dirs.h). Content-constant,
+    // uploaded once per fd into the arena; an arena sub-allocation, so this
+    // struct must not free device memory on destruction.
+    std::unordered_map<int, uint64_t> conv_dirs;
+
     // h1201: the scalar-fold constant plane. The l2-norm SCALE folds into the
     // RMS_NORM by handing the fused body a {K} all-equal-s weight; the content
     // is (K, bits(s)), so one value per distinct (K, s) is uploaded once per fd

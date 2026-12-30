@@ -38,6 +38,7 @@
 #include "gaudi-fp8.h"
 #include "gaudi-h1441-claims.h"  // h1441: HC post / scalar MUL / attention CONT form predicates
 #include "gaudi-h1443-claims.h"  // h1443: MoE dim0-broadcast MUL and narrow decode-only CONCAT form predicates
+#include "gaudi-conv-update-claims.h"  // h1479 L3: the decode conv-update claim forms
 #include "gaudi-sigmoid-exact-gate.h"  // h1440: the exact-SIGMOID claim's decode-form gate
 #include "gaudi-scale-decode-gate.h"  // h1443: the exact-SCALE decode claim's shape gate
 #include "gaudi-router-claim.h"  // h1451: the MoE router chain's decode form predicates
@@ -1346,6 +1347,8 @@ struct ggml_backend_gaudi_context {
         ctx->dispatch.rope_dirs.clear();
         ctx->dispatch.rope_tabs.clear();
         ctx->dispatch.rms_scale_consts.clear();
+        ctx->dispatch.conv_weights.clear();  // h1479 L3: decode conv weight plane
+        ctx->dispatch.conv_dirs.clear();     // h1479 L3: decode conv direction table
 
         // Drop this context's claim on the shared arena first; the arena is
         // only freed when it was the last context and no weight repack still
@@ -2983,6 +2986,19 @@ struct ggml_backend_gaudi_device_impl {
         // only meaningful for a DELTA-only arm. The h42 conv-state form is
         // also claimed (it has no dense flat equivalent).
         if (op->op == GGML_OP_CPY) {
+            // h1479 L3: the conv-state store CPY of the decode conv-update
+            // claim (GGML_GAUDI_CONV_UPDATE, default OFF). Claimed explicitly
+            // (not only through the device-side residency rule below) so the
+            // store always runs its normal device body and keeps the state
+            // cache shifted on the device; nothing is elided, so a graph whose
+            // weight or consumer does not qualify is unaffected. See
+            // gaudi-conv-update-claims.h.
+            if (kb.conv_update() && ggml::gaudi::conv_update_state_cpy_form(op)) {
+                if (kb.claim_trace()) {
+                    GGML_LOG_INFO("ggml-gaudi: conv-update state CPY CLAIMED (%s)\n", op->name);
+                }
+                return true;
+            }
             // h42: follow GGML_GAUDI_CLAIM_EXTRA as well. At `-nkvo 0` the
             // recurrent cache is device-resident, so the delta tower's state
             // CPY cannot fall back to the host: unclaimed it aborts graph
@@ -3276,6 +3292,18 @@ struct ggml_backend_gaudi_device_impl {
             if (kb.claim_concat_off()) {
                 return false;
             }
+            // h1479 L3: the conv-state prepend CONCAT of the decode conv-update
+            // claim (GGML_GAUDI_CONV_UPDATE, default OFF). Claimed so its two
+            // device sources stay off the host (no d2h) and its normal body
+            // always materialises the concatenated window on the device; the
+            // update kernel reads that window. Decode only: the form predicates
+            // fix the token row to one token and the state to {3, ch, 1}.
+            if (kb.conv_update() && ggml::gaudi::conv_update_concat_form(op)) {
+                if (kb.claim_trace()) {
+                    GGML_LOG_INFO("ggml-gaudi: conv-update CONCAT CLAIMED (%s)\n", op->name);
+                }
+                return true;
+            }
             // h1443: the NARROW decode-only CONCAT claim. Deliberately separate
             // from the broad GGML_GAUDI_CONCAT_DECODE knob: that knob also
             // opens the SSM_CONV branch below (concat_decode_on() at :3248),
@@ -3343,6 +3371,20 @@ struct ggml_backend_gaudi_device_impl {
         // transpose between the time-major input and the channel-major output;
         // that fixes the shape contract below. Non-4 tap counts stay on the CPU.
         if (op->op == GGML_OP_SSM_CONV) {
+            // h1479 L3: the decode conv-update claim (GGML_GAUDI_CONV_UPDATE,
+            // default OFF): dispatches the update kernel
+            // (kernels/ssm_conv_update_f32_gaudi2.c) for the conv over the
+            // claimed CONCAT's window. Decode only and dense f32 {4, ch} weight
+            // only: the form predicate in gaudi-conv-update-claims.h refuses
+            // prefill (the concatenated token row would have ne0 > 1), a
+            // host-resident state, and any other weight, in which case the
+            // ordinary path runs untouched (nothing is elided).
+            if (kb.conv_update() && ggml::gaudi::conv_update_ssm_conv_form(op)) {
+                if (kb.claim_trace()) {
+                    GGML_LOG_INFO("ggml-gaudi: conv-update SSM_CONV CLAIMED (%s)\n", op->name);
+                }
+                return true;
+            }
             // h1293: the decode-only knob admits this claim too; the gate
             // below keeps prefill on the CPU.
             if ((!kb.claim_extra() && !concat_decode_on()) ||

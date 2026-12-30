@@ -40,6 +40,8 @@
 #include "gaudi-ops-knobs.h"  // h1327: every knob read once, in one constructor
 #include "gaudi-backend-knobs.h"  // h1409: GGML_GAUDI_FP8_TPC_PLANE (lazy expert plane)
 #include "gaudi-router-claim.h"  // h1451: the MoE router chain's decode form predicates
+#include "gaudi-conv-update-claims.h"  // h1479 L3: the decode conv-update claim forms
+#include "gaudi-conv-update-dirs.h"    // h1479 L3: the f32 shuffle direction table (1536 B)
 #include "gaudi-router-chain.h"  // h1451 Stage B: the fused router chain plan + armed helper
 #include "gaudi-q6-kernel-name.h"
 #include "gaudi-q8-kernel-name.h"
@@ -381,6 +383,92 @@ uint64_t rms_scale_const_ensure(ggml::gaudi::gaudi_dispatch_state & state, int f
         return 0;
     }
     state.rms_scale_consts[key] = a.va;
+    return a.va;
+}
+
+// h1479 L3: the decode conv-update weight plane. The decode-only SSM_CONV
+// claim makes the loader's 512-token placement probe refuse the weight, so
+// blk.N.ssm_conv1d.weight is a CPU_Mapped host buffer (a device-placed weight
+// is read back instead). One device copy in the kernel's flat {4*ch} layout
+// is uploaded into the arena and cached by (fd, byte size, tensor data
+// pointer) — 163,840 B per delta layer, 7.5 MiB for the 27B — so the update
+// kernel reads the weight from device memory rather than over PCIe.
+// Content-immutable like the rope tables; the plane persists on the context
+// and the creation stamps the repack generation (L10 prepared-pass guard).
+uint64_t conv_weight_ensure(ggml::gaudi::gaudi_dispatch_state & state, int fd, const ggml_tensor * w) {
+    if (state.arena == nullptr || w == nullptr || fd < 0) {
+        return 0;
+    }
+    if (w->ne[0] != 4 || w->ne[1] <= 0 || w->ne[2] != 1 || w->ne[3] != 1) {
+        return 0;
+    }
+    const size_t count = (size_t) 4 * (size_t) w->ne[1];
+    const size_t bytes = count * sizeof(float);
+    const auto   key   = std::make_tuple(fd, bytes, (uint64_t) w->data);
+
+    std::lock_guard<std::mutex> lock(state.arena->mu);
+    gaudi_arena &               ar = *state.arena;
+    if (auto it = state.conv_weights.find(key); it != state.conv_weights.end()) {
+        return it->second;
+    }
+
+    std::vector<float> src(count);
+    const bool         host = w->buffer == nullptr || ggml_backend_buffer_is_host(w->buffer);
+    if (host) {
+        if (w->data == nullptr) {
+            return 0;
+        }
+        memcpy(src.data(), w->data, bytes);
+    } else if (!ggml::gaudi::gaudi_session_for_fd(fd).copy_d2h(src.data(), (uint64_t) w->data, bytes)) {
+        GGML_LOG_ERROR("ggml-gaudi: conv weight read-back failed (%zu B)\n", bytes);
+        return 0;
+    }
+
+    repack_alloc a = repack_alloc_device(ar, fd, bytes);
+    if (a.va == 0) {
+        GGML_LOG_ERROR("ggml-gaudi: conv weight plane allocation failed (%zu B)\n", bytes);
+        return 0;
+    }
+    if (!ggml::gaudi::gaudi_session_for_fd(fd).copy_h2d(a.va, src.data(), bytes)) {
+        GGML_LOG_ERROR("ggml-gaudi: conv weight plane upload failed (%zu B)\n", bytes);
+        return 0;
+    }
+    ggml::gaudi::gaudi_repack_note_plane();  // L10: a new plane VA exists
+    state.conv_weights[key] = a.va;
+    return a.va;
+}
+
+// h1479 L3: the decode conv-update f32 shuffle direction table (six 256-byte
+// vectors: r1, r2, cA, cB, snA, snB = 1536 B; gaudi-conv-update-dirs.h). The
+// card's f32 shuffle takes its half-select bit from a second lane's direction
+// byte, so the compaction [0,4,8,12] and the state gather are TWO disjoint-lane
+// shuffles each, summed by the kernel. Content-constant, uploaded once per fd
+// into the arena like the rope direction vector; the creation stamps the
+// repack generation (L10 prepared-pass guard).
+uint64_t conv_dir_ensure(ggml::gaudi::gaudi_dispatch_state & state, int fd) {
+    if (state.arena == nullptr || fd < 0) {
+        return 0;
+    }
+    std::lock_guard<std::mutex> lock(state.arena->mu);
+    gaudi_arena &               ar = *state.arena;
+    if (auto it = state.conv_dirs.find(fd); it != state.conv_dirs.end()) {
+        return it->second;
+    }
+
+    uint8_t dirs[1536];
+    ggml::gaudi::conv_update_dir_table(dirs);
+
+    repack_alloc a = repack_alloc_device(ar, fd, sizeof(dirs));
+    if (a.va == 0) {
+        GGML_LOG_ERROR("ggml-gaudi: conv direction table allocation failed (%zu B)\n", sizeof(dirs));
+        return 0;
+    }
+    if (!ggml::gaudi::gaudi_session_for_fd(fd).copy_h2d(a.va, dirs, sizeof(dirs))) {
+        GGML_LOG_ERROR("ggml-gaudi: conv direction table upload failed (%zu B)\n", sizeof(dirs));
+        return 0;
+    }
+    ggml::gaudi::gaudi_repack_note_plane();  // L10: a new plane VA exists
+    state.conv_dirs[fd] = a.va;
     return a.va;
 }
 
@@ -9933,7 +10021,64 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher &             l,
                 if (sx == nullptr || c == nullptr || l.device_fd() < 0) {
                     return false;
                 }
-                const int      fd      = l.device_fd();
+                const int fd = l.device_fd();
+                // h1479 L3: the decode conv-update claim (GGML_GAUDI_CONV_UPDATE,
+                // default OFF). The update body (kernels/ssm_conv_update_f32_gaudi2.c)
+                // reads the concatenated window that the claimed CONCAT wrote
+                // (sx, contiguous {4*ch}) and a device copy of the weight
+                // ({4*ch}), and rewrites the conv-state row view (sx->src[0],
+                // contiguous {3*ch}, slot 0 = the row itself, one sequence)
+                // with the same [h1, h2, x] bytes the graph's own store wrote.
+                // The 64-lane loads walk contiguous elements (a stride only
+                // scales the coordinate offset), so the body keeps the
+                // 16-channels-per-vector tile and transposes with the f32
+                // shuffle under the card rule: the compaction and the state
+                // gather are each TWO disjoint-lane shuffles summed together,
+                // driven by the 1536-byte host direction table
+                // (gaudi-conv-update-dirs.h: r1, r2, cA, cB, snA, snB).
+                // 5 op operands (v, weight, dir_tab, out, state_wr) + 3 sync
+                // records = 8 of the 12 GAUDI_MAX_TENSORS slots. NOTHING IS
+                // ELIDED: the claimed CONCAT and the state store always run
+                // their normal bodies, so a graph whose weight or consumer
+                // does not qualify (or a rollback-split store) is unaffected --
+                // only this SSM_CONV dispatch switches on the predicate. Launch
+                // order is graph order: conv update -> recurrence (GDN) ->
+                // state write (the GDN new-state CPY).
+                if (ggml::gaudi::backend_knobs::instance().conv_update() &&
+                    ggml::gaudi::conv_update_ssm_conv_form(dst)) {
+                    const ggml_tensor * st = sx->src[0];            // conv-state row {3, ch, 1}
+                    const uint64_t      v_va = gaudi_tensor_addr(sx, fd);
+                    const uint64_t      w_va = conv_weight_ensure(state, fd, c);
+                    const uint64_t      d_va = conv_dir_ensure(state, fd);
+                    const uint64_t      o_va = gaudi_tensor_addr(dst, fd);
+                    const uint64_t      st_va = gaudi_tensor_addr(st, fd);
+                    if (w_va == 0 || v_va == 0 || d_va == 0 || o_va == 0 || st_va == 0) {
+                        GGML_LOG_ERROR("ggml-gaudi: conv update: unavailable address "
+                                       "(weight 0x%llx window 0x%llx dirs 0x%llx out 0x%llx state 0x%llx)\n",
+                                       (unsigned long long) w_va, (unsigned long long) v_va,
+                                       (unsigned long long) d_va, (unsigned long long) o_va,
+                                       (unsigned long long) st_va);
+                        return false;
+                    }
+                    const uint32_t ch = (uint32_t) dst->ne[0];
+                    ggml::gaudi::gaudi_launch_desc d = {};
+                    d.kernel_name    = "ggml_ssm_conv_update_f32";
+                    d.index_space[0] = (ch + 63) / 64;
+                    d.index_space[1] = 1;
+                    d.index_space[2] = 1;
+                    d.n_tok          = 1;
+                    // contiguous flat descriptors: lane 4j+k = (channel c+j,
+                    // tap k) of the {4, ch} window / weight; dir_tab is the
+                    // 1536-byte shuffle direction table (es 1)
+                    d.tensors[0]     = { v_va,   { 4u * ch, 0, 0, 0, 0 }, 4, {} };
+                    d.tensors[1]     = { w_va,   { 4u * ch, 0, 0, 0, 0 }, 4, {} };
+                    d.tensors[2]     = { d_va,   { 1536, 0, 0, 0, 0 }, 1, {} };
+                    d.tensors[3]     = { o_va,   { ch, 0, 0, 0, 0 }, 4, {} };
+                    d.tensors[4]     = { st_va,  { 3u * ch, 0, 0, 0, 0 }, 4, {} };
+                    d.n_inputs       = 3;
+                    d.n_outputs      = 2;
+                    return l.launch(d) == 0;
+                }
                 const uint32_t d_inner = (uint32_t) dst->ne[0];
                 const uint32_t n_s     = (uint32_t) dst->ne[2];
 

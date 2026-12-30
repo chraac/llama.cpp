@@ -328,4 +328,7 @@ extern unsigned char _binary___mul_f32_dim0_bcast_gaudi2_o_end[];
 // h1443: the bit-exact scalar multiply (own ELF).
 extern unsigned char _binary___scale_f32_exact_gaudi2_o_start[];
 extern unsigned char _binary___scale_f32_exact_gaudi2_o_end[];
+// h1479 L3: the decode conv-update body (own ELF).
+extern unsigned char _binary___ssm_conv_update_f32_gaudi2_o_start[];
+extern unsigned char _binary___ssm_conv_update_f32_gaudi2_o_end[];
 }

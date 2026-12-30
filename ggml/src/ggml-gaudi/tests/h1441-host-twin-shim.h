@@ -691,6 +691,22 @@ static inline void sync_publish_behalf(tensor value_t, tensor word) {
     (void) word;
 }
 
+// h1479 L3: the TPC data-cache coherence pair (tpc-intrinsics.h cache_flush /
+// cache_invalidate, SW_D switch from tpc-defs.h). A host twin models coherent
+// memory, so both are no-ops here; on the card they are the h1478 store-then-
+// load guard around the conv state. OPT-IN: a twin that needs them defines
+// GAUDI_H1441_HOST_TWIN_CACHE_OPS before including this header (the
+// ssm_conv_update twin does). Other twins keep their own cache helpers —
+// sync_gaudi2.h declares cache_flush/cache_invalidate and the f8 slot twin
+// defines its own — so the shim must add nothing by default.
+#if defined(GAUDI_H1441_HOST_TWIN_CACHE_OPS)
+#    ifndef SW_D
+#        define SW_D 0
+#    endif
+static inline void cache_invalidate(int switches = 0) { (void) switches; }
+static inline void cache_flush(int switches = 0) { (void) switches; }
+#endif
+
 // ---------------------------------------------------------------------------
 // h1450 route C: the FP8 quantizer intrinsics (fp8_quant_dyn_cols_f32). The
 // convert is the TPC f32 -> fp8_143 step: round-to-nearest-even, saturate
@@ -1071,9 +1087,12 @@ static inline float128 v_f32_mac_x2_b(float128 a, float64 b1, float64 b2, float1
 // `_c` / new `_xp` Q8_0 GEMV bodies. The models follow the pinned TPC rules:
 //   * read_lane_id_4b_b: f32 lane l = l (0..63); read_lane_id_1b_b: byte
 //     lane l = l (0..255).
-//   * v_f32_shuffle_b: the direction byte is read at byte offset 4*l and the
-//     source lane is (l & ~15) | (bit5(dir) ? 8 : 0) | (dir & 7) inside the
-//     destination lane's own 16-lane group (shuf_probe_test.cpp:52-57).
+//   * v_f32_shuffle_b: the CARD-MEASURED rule (see the function comment
+//     below and gaudi-conv-update-dirs.h): own byte at 4*l, bit 7 enables,
+//     source = (l & ~15) | (h << 3) | (own & 7) where h is bit 5 of the byte
+//     at lane (l & ~7) | (own & 7) — the second-lane half-select bit. The
+//     earlier naive rule (bit 5 of the lane's own byte) is only what the
+//     vendor simulator models.
 //   * v_i8_shuffle_b: source = 64*(l>>6) + (dir & 0x7f), group-relative
 //     (s4_probe_test.cpp; card s4_probe in gaudi-bringup.cpp).
 //   * v_i8_mov_dual_group_all_b: each of the four 64-B groups copies source
@@ -1137,6 +1156,17 @@ static inline uchar256 v_u8_shr_b(uchar256 a, char256 b) {
     }
     return r;
 }
+// h1479 L3: the left shift sibling (the conv-update direction-vector builder).
+// tpc-intrinsics.h declares v_u8_shl_b(uchar256, char256); the shift count is
+// a byte vector, so a scalar argument broadcasts.
+static inline uchar256 v_u8_shl_b(uchar256 a, char256 b) {
+    uchar256 r;
+    for (int l = 0; l < 256; l++) {
+        const unsigned s = (unsigned) (uint8_t) b.v[l];
+        r.v[l]           = s >= 8 ? (uint8_t) 0 : (uint8_t) (a.v[l] << s);
+    }
+    return r;
+}
 static inline char256 v_i8_and_b(char256 a, char256 b) {
     char256 r;
     for (int l = 0; l < 256; l++) {
@@ -1182,14 +1212,23 @@ static inline float64 v_f32_sel_eq_u32_b(uint64 a, uint64 b, float64 c, float64 
     return r;
 }
 
+// h1479 L3: card-measured shuffle.f32 rule (HL225, 2026-12-30; 199 direction
+// tables x 20 outputs = 3980 values, 0 mismatches; the vendor simulator's naive
+// rule is only a special case). Own byte o = b.v[4*l]: bit7 = enable; a = o & 7
+// (source bits 0..2); the half bit is bit5 of the byte at lane g = (l & ~7) | a,
+// NOT of lane l's own byte; source = (l & ~15) | (h << 3) | a. Pair tables like
+// rope's satisfy both rules; gathers such as [0,4,8,12] do not.
 static inline float64 v_f32_shuffle_b(float64 a, uchar256 b, int switches, float64 income) {
     (void) switches;
     float64 r;
     for (int l = 0; l < 64; l++) {
-        const uint8_t d = b.v[4 * l];  // direction byte at byte offset 4*l
-        if ((d & 0x80u) != 0) {
-            const int src = (l & ~15) | ((d & 0x20u) ? 8 : 0) | (int) (d & 0x07u);
-            r.v[l]        = a.v[src];
+        const uint8_t own = b.v[4 * l];
+        if ((own & 0x80u) != 0) {
+            const int a_lo = (int) (own & 0x07u);
+            const int g    = (l & ~7) | a_lo;
+            const int h    = (b.v[4 * g] & 0x20u) ? 1 : 0;
+            const int src  = (l & ~15) | (h << 3) | a_lo;
+            r.v[l]         = a.v[src];
         } else {
             r.v[l] = income.v[l];
         }

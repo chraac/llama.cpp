@@ -5909,6 +5909,140 @@ int rung_s4_probe() {
     return rc;
 }
 
+// h1479 L3: the four 256-byte direction vectors the first conv-update shuffle
+// body used, built locally in the bringup (independent of the production
+// gaudi-conv-update-dirs.h, which is the card-rule six-vector table): r1 = k^1
+// partner, r2 = k^2 partner, c = dest j <- src 4j, sn = dest o <- 4*floor(o/3)+o%3+1.
+// Byte 4*l is ENC(s) = 0x80 | (s & 7) | ((s & 8) << 2).
+static void shuf_probe_table(uint8_t * out) {
+    for (int o = 0; o < 16; o++) {
+        const int k = o & 3, base = o & 12;
+        const int j3 = (11 * o) >> 5;
+        const int s[4] = { base | (((k & 2) + 1 - (k & 1)) & 7), base | (((k & 1) + 2 - (k & 2)) & 7),
+                           (k << 2) & 0xff, (j3 << 2) + (o - 3 * j3) + 1 };
+        for (int v = 0; v < 4; v++) {
+            const uint8_t e = (uint8_t) (0x80 | (s[v] & 7) | ((s[v] & 8) << 2));
+            for (int l = o; l < 64; l += 16) {
+                for (int b = 0; b < 4; b++) {
+                    out[v * 256 + 4 * l + b] = e;
+                }
+            }
+        }
+    }
+}
+
+// shuf_probe — h1479 L3: the card's f32 SHUFFLE decode for the four
+// conv-update direction vectors (built by shuf_probe_table), the rope
+// pair-exchange table and a uniform 0xA0. x[l] = l, so out[l] is the source
+// lane the card read for lane l. Uses the existing shuf_probe ELF
+// (kernels/shuf_probe_gaudi2.c, loaded as "shuf_probe").
+int rung_shuf_probe() {
+    const int fd = open_device_retry();
+    if (fd < 0) {
+        printf("[SHUFPROBE FAIL] open\n");
+        return 1;
+    }
+    env_writer::setenv("GAUDI_SUBMIT", "legacy", 1);
+    env_writer::setenv("GGML_GAUDI_BATCH", "0", 1);
+    hlthunk_session & s = gaudi_session_for_fd(fd);
+    if (!s.ok()) {
+        printf("[SHUFPROBE FAIL] session attach\n");
+        hlthunk_close(fd);
+        return 1;
+    }
+    const uint64_t bytes = 256;
+    uint64_t       x_va = 0, dir_va = 0, out_va = 0;
+    {
+        uint64_t * vas[3] = { &x_va, &dir_va, &out_va };
+        for (int i = 0; i < 3; i++) {
+            const uint64_t h = hlthunk_device_memory_alloc(fd, bytes, 0, true, false);
+            *vas[i]          = h != 0 ? hlthunk_device_memory_map(fd, h, 0) : 0;
+            if (*vas[i] == 0) {
+                printf("[SHUFPROBE FAIL] DRAM alloc %d\n", i);
+                hlthunk_close(fd);
+                return 1;
+            }
+        }
+    }
+    launcher * l = create_hlthunk_launcher(fd);
+    if (l == nullptr) {
+        printf("[SHUFPROBE FAIL] launcher\n");
+        hlthunk_close(fd);
+        return 1;
+    }
+    std::vector<uint8_t> table(1024);
+    shuf_probe_table(table.data());
+    std::vector<std::pair<std::string, std::vector<uint8_t>>> cases;
+    for (int cs = 0; cs < 6; cs++) {
+        std::vector<uint8_t> dir(256);
+        if (cs < 4) {
+            memcpy(dir.data(), table.data() + cs * 256, 256);
+        } else if (cs == 4) {
+            for (int i = 0; i < 256; i++) {
+                const int lane = i >> 2;
+                dir[i]         = (uint8_t) (((lane & 8) ? 0x20 : 0) | ((lane & 7) ^ 1) | 0x80);
+            }
+        } else {
+            dir.assign(256, 0xA0);
+        }
+        cases.emplace_back(cs < 4 ? (cs == 0 ? "r1" : cs == 1 ? "r2" : cs == 2 ? "c" : "sn") : (cs == 4 ? "rope" : "0xA0"), dir);
+    }
+    // uniform-byte sweep: every byte of dir is b, so every lane's byte is b no
+    // matter which position it reads -> source = f(b, lane) directly.
+    std::vector<int> ubytes;
+    for (int b = 0x80; b <= 0xBF; b++) ubytes.push_back(b);
+    for (int b = 0x00; b <= 0x3F; b++) ubytes.push_back(b);
+    for (int b = 0xC0; b <= 0xFF; b++) ubytes.push_back(b);
+    for (int b : ubytes) {
+        char nm[32];
+        snprintf(nm, sizeof(nm), "u%02x", b);
+        cases.emplace_back(nm, std::vector<uint8_t>(256, (uint8_t) b));
+    }
+    // slot code: slot k (bytes 4k..4k+3) holds 0x80|k for k=0..63; distinct byte per slot
+    {
+        std::vector<uint8_t> d(256);
+        for (int k = 0; k < 64; k++) for (int by = 0; by < 4; by++) d[4 * k + by] = (uint8_t) (0x80 | k);
+        cases.emplace_back("slots", d);
+    }
+    int rc = 0;
+    for (size_t cs = 0; cs < cases.size(); cs++) {
+        const std::string nm = cases[cs].first;
+        const std::vector<uint8_t> & dir = cases[cs].second;
+        std::vector<uint8_t> xb(256), ob(256, 0);
+        for (int i = 0; i < 64; i++) {
+            ((float *) xb.data())[i] = (float) i;
+        }
+        if (!s.copy_h2d_direct(x_va, xb.data(), bytes) || !s.copy_h2d_direct(dir_va, dir.data(), bytes) ||
+            !s.copy_h2d_direct(out_va, ob.data(), bytes)) {
+            printf("[SHUFPROBE FAIL] copy %s\n", nm.c_str());
+            rc = 1;
+            continue;
+        }
+        gaudi_launch_desc desc = {};
+        desc.kernel_name       = "shuf_probe";
+        desc.index_space[0]    = 1;
+        desc.tensors[0]        = { x_va, { 64, 0, 0, 0, 0 }, 4, {} };
+        desc.tensors[1]        = { dir_va, { 256, 0, 0, 0, 0 }, 1, {} };
+        desc.tensors[2]        = { out_va, { 64, 0, 0, 0, 0 }, 4, {} };
+        desc.n_inputs          = 2;
+        desc.n_outputs         = 1;
+        if (l->launch(desc) != 0 || !s.copy_d2h_direct(ob.data(), out_va, bytes)) {
+            printf("[SHUFPROBE FAIL] launch %s\n", nm.c_str());
+            rc = 1;
+            continue;
+        }
+        const float * of = (const float *) ob.data();
+        printf("[SHUFPROBE] %-5s L0..15:", nm.c_str());
+        for (int i = 0; i < 16; i++) {
+            printf(" %d", (int) lroundf(of[i]));
+        }
+        printf(" | L16=%d L32=%d L48=%d L63=%d\n", (int) lroundf(of[16]), (int) lroundf(of[32]), (int) lroundf(of[48]), (int) lroundf(of[63]));
+    }
+    delete l;
+    hlthunk_close(fd);
+    return rc;
+}
+
 // x2_zp_probe — which operand does `v_i8_mac_x2_zp_b`'s zero point subtract
 // from, and is the x2 lane map unchanged? (kernels/x2_zp_probe_gaudi2.c)
 //
@@ -44214,6 +44348,8 @@ int main(int argc, char ** argv) {
         rc = rung_pad_probe();
     } else if (rung == "s4_probe") {
         rc = rung_s4_probe();
+    } else if (rung == "shuf_probe") {
+        rc = rung_shuf_probe();
     } else if (rung == "x2_zp_probe") {
         rc = rung_x2_zp_probe();
     } else if (rung == "m6_dccm") {

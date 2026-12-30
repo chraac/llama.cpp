@@ -26,6 +26,7 @@
 #include "gaudi-router-chain.h"  // h1451 Stage B: the fused router chain plan + armed helper
 #include "gaudi-ops.h"
 #include "gaudi-qids.h"  // h1381: real TPC launch queue ids in the idle-queue tests
+#include "gaudi-conv-update-claims.h"  // h1479 L3: the decode conv-update claim forms
 
 #include <gtest/gtest.h>
 
@@ -3242,4 +3243,372 @@ TEST(knobs, h1479_tpc_code_sram_knob_default_on_and_table) {
     const std::string ops = strip_cc_comments(
         read_file(std::string(GAUDI_SOURCE_DIR) + "/gaudi-scal-operands.cpp"));
     EXPECT_NE(ops.find("session_knobs::instance().tpc_code_sram()"), std::string::npos);
+}
+
+// h1479 L3: GGML_GAUDI_CONV_UPDATE is a strict opt-in (default OFF): OFF for
+// unset, empty and exactly "0"; ON for any other non-empty value.
+TEST(knobs, h1479_conv_update_knob_strict_opt_in_default_off) {
+    using ggml::gaudi::backend_knobs;
+    const char * name = "GGML_GAUDI_CONV_UPDATE";
+    const char * orig = std::getenv(name);
+    const std::string saved = orig != nullptr ? orig : "";
+
+    env_writer::unsetenv(name);
+    EXPECT_FALSE(backend_knobs::instance().conv_update()) << "unset defaults OFF";
+    env_writer::setenv(name, "", 1);
+    EXPECT_FALSE(backend_knobs::instance().conv_update()) << "empty is OFF";
+    env_writer::setenv(name, "0", 1);
+    EXPECT_FALSE(backend_knobs::instance().conv_update()) << "exactly \"0\" is OFF";
+    for (const char * v : { "1", "on", "yes", "00" }) {
+        env_writer::setenv(name, v, 1);
+        EXPECT_TRUE(backend_knobs::instance().conv_update()) << "\"" << v << "\"";
+    }
+    env_writer::unsetenv(name);
+    EXPECT_FALSE(backend_knobs::instance().conv_update()) << "restored unset";
+    if (orig != nullptr) {
+        env_writer::setenv(name, saved.c_str(), 1);
+    }
+}
+
+// h1479 L3: the decode conv-update form predicates (gaudi-conv-update-claims.h)
+// against the delta tower decode graph shapes: the conv-state prepend CONCAT,
+// the SSM_CONV over it and the conv-state store CPY are admitted at decode and
+// refused at prefill / for the wrong tap count / wrong state extent.
+TEST(knobs, h1479_conv_update_form_predicates_model_decode_shapes) {
+    struct ggml_init_params ip = {
+        /*.mem_size   =*/ ggml_tensor_overhead() * 128 + ggml_graph_overhead(),
+        /*.mem_buffer =*/ nullptr,
+        /*.no_alloc   =*/ true,
+    };
+    ggml_context * ctx = ggml_init(ip);
+    ASSERT_NE(ctx, nullptr);
+
+    using ggml::gaudi::conv_update_concat_form;
+    using ggml::gaudi::conv_update_ssm_conv_form;
+    using ggml::gaudi::conv_update_state_cpy_form;
+
+    const int64_t ch = 16;
+    ggml_tensor * cache = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 3 * ch, 1);
+    ggml_tensor * st    = ggml_reshape_3d(ctx, cache, 3, ch, 1);
+    ggml_tensor * x     = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, ch, 1);
+    ggml_tensor * tr    = ggml_transpose(ctx, x);
+    ggml_tensor * cat   = ggml_concat(ctx, st, tr, 0);
+    ggml_tensor * w     = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 4, ch);
+    ggml_tensor * dst   = ggml_ssm_conv(ctx, cat, w);
+
+    EXPECT_TRUE(conv_update_concat_form(cat));
+    EXPECT_TRUE(conv_update_ssm_conv_form(dst));
+    EXPECT_FALSE(conv_update_ssm_conv_form(cat));
+
+    // the conv-state store CPY: rows 1..3 of the concat window -> the dense row
+    ggml_tensor * last = ggml_view_3d(ctx, cat, 3, ch, 1, cat->nb[1], cat->nb[2], ggml_row_size(cat->type, 1));
+    ggml_tensor * cell = ggml_view_2d(ctx, cache, 3 * ch, 1, cache->nb[1], 0);
+    ggml_tensor * cpy  = ggml_cpy(ctx, last, cell);
+    EXPECT_TRUE(conv_update_state_cpy_form(cpy));
+
+    // prefill: two tokens along dim0 -> the concat is {5, ch}, refused
+    ggml_tensor * x2   = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, ch, 2);
+    ggml_tensor * tr2  = ggml_transpose(ctx, x2);
+    ggml_tensor * cat2 = ggml_concat(ctx, st, tr2, 0);
+    ggml_tensor * dst2 = ggml_ssm_conv(ctx, cat2, w);
+    EXPECT_FALSE(conv_update_concat_form(cat2));
+    EXPECT_FALSE(conv_update_ssm_conv_form(dst2));
+    ggml_tensor * last2 = ggml_view_3d(ctx, cat2, 3, ch, 1, cat2->nb[1], cat2->nb[2], ggml_row_size(cat2->type, 2));
+    ggml_tensor * cpy2  = ggml_cpy(ctx, last2, cell);
+    EXPECT_FALSE(conv_update_state_cpy_form(cpy2));
+
+    // wrong tap count: the weight {3, ch} is not the d_conv == 4 contract
+    ggml_tensor * w3   = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 3, ch);
+    ggml_tensor * dst3 = ggml_ssm_conv(ctx, cat, w3);
+    EXPECT_FALSE(conv_update_ssm_conv_form(dst3));
+
+    // a different state window ({9, ch} PLE-style) is not this form
+    ggml_tensor * cache9 = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 9 * ch, 1);
+    ggml_tensor * st9    = ggml_reshape_3d(ctx, cache9, 9, ch, 1);
+    ggml_tensor * cat9   = ggml_concat(ctx, st9, tr, 0);
+    EXPECT_FALSE(conv_update_concat_form(cat9));
+
+    // two sequences (n_seqs = 2 on the state) are refused: one slot only
+    ggml_tensor * cache_s = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 3 * ch, 2);
+    ggml_tensor * st_s    = ggml_reshape_3d(ctx, cache_s, 3, ch, 2);
+    ggml_tensor * x_s     = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, ch, 1, 2);
+    ggml_tensor * tr_s    = ggml_transpose(ctx, x_s);
+    ggml_tensor * cat_s   = ggml_concat(ctx, st_s, tr_s, 0);
+    EXPECT_FALSE(conv_update_concat_form(cat_s));
+
+    ggml_free(ctx);
+}
+
+namespace {
+
+// h1479 L3 / D1: the CONCAT and conv-state store CPY dispatches must never
+// elide their launch under GGML_GAUDI_CONV_UPDATE (nothing is folded), and the
+// SSM_CONV dispatch is the only node the knob switches. Returns an empty string
+// on success, a message on violation.
+std::string h1479_dispatch_fold_violation() {
+    const std::string ops = read_file(std::string(GAUDI_SOURCE_DIR) + "/gaudi-ops.cpp");
+    if (ops.empty()) {
+        return "gaudi-ops.cpp not found";
+    }
+    const size_t cat0 = ops.find("case GGML_OP_CONCAT:");
+    const size_t cat1 = ops.find("case GGML_OP_FILL:", cat0);
+    if (cat0 == std::string::npos || cat1 == std::string::npos) {
+        return "CONCAT dispatch block not found";
+    }
+    if (ops.substr(cat0, cat1 - cat0).find("conv_update") != std::string::npos) {
+        return "the CONCAT dispatch folds under GGML_GAUDI_CONV_UPDATE";
+    }
+    const size_t cpy_anchor = ops.find("// h21: flat f32 copy");
+    if (cpy_anchor == std::string::npos) {
+        return "CPY dispatch body not found";
+    }
+    const size_t cpy0 = ops.rfind("case GGML_OP_CPY:", cpy_anchor);
+    const size_t cpy1 = ops.find("case GGML_OP_CONT:", cpy_anchor);
+    if (cpy0 == std::string::npos || cpy1 == std::string::npos) {
+        return "CPY dispatch block bounds not found";
+    }
+    if (ops.substr(cpy0, cpy1 - cpy0).find("conv_update") != std::string::npos) {
+        return "the conv-state store CPY dispatch folds under GGML_GAUDI_CONV_UPDATE";
+    }
+    const size_t ssm0 = ops.find("case GGML_OP_SSM_CONV:");
+    if (ssm0 == std::string::npos || ssm0 > cat0) {
+        return "SSM_CONV dispatch block not found";
+    }
+    if (ops.substr(ssm0, cat0 - ssm0).find("conv_update_ssm_conv_form(dst)") == std::string::npos) {
+        return "the SSM_CONV update dispatch seam is missing";
+    }
+    return {};
+}
+
+}  // namespace
+
+// h1479 L3 / D1: a conv weight that is not dense f32 {4, ch} must not take the
+// update kernel; and the CONCAT and conv-state store CPY are never folded, so
+// their normal device bodies always run and keep conv_input materialised and
+// the state shifted for the ordinary path.
+TEST(knobs, h1479_conv_update_nonqualifying_weight_keeps_normal_bodies) {
+    struct ggml_init_params ip = {
+        /*.mem_size   =*/ ggml_tensor_overhead() * 96 + ggml_graph_overhead(),
+        /*.mem_buffer =*/ nullptr,
+        /*.no_alloc   =*/ true,
+    };
+    ggml_context * ctx = ggml_init(ip);
+    ASSERT_NE(ctx, nullptr);
+
+    using ggml::gaudi::conv_update_concat_form;
+    using ggml::gaudi::conv_update_ssm_conv_form;
+    using ggml::gaudi::conv_update_state_cpy_form;
+
+    const int64_t ch    = 16;
+    ggml_tensor * cache = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 3 * ch, 1);
+    ggml_tensor * st    = ggml_reshape_3d(ctx, cache, 3, ch, 1);
+    ggml_tensor * x     = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, ch, 1);
+    ggml_tensor * tr    = ggml_transpose(ctx, x);
+    ggml_tensor * cat   = ggml_concat(ctx, st, tr, 0);
+    ggml_tensor * w     = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 4, ch);
+    ggml_tensor * dst   = ggml_ssm_conv(ctx, cat, w);
+    ggml_tensor * last  = ggml_view_3d(ctx, cat, 3, ch, 1, cat->nb[1], cat->nb[2], ggml_row_size(cat->type, 1));
+    ggml_tensor * cell  = ggml_view_2d(ctx, cache, 3 * ch, 1, cache->nb[1], 0);
+    ggml_tensor * cpy   = ggml_cpy(ctx, last, cell);
+
+    ASSERT_TRUE(conv_update_concat_form(cat));
+    ASSERT_TRUE(conv_update_ssm_conv_form(dst));
+    ASSERT_TRUE(conv_update_state_cpy_form(cpy));
+
+    // non-f32 weight: the update kernel is not dispatched
+    ggml_tensor w_f16 = *w;
+    w_f16.type        = GGML_TYPE_F16;
+    ggml_tensor op_f16 = *dst;
+    op_f16.src[1]      = &w_f16;
+    EXPECT_FALSE(conv_update_ssm_conv_form(&op_f16))
+        << "a non-f32 conv weight must not take the update kernel";
+
+    // non-contiguous weight (padded row): refused too
+    ggml_tensor w_nc = *w;
+    w_nc.nb[0]       = 2 * sizeof(float);
+    ggml_tensor op_nc = *dst;
+    op_nc.src[1]      = &w_nc;
+    EXPECT_FALSE(conv_update_ssm_conv_form(&op_nc))
+        << "a non-contiguous conv weight must not take the update kernel";
+
+    // the CONCAT and CPY run their normal bodies in every case (never folded)
+    EXPECT_EQ(h1479_dispatch_fold_violation(), std::string());
+
+    ggml_free(ctx);
+}
+
+// h1479 L3 / D1: a conv-state CONCAT with no qualifying SSM_CONV consumer must
+// not be folded — its normal CONCAT and store bodies stay on the path. Since
+// nothing is folded in dispatch, the concat's output is always produced for
+// whatever consumer it has.
+TEST(knobs, h1479_conv_update_concat_without_qualifying_consumer_not_folded) {
+    struct ggml_init_params ip = {
+        /*.mem_size   =*/ ggml_tensor_overhead() * 96 + ggml_graph_overhead(),
+        /*.mem_buffer =*/ nullptr,
+        /*.no_alloc   =*/ true,
+    };
+    ggml_context * ctx = ggml_init(ip);
+    ASSERT_NE(ctx, nullptr);
+
+    using ggml::gaudi::conv_update_concat_form;
+    using ggml::gaudi::conv_update_ssm_conv_form;
+    using ggml::gaudi::conv_update_state_cpy_form;
+
+    const int64_t ch    = 16;
+    ggml_tensor * cache = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 3 * ch, 1);
+    ggml_tensor * st    = ggml_reshape_3d(ctx, cache, 3, ch, 1);
+    ggml_tensor * x     = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, ch, 1);
+    ggml_tensor * tr    = ggml_transpose(ctx, x);
+    ggml_tensor * cat   = ggml_concat(ctx, st, tr, 0);
+
+    // consumer 1: not an SSM_CONV at all
+    ggml_tensor * other = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 4, ch, 1);
+    ggml_tensor * add   = ggml_add(ctx, cat, other);
+    // consumer 2: an SSM_CONV over the same concat with a non-qualifying (d_conv 3) weight
+    ggml_tensor * w3    = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 3, ch);
+    ggml_tensor * conv3 = ggml_ssm_conv(ctx, cat, w3);
+    // consumer 3: the loader's 512-token placement probe (leaf conv_x, 3 seqs)
+    ggml_tensor * probe_x = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 3 + 512, ch, 3);
+    ggml_tensor * probe_w = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 4, ch);
+    ggml_tensor * probe   = ggml_ssm_conv(ctx, probe_x, probe_w);
+
+    EXPECT_TRUE(conv_update_concat_form(cat));
+    EXPECT_FALSE(conv_update_ssm_conv_form(add)) << "a non-SSM_CONV consumer does not arm the update";
+    EXPECT_FALSE(conv_update_ssm_conv_form(conv3)) << "a d_conv 3 SSM_CONV does not arm the update";
+    EXPECT_FALSE(conv_update_ssm_conv_form(probe)) << "the placement probe does not arm the update";
+
+    // no fold anywhere in dispatch: the CONCAT and its store always execute
+    EXPECT_EQ(h1479_dispatch_fold_violation(), std::string());
+
+    // the CPY predicate still matches the simple store so it is claimed on the
+    // device and runs its normal body (never elided)
+    ggml_tensor * last = ggml_view_3d(ctx, cat, 3, ch, 1, cat->nb[1], cat->nb[2], ggml_row_size(cat->type, 1));
+    ggml_tensor * cell = ggml_view_2d(ctx, cache, 3 * ch, 1, cache->nb[1], 0);
+    ggml_tensor * cpy  = ggml_cpy(ctx, last, cell);
+    EXPECT_TRUE(conv_update_state_cpy_form(cpy));
+
+    ggml_free(ctx);
+}
+
+// h1479 L3 / D1: the rollback-split store (cparams.n_rs_seq > 0, a SET_ROWS
+// over views of the concat window and the cache slots — llama-graph.cpp
+// build_conv_state_store) is not the simple store CPY and is never folded, and
+// the CONCAT is not folded either, so the rollback split always executes. At
+// one decode token the update kernel's slot-0 write is the same [h1, h2, x]
+// the rollback store writes, so the two agree.
+TEST(knobs, h1479_conv_update_rollback_split_store_not_folded) {
+    struct ggml_init_params ip = {
+        /*.mem_size   =*/ ggml_tensor_overhead() * 128 + ggml_graph_overhead(),
+        /*.mem_buffer =*/ nullptr,
+        /*.no_alloc   =*/ true,
+    };
+    ggml_context * ctx = ggml_init(ip);
+    ASSERT_NE(ctx, nullptr);
+
+    using ggml::gaudi::conv_update_concat_form;
+    using ggml::gaudi::conv_update_ssm_conv_form;
+    using ggml::gaudi::conv_update_state_cpy_form;
+
+    const int64_t ch = 16;
+    const int64_t K  = 2;
+    ggml_tensor * s   = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 3 * ch, K);
+    ggml_tensor * row = ggml_view_2d(ctx, s, 3 * ch, 1, s->nb[1], 0);
+    ggml_tensor * st  = ggml_reshape_3d(ctx, row, 3, ch, 1);
+    ggml_tensor * x   = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, ch, 1);
+    ggml_tensor * tr  = ggml_transpose(ctx, x);
+    ggml_tensor * cat = ggml_concat(ctx, st, tr, 0);
+    ggml_tensor * w   = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 4, ch);
+    ggml_tensor * dst = ggml_ssm_conv(ctx, cat, w);
+
+    // the rollback-split store: windows over the last three window columns of
+    // the concat, slots over the cache rows, slot_order (Kw = 1) reversed
+    ggml_tensor * windows    = ggml_view_4d(ctx, cat, 3, 1, ch, 1, ggml_element_size(cat), cat->nb[1],
+                                            cat->nb[2], ggml_row_size(cat->type, 1));
+    ggml_tensor * slots      = ggml_view_4d(ctx, s, 3, K, ch, 1, s->nb[1], ggml_row_size(s->type, 3),
+                                            s->nb[1], 0);
+    ggml_tensor * slot_order = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 1);
+    ggml_tensor * store      = ggml_set_rows(ctx, slots, windows, slot_order);
+
+    ASSERT_EQ(store->op, GGML_OP_SET_ROWS);
+    EXPECT_FALSE(conv_update_state_cpy_form(store))
+        << "the rollback-split store is not the simple store CPY";
+    EXPECT_TRUE(conv_update_concat_form(cat));
+    EXPECT_TRUE(conv_update_ssm_conv_form(dst));
+
+    // neither the CONCAT nor any store is folded: the rollback split runs
+    EXPECT_EQ(h1479_dispatch_fold_violation(), std::string());
+
+    ggml_free(ctx);
+}
+
+// h1479 L3 hardening: in snapshot mode (cparams.n_rs_seq > 0 on an
+// architecture that supports rollback but is not in the rs_replay list, e.g.
+// NEMOTRON_H/H_MOE or LFM2/LFM3 with d_conv 4) build_rs returns a view of the
+// GET_ROWS gather temp (llama-graph.cpp:4284-4286, :4382). That temp is dense
+// and device-resident but dead after the CONCAT node and reused by the
+// allocator, so the update kernel's state write must not be admitted there:
+// the state view's root must be the persistent leaf cache tensor
+// (GGML_OP_NONE). The same graph on the leaf cache row is still admitted. The
+// old CONCAT/store/conv bodies always run (nothing is folded).
+TEST(knobs, h1479_conv_update_snapshot_gather_state_refused) {
+    struct ggml_init_params ip = {
+        /*.mem_size   =*/ ggml_tensor_overhead() * 160 + ggml_graph_overhead(),
+        /*.mem_buffer =*/ nullptr,
+        /*.no_alloc   =*/ true,
+    };
+    ggml_context * ctx = ggml_init(ip);
+    ASSERT_NE(ctx, nullptr);
+
+    using ggml::gaudi::conv_update_concat_form;
+    using ggml::gaudi::conv_update_root;
+    using ggml::gaudi::conv_update_ssm_conv_form;
+    using ggml::gaudi::conv_update_state_cpy_form;
+
+    const int64_t ch    = 16;
+    ggml_tensor * cache = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 3 * ch, 1);
+
+    // --- snapshot mode: the state view is a view of the GET_ROWS gather temp
+    ggml_tensor * idx      = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 1);
+    ggml_tensor * gathered = ggml_get_rows(ctx, cache, idx);  // {3*ch, 1} f32
+    ggml_tensor * row_tmp  = ggml_view_2d(ctx, gathered, 3 * ch, 1, gathered->nb[1], 0);
+    ggml_tensor * st_tmp   = ggml_reshape_3d(ctx, row_tmp, 3, ch, 1);
+    ASSERT_EQ(conv_update_root(st_tmp), gathered);
+    ASSERT_EQ(conv_update_root(st_tmp)->op, GGML_OP_GET_ROWS);
+    ggml_tensor * x1    = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, ch, 1);
+    ggml_tensor * tr1   = ggml_transpose(ctx, x1);
+    ggml_tensor * cat1  = ggml_concat(ctx, st_tmp, tr1, 0);
+    ggml_tensor * w1    = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 4, ch);
+    ggml_tensor * dst1  = ggml_ssm_conv(ctx, cat1, w1);
+    ggml_tensor * last1 = ggml_view_3d(ctx, cat1, 3, ch, 1, cat1->nb[1], cat1->nb[2],
+                                       ggml_row_size(cat1->type, 1));
+    ggml_tensor * cell1 = ggml_view_2d(ctx, cache, 3 * ch, 1, cache->nb[1], 0);
+    ggml_tensor * cpy1  = ggml_cpy(ctx, last1, cell1);
+
+    EXPECT_FALSE(conv_update_concat_form(cat1))
+        << "a GET_ROWS gather temp state view (snapshot mode) must not be admitted";
+    EXPECT_FALSE(conv_update_ssm_conv_form(dst1))
+        << "the update kernel must not write its state into the gather temp";
+    EXPECT_FALSE(conv_update_state_cpy_form(cpy1));
+
+    // --- control: the same decode graph on the leaf cache row is admitted
+    ggml_tensor * st_leaf = ggml_reshape_3d(ctx, cache, 3, ch, 1);
+    ASSERT_EQ(conv_update_root(st_leaf)->op, GGML_OP_NONE);
+    ggml_tensor * x2    = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, ch, 1);
+    ggml_tensor * tr2   = ggml_transpose(ctx, x2);
+    ggml_tensor * cat2  = ggml_concat(ctx, st_leaf, tr2, 0);
+    ggml_tensor * w2    = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 4, ch);
+    ggml_tensor * dst2  = ggml_ssm_conv(ctx, cat2, w2);
+    ggml_tensor * last2 = ggml_view_3d(ctx, cat2, 3, ch, 1, cat2->nb[1], cat2->nb[2],
+                                       ggml_row_size(cat2->type, 1));
+    ggml_tensor * cell2 = ggml_view_2d(ctx, cache, 3 * ch, 1, cache->nb[1], 0);
+    ggml_tensor * cpy2  = ggml_cpy(ctx, last2, cell2);
+
+    EXPECT_TRUE(conv_update_concat_form(cat2)) << "the leaf cache row is the admitted state";
+    EXPECT_TRUE(conv_update_ssm_conv_form(dst2));
+    EXPECT_TRUE(conv_update_state_cpy_form(cpy2));
+
+    // the old bodies still run in both graphs (nothing is folded in dispatch)
+    EXPECT_EQ(h1479_dispatch_fold_violation(), std::string());
+
+    ggml_free(ctx);
 }

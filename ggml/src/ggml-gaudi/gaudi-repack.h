@@ -58,4 +58,10 @@ uint64_t gaudi_q4_0_blk128_plane(gaudi_dispatch_state & state, int fd, uint32_t 
 // check and invalidation stamp).
 uint64_t gaudi_repack_generation();
 
+// h1479 L3: stamp a plane creation that did not come through the weight
+// repack helpers (the decode conv-update weight plane), so the L10
+// prepared-pass cache does not store the pass that built it; mirrors the
+// counter bump the repack paths do on `repack_generation_v++`.
+void gaudi_repack_note_plane();
+
 }  // namespace ggml::gaudi

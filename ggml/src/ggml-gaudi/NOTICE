@@ -1,0 +1,68 @@
+Third-party attribution for the ggml-gaudi backend
+===================================================
+
+This file records the third-party code taken into this directory and the
+changes made to it, as required by its licence.
+
+GaudiRT — decode causal conv1d update kernel (Apache-2.0)
+---------------------------------------------------------
+
+Source file in this tree:
+  kernels/ssm_conv_update_f32_gaudi2.c
+
+Derived from:
+  GaudiRT (https://github.com/... — local checkout H:/code/cpp/ml/intel/GaudiRT,
+  revision 04ff9d9), file kernels/conv1d/causal_conv1d_update.c and the shared
+  helpers in kernels/conv1d/causal_conv1d_common.h.
+
+Upstream notice (GaudiRT NOTICE):
+  GaudiRT
+  Copyright 2026 GaudiRT contributors
+
+  Licensed under the Apache License, Version 2.0.
+  Existing third-party copyright and attribution notices are preserved.
+  (See the GaudiRT tree's THIRD_PARTY_NOTICES.md for component attribution and
+  scope; the HabanaLabs MIT packet headers are not copied here.)
+
+  Intel, Habana, and Gaudi names identify compatible hardware or external SDK
+  dependencies and do not imply affiliation, sponsorship, or endorsement.
+
+Licence: Apache License, Version 2.0 (the upstream file's SPDX header
+`SPDX-License-Identifier: Apache-2.0` is retained in the derived file).
+You may obtain a copy of the License at
+    http://www.apache.org/licenses/LICENSE-2.0
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS, WITHOUT
+WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied. See the
+License for the specific language governing permissions and limitations under
+the License.
+
+Change note (the derived body is MODIFIED from the upstream file):
+  * f32 data and state with 64-lane vectors (upstream is BF16/128-lane with
+    two f32 halves).
+  * the window comes from the graph's concatenated conv input (GGML_OP_CONCAT
+    output, ggml {4, ch} f32 flattened) and the weight is the ggml {4, ch} f32
+    layout flattened; both are read as 16-channel x 4-tap shuffle tiles.
+    Upstream reads {dim, state_len, slots} channel-fastest tensors and loads
+    the state itself.
+  * the persistent state stays {3, ch} f32 and is written only (shifted in
+    place to [h1, h2, x], slot 0 = the addressed row); the graph's own store
+    (simple CPY or rollback SET_ROWS) still runs and writes the same bytes.
+    No graph node is elided. Upstream does an in-place read-modify-write with
+    a dynamic slot index per batch entry; the dynamic state_indices operand,
+    pad_slot_id / slot-range guards and the bias operand are dropped.
+  * SiLU is not computed in this body (the ggml tower keeps its SiLU op on the
+    host behind the exactness gate); upstream's apply_silu flag is dropped.
+  * explicit cache_invalidate(SW_D) / cache_flush() around the state write per
+    work item (the h1478 store-then-load coherence guard).
+  * shuffle-based in-register transpose: the window and weight are read as
+    contiguous 1-D vectors {4*ch} (one 64-lane load holds 16 channels x 4
+    taps) and the 4-tap dot is a two-shuffle butterfly (pair exchange l^1 and
+    l^2). Under the card's measured f32 shuffle rule the half-select source
+    bit is read from a second lane's direction byte, so the lane compaction
+    (lane 4j -> lane j) and the shifted-state gather are each expressed as
+    the sum of TWO disjoint-lane shuffles driven by a 1536-byte host
+    direction table (six 256-byte vectors: r1, r2, cA, cB, snA, snB;
+    gaudi-conv-update-dirs.h). Upstream uses compile-time shuffle constants.
+  * work-item walk: dim0 = ceil(ch / 64), 16 four-channel shuffle blocks per
+    item (upstream: dim0 = ceil(dim / 128), one 128-lane block per item).

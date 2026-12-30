@@ -348,7 +348,13 @@ enum ggml_gaudi2_kernel : uint32_t {
     // {1} factor; kernels/scale_f32_exact_gaudi2.c), dispatched only with
     // GGML_GAUDI_CLAIM_SCALE_DECODE.
     GGML_GAUDI2_KERNEL_SCALE_F32_EXACT = 108,
-    GGML_GAUDI2_KERNEL_COUNT = 109,
+    // h1479 L3: the decode conv-update body (3 in / 2 out: window {4*ch},
+    // weight {4*ch}, dir_tab {1536} u8 -> out {ch}, state {3*ch}; contiguous
+    // descriptors, two-shuffle decomposition of the compaction and state
+    // gather; kernels/ssm_conv_update_f32_gaudi2.c), dispatched only with
+    // GGML_GAUDI_CONV_UPDATE (default OFF).
+    GGML_GAUDI2_KERNEL_SSM_CONV_UPDATE_F32 = 109,
+    GGML_GAUDI2_KERNEL_COUNT = 110,
 };
 
 // gated_delta_net row ranges per head: the launch's index-space dim0 is

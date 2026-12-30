@@ -269,6 +269,18 @@ class backend_knobs {
     // loads via the loader's 512-token SSM_CONV placement probe).
     bool claim_concat_decode() const { return claim_concat_decode_; }
 
+    // h1479 L3: GGML_GAUDI_CONV_UPDATE — the decode conv-update claim. Strict
+    // opt-in: OFF when unset, empty or exactly "0"; ON for any other
+    // non-empty value. ON claims the 27B delta tower's decode conv-state
+    // CONCAT, SSM_CONV and conv-state store CPY on the device; the CONCAT and
+    // the store keep running their normal device bodies (nothing is folded),
+    // and the SSM_CONV is dispatched as the update kernel
+    // kernels/ssm_conv_update_f32_gaudi2.c (GaudiRT causal_conv1d_update
+    // port, f32). The claim predicates live in gaudi-conv-update-claims.h; the
+    // dispatch reads this getter, never the environment. Prefill and every
+    // other shape stay on the CPU.
+    bool conv_update() const { return conv_update_; }
+
     // h1443 (port of the h1431 candidate): GGML_GAUDI_CLAIM_CONT — the
     // hyper-connection stream mean's decode 2-D strided f32 CONT. Default ON,
     // `=0` off (not_zero form): unset, empty and any value but exactly "0" are
@@ -479,6 +491,8 @@ class backend_knobs {
         claim_mul_dim0_   = not_zero("GGML_GAUDI_CLAIM_MUL_DIM0");
         // h1443: narrow CONCAT decode claim; default ON, "0" off.
         claim_concat_decode_ = not_zero("GGML_GAUDI_CLAIM_CONCAT_DECODE");
+        // h1479 L3: decode conv-update claim; strict opt-in (unset/empty OFF).
+        conv_update_         = strict_on("GGML_GAUDI_CONV_UPDATE");
         // h1443 (h1431 candidate): default ON, "0" off (see the getter).
         claim_cont_        = not_zero("GGML_GAUDI_CLAIM_CONT");
         // h1440 Item 2: default ON, "0" off (see the getter).
@@ -587,6 +601,7 @@ class backend_knobs {
     bool        claim_cont_attn_  = true;
     bool        claim_mul_dim0_   = true;
     bool        claim_concat_decode_ = true;
+    bool        conv_update_      = false;
     bool        claim_cont_        = true;
     bool        sigmoid_exact_    = true;
     bool        claim_scale_decode_ = true;

@@ -773,6 +773,12 @@ uint64_t gaudi_repack_generation() {
     return repack_generation_v;
 }
 
+// h1479 L3: a plane created outside the weight repack helpers (the decode
+// conv-update weight copy in gaudi-ops.cpp) still stamps the generation.
+void gaudi_repack_note_plane() {
+    repack_generation_v++;
+}
+
 repack_alloc repack_alloc_device(gaudi_arena & ar, int fd, size_t bytes, size_t reserve, bool place) {
     // 256 B alignment keeps the tensor-unit address math and the bulk-store
     // offsets happy for every plane the kernels read

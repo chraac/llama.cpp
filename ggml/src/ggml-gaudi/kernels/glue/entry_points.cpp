@@ -181,6 +181,8 @@ const blob blobs[GGML_GAUDI2_KERNEL_COUNT] = {
     {_binary___mul_f32_dim0_bcast_gaudi2_o_start, _binary___mul_f32_dim0_bcast_gaudi2_o_end},
     // h1443: the bit-exact scalar multiply (own blob; sim-tested, gate-dispatched).
     {_binary___scale_f32_exact_gaudi2_o_start, _binary___scale_f32_exact_gaudi2_o_end},
+    // h1479 L3: the decode conv-update body (own blob; sim-tested, gate-dispatched).
+    {_binary___ssm_conv_update_f32_gaudi2_o_start, _binary___ssm_conv_update_f32_gaudi2_o_end},
 };
 
 const char kernel_names[GGML_GAUDI2_KERNEL_COUNT][tpc_lib_api::MAX_NODE_NAME] = {
@@ -315,6 +317,8 @@ const char kernel_names[GGML_GAUDI2_KERNEL_COUNT][tpc_lib_api::MAX_NODE_NAME] = 
     "ggml_mul_f32_dim0_bcast",
     // h1443: the bit-exact scalar multiply
     "ggml_scale_f32_exact",
+    // h1479 L3: the decode conv-update body
+    "ggml_ssm_conv_update_f32",
 };
 
 // ---- shared helpers -------------------------------------------------------
@@ -1764,6 +1768,59 @@ tpc_lib_api::GlueCodeReturn instantiate_ssm_conv_f32(
     }
 
     return copy_elf(blobs[GGML_GAUDI2_KERNEL_SSM_CONV_F32], out_defs);
+}
+
+// h1479 L3: the decode conv-update body (kernels/ssm_conv_update_f32_gaudi2.c,
+// derived from GaudiRT's causal_conv1d_update, Apache-2.0; see NOTICE).
+// Contiguous 1-D descriptors (a 64-lane load always walks contiguous elements;
+// strides only scale the coordinate offset), 16 channels x 4 taps per vector,
+// shuffles under the card's f32 rule: the compaction and the state gather are
+// each TWO disjoint-lane shuffles summed together, from a 1536-byte direction
+// table (r1, r2, cA, cB, snA, snB).
+//   in  v        {4*ch}   f32   window [h0,h1,h2,x] per channel ({4, ch} flat)
+//       weight   {4*ch}   f32   ggml conv weight {4, ch} flattened
+//       dir_tab  {1536}   u8    six 256-B shuffle direction vectors
+//   out out      {ch}     f32   conv output
+//       state_wr {3*ch}   f32   shifted state [h1, h2, x] ({3, ch} flat)
+// Index space dim0 = ceil(ch / 64); dim1..4 = 1.
+tpc_lib_api::GlueCodeReturn instantiate_ssm_conv_update_f32(
+    const tpc_lib_api::HabanaKernelParams *  in_defs,
+    tpc_lib_api::HabanaKernelInstantiation * out_defs) {
+    using namespace tpc_lib_api;
+    if (in_defs->inputTensorNr != 3 || in_defs->outputTensorNr != 2) {
+        return GLUE_INCOMPATIBLE_INPUT_SIZE;
+    }
+    if (in_defs->inputTensors[0].geometry.dataType != DATA_F32 ||
+        in_defs->inputTensors[1].geometry.dataType != DATA_F32 ||
+        (in_defs->inputTensors[2].geometry.dataType != DATA_U8 &&
+         in_defs->inputTensors[2].geometry.dataType != DATA_I8) ||
+        in_defs->outputTensors[0].geometry.dataType != DATA_F32 ||
+        in_defs->outputTensors[1].geometry.dataType != DATA_F32) {
+        return GLUE_INCOMPATIBLE_DATA_TYPE;
+    }
+    const uint64_t ch = in_defs->outputTensors[0].geometry.maxSizes[0];
+    if (ch == 0 ||
+        in_defs->inputTensors[0].geometry.maxSizes[0] != 4 * ch ||
+        in_defs->inputTensors[1].geometry.maxSizes[0] != 4 * ch ||
+        in_defs->inputTensors[2].geometry.maxSizes[0] != 1536 ||
+        in_defs->outputTensors[1].geometry.maxSizes[0] != 3 * ch) {
+        return GLUE_INCOMPATIBLE_INPUT_SIZE;
+    }
+
+    out_defs->indexSpaceRank        = 5;
+    out_defs->indexSpaceGeometry[0] = (ch + 63) / 64;
+    for (int d = 1; d < 5; d++) {
+        out_defs->indexSpaceGeometry[d] = 1;
+    }
+
+    // one 64-lane vector per work item over the flat operands
+    map_dim_const(out_defs->inputTensorAccessPattern[0], 0, 4 * ch);
+    map_dim_const(out_defs->inputTensorAccessPattern[1], 0, 4 * ch);
+    map_dim_const(out_defs->inputTensorAccessPattern[2], 0, 1536);
+    map_dim_const(out_defs->outputTensorAccessPattern[0], 0, ch);
+    map_dim_const(out_defs->outputTensorAccessPattern[1], 0, 3 * ch);
+
+    return copy_elf(blobs[GGML_GAUDI2_KERNEL_SSM_CONV_UPDATE_F32], out_defs);
 }
 
 // h1005: the bias-only epilogue on the shipped blk128 decode body.
@@ -3908,6 +3965,12 @@ extern "C" tpc_lib_api::GlueCodeReturn InstantiateTpcKernel(
                 case ggml::gaudi::glue::GGML_GAUDI2_KERNEL_SSM_CONV_F32:
                     // h1260: the depthwise f32 SSM conv (2 in / 1 out).
                     return ggml::gaudi::glue::instantiate_ssm_conv_f32(in_defs, out_defs);
+                case ggml::gaudi::glue::GGML_GAUDI2_KERNEL_SSM_CONV_UPDATE_F32:
+                    // h1479 L3: the decode conv-update body (3 in / 2 out:
+                    // window {4*ch}, weight {4*ch}, dir_tab {1536} u8 ->
+                    // out {ch}, state_wr {3*ch}; contiguity + two-shuffle
+                    // decomposition of the compaction and state gather).
+                    return ggml::gaudi::glue::instantiate_ssm_conv_update_f32(in_defs, out_defs);
                 case ggml::gaudi::glue::GGML_GAUDI2_KERNEL_SIGMOID_EXACT_F32:
                     // h1440 Item 2: the bit-exact f32 sigmoid (1 in / 1 out,
                     // flat 64-lane blocks; same geometry as the unary bodies).

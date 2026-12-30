@@ -534,6 +534,19 @@ if (GGML_GAUDI_TESTS)
         target_link_libraries(test-gaudi-concat-twin PRIVATE GTest::gtest_main)
         add_test(NAME test-gaudi-concat-twin COMMAND test-gaudi-concat-twin)
 
+        # h1479 L3: host twin for the decode conv-update body
+        # (kernels/ssm_conv_update_f32_gaudi2.c, derived from GaudiRT's
+        # causal_conv1d_update). Compiles the kernel source under the h1441
+        # scalar shim with -ffp-contract=off and checks the device form against
+        # the host conv + state shift on the 27B's conv shapes (channels 10240,
+        # d_conv 4, state 3) and tail shapes, within the shipped conv body's
+        # twin tolerance (1e-6*|want| + 1e-5). Host-only: no card, no backend.
+        add_executable(test-gaudi-ssm-conv-update-twin tests/test-gaudi-ssm-conv-update-twin.cpp)
+        target_include_directories(test-gaudi-ssm-conv-update-twin PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
+        target_compile_options(test-gaudi-ssm-conv-update-twin PRIVATE -ffp-contract=off)
+        target_link_libraries(test-gaudi-ssm-conv-update-twin PRIVATE GTest::gtest_main)
+        add_test(NAME test-gaudi-ssm-conv-update-twin COMMAND test-gaudi-ssm-conv-update-twin)
+
         # h1450 item 3: host twin for the MoE slot gather — the index-builder
         # contract + the shipped GET_ROWS body (kernels/get_rows_f32_gaudi2.c)
         # and kernels/moe_slot_gather_gaudi2.c over a synthetic expert plane
@@ -701,6 +714,24 @@ if (GGML_GAUDI_TESTS)
         target_compile_options(test-gaudi-concat-decode PRIVATE -ffp-contract=off)
         target_link_libraries(test-gaudi-concat-decode PRIVATE GTest::gtest_main ggml)
         target_link_options(test-gaudi-concat-decode PRIVATE "LINKER:--no-as-needed")
+
+        # h1479 L3: card cell for the decode conv-update claim
+        # (GGML_GAUDI_CONV_UPDATE, default OFF). Links the shipped backend;
+        # asserts the knob/form gate (decode conv-state CONCAT + SSM_CONV +
+        # store CPY claimed only with the knob, prefill and the loader probe
+        # refused), runs the real concat -> cpy -> ssm_conv graph for 3
+        # sequential tokens on a device-resident conv-state row against the
+        # host reference (1e-6*|want| + 1e-5, state shift bit-exact), prints a
+        # per-token dump line, and checks the loader names
+        # ggml_ssm_conv_update_f32 and not the old concat/conv/packed-copy
+        # bodies. SKIPs without a card.
+        add_executable(test-gaudi-conv-update tests/test-gaudi-conv-update.cpp)
+        target_include_directories(test-gaudi-conv-update PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}
+            ${CMAKE_CURRENT_SOURCE_DIR}/..)
+        target_compile_options(test-gaudi-conv-update PRIVATE -ffp-contract=off)
+        target_link_libraries(test-gaudi-conv-update PRIVATE GTest::gtest_main ggml)
+        target_link_options(test-gaudi-conv-update PRIVATE "LINKER:--no-as-needed")
 
         # h1440 Item 3: card cells for the exact SIGMOID claim
         # (GGML_GAUDI_SIGMOID_EXACT + kernels/sigmoid_exact_f32_gaudi2.c).
