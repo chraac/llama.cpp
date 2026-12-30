@@ -132,6 +132,18 @@ class session_knobs {
     // no pass or launch path reads the environment.
     bool arc_debug() const { return arc_debug_; }
 
+    // h1479 L2: GGML_GAUDI_TPC_CODE_SRAM stages TPC kernel text in scal's
+    // on-chip SRAM code pool (the top 2 MiB of the SRAM aperture, below scal's
+    // 2 KiB nop slot: the same 4 GiB HI window as the idle-core nop kernel and
+    // the faster instruction fetch) instead of hbm_shared / global_hbm.
+    // DEFAULT ON (h1479 L2 flip after bar-2 and decode perplexity PASS):
+    // not_zero semantics — unset, empty (compose ${VAR:-} forwards an unset
+    // knob as "") and values other than "0" are ON; exactly "0" is OFF.
+    // Read once here (the load path and the launcher's one-time SRAM sizing
+    // read the cached member, never the env); an unavailable/exhausted pool
+    // falls back to today's placement.
+    bool tpc_code_sram() const { return tpc_code_sram_; }
+
     // ---- gaudi-launch-hlthunk.cpp -----------------------------------------
 
     // GGML_GAUDI_LPRE_SPLIT: raw string; nullptr/empty = the timer is off.
@@ -257,6 +269,7 @@ class session_knobs {
         scal_copy_         = scal_knob_follows_pass("GGML_GAUDI_SCAL_COPY");
         mme_stream_submit_ = set_not_zero("GGML_GAUDI_MME_STREAM_SUBMIT");
         arc_debug_         = arc_debug_knob_on(str("GGML_GAUDI_ARC_DEBUG"));
+        tpc_code_sram_     = not_zero("GGML_GAUDI_TPC_CODE_SRAM");
 
         lpre_split_ = str("GGML_GAUDI_LPRE_SPLIT");
 
@@ -335,6 +348,7 @@ class session_knobs {
     bool     scal_copy_             = false;
     bool     mme_stream_submit_     = false;
     bool     arc_debug_             = false;
+    bool     tpc_code_sram_         = true;
 
     const char * lpre_split_        = nullptr;
     bool     require_luts_          = false;

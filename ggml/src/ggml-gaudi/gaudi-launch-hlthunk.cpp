@@ -4935,11 +4935,34 @@ class hlthunk_launcher final : public launcher {
         return true;
     }
 
+    // h1479 L2: bytes at the top of the SRAM aperture that belong to the TPC
+    // code pool (and the scal nop slot above it) when GGML_GAUDI_TPC_CODE_SRAM
+    // is on; 0 when the knob is off, scal is absent or no pool fits, which
+    // leaves every data layout below byte for byte as before. Read once here
+    // and once in ensure_sram_cb (the pool plan is cached in the operands shim;
+    // never called on the pass or launch path).
+    uint64_t sram_code_top_used() const {
+        if (session_ == nullptr) {
+            return 0;
+        }
+        ggml::gaudi::scal_operands * sc = session_->scal();
+        if (sc == nullptr) {
+            return 0;
+        }
+        const auto &                   hw = session_->hw_ip();
+        ggml::gaudi::sram_code_pool_plan plan{};
+        if (!sc->sram_code_pool_info(hw.sram_base_address, hw.sram_size, &plan)) {
+            return 0;
+        }
+        return (uint64_t) hw.sram_size - (uint64_t) plan.data_bytes;
+    }
+
     bool ensure_batch() {
         if (batch_ready_) {
             return true;
         }
-        const auto & hw = session_->hw_ip();
+        const auto &   hw            = session_->hw_ip();
+        const uint64_t sram_top_used = sram_code_top_used();
         // S13 item 2 needs two image regions (the resident one keeps executing
         // while the next pass stages into the other). S13-B's arena is
         // append-only and needs no second region at all: a pass stages only
@@ -4947,7 +4970,8 @@ class hlthunk_launcher final : public launcher {
         // executing. Fall back to a single region — i.e. no overlap — rather
         // than refusing batch mode.
         if (img_arena_ && hw.sram_base_address != 0) {
-            const uint64_t avail = hw.sram_size > 0x40000 ? hw.sram_size - 0x40000 : 0;
+            const uint64_t avail =
+                hw.sram_size > 0x40000 + sram_top_used ? hw.sram_size - 0x40000 - sram_top_used : 0;
             if (avail < (2ull << 20)) {
                 GGML_LOG_INFO(
                     "ggml-gaudi: batch: SRAM too small for the CB arena (%llu KiB) — "
@@ -4959,13 +4983,14 @@ class hlthunk_launcher final : public launcher {
             img_arena_ = false;
         }
         const uint64_t img_span = img_arena_ ? 0 : (batch_pipe_ ? 2ull * batch_sram_max : (uint64_t) batch_sram_max);
-        if (hw.sram_base_address == 0 || hw.sram_size < 0x40000 + img_span) {
-            if (batch_pipe_ && hw.sram_base_address != 0 && hw.sram_size >= 0x40000 + batch_sram_max) {
+        if (hw.sram_base_address == 0 || hw.sram_size < 0x40000 + sram_top_used + img_span) {
+            if (batch_pipe_ && hw.sram_base_address != 0 &&
+                hw.sram_size >= 0x40000 + sram_top_used + batch_sram_max) {
                 GGML_LOG_INFO("ggml-gaudi: batch: SRAM holds one pass image, not two — overlap off\n");
                 batch_pipe_ = false;
             } else {
                 GGML_LOG_ERROR("ggml-gaudi: batch: no SRAM for the pass image (need %u KiB)\n",
-                               (uint32_t) ((img_span + 0x40000) / 1024));
+                               (uint32_t) ((img_span + 0x40000 + sram_top_used) / 1024));
                 return false;
             }
         }
@@ -5752,7 +5777,9 @@ class hlthunk_launcher final : public launcher {
             // the arena *is* the staging buffer: CBs are written into its host
             // mirror and a pass uploads only the suffix appended since the last
             // flush, so no copy between a build buffer and a staging buffer.
-            arena_bytes_   = (uint32_t) ((hw.sram_size - 0x40000) & ~(uint64_t) 63);
+            // h1479 L2: sram_top_used is the code pool carved by ensure_batch
+            // (0 when the knob is off), so the arena ends below it.
+            arena_bytes_   = (uint32_t) ((hw.sram_size - 0x40000 - sram_top_used) & ~(uint64_t) 63);
             arena_sram_va_ = batch_sram_va_;
             if (!session_->staging_alloc(batch_stage_, arena_bytes_)) {
                 GGML_LOG_ERROR("ggml-gaudi: batch: CB arena staging failed (%u KiB)\n", arena_bytes_ / 1024);
@@ -8404,8 +8431,9 @@ class hlthunk_launcher final : public launcher {
         if (sram_cb_va_ != 0) {
             return true;
         }
-        const auto & hw = session_->hw_ip();
-        if (hw.sram_base_address == 0 || hw.sram_size < 0x10000) {
+        const auto &   hw            = session_->hw_ip();
+        const uint64_t sram_top_used = sram_code_top_used();  // h1479 L2: code pool at the aperture top
+        if (hw.sram_base_address == 0 || hw.sram_size < 0x10000 + sram_top_used) {
             GGML_LOG_ERROR("ggml-gaudi: no user SRAM for the launch CB\n");
             return false;
         }
@@ -8464,11 +8492,11 @@ class hlthunk_launcher final : public launcher {
         }
         sram_parts_ = (uint32_t) tpc_ids_.size();
 
-        if (hw.sram_size <= 0x1000) {
+        if (hw.sram_size <= 0x1000 + sram_top_used) {
             GGML_LOG_ERROR("ggml-gaudi: no SRAM for launch slots\n");
             return false;
         }
-        const uint32_t fit = (hw.sram_size - 0x1000) / 0x2000;
+        const uint32_t fit = (uint32_t) ((hw.sram_size - 0x1000 - sram_top_used) / 0x2000);
         if (fit < sram_parts_) {
             sram_parts_ = fit > 0 ? fit : 1;
             tpc_ids_.resize(sram_parts_);
@@ -8478,7 +8506,7 @@ class hlthunk_launcher final : public launcher {
         // CB overwritten; the oldest CS is waited before a slot is reused.
         {
             const uint64_t per_launch = (uint64_t) sram_parts_ * 0x2000;
-            const uint64_t fit_slots  = (hw.sram_size - 0x1000) / per_launch;
+            const uint64_t fit_slots  = (hw.sram_size - 0x1000 - sram_top_used) / per_launch;
             sram_ring_                = (uint32_t) std::min<uint64_t>(fit_slots, 64);
             if (sram_ring_ == 0) {
                 sram_ring_ = 1;

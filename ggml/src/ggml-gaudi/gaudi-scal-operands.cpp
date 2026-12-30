@@ -314,6 +314,85 @@ bool scal_operands::pool_info(size_t * free_bytes, size_t * total_bytes) const {
     return true;
 }
 
+// h1479 L2: resolve the SRAM code pool once. Called with sram_mu_ held.
+void scal_operands::resolve_sram_plan_locked(uint64_t sram_base, uint32_t sram_size) {
+    if (sram_planned_) {
+        return;
+    }
+    sram_planned_ = true;
+    sram_pool_.reset(sram_code_pool_plan{});
+    sram_code_pool_plan plan{};
+    plan.data_bytes = sram_size;
+    const bool on = session_knobs::instance().tpc_code_sram();
+    if (!on) {
+        return;  // knob off: byte for byte today's placement, nothing queried or logged
+    }
+    const char * why = nullptr;
+    if (scal_ == nullptr || iface_ == nullptr) {
+        why = "no scal handle";
+    } else if (iface_->get_sram_size == nullptr) {
+        why = "scal_get_sram_size unavailable";
+    }
+    if (why == nullptr) {
+        uint32_t usable = iface_->get_sram_size(scal_);
+        if (usable > sram_size) {
+            usable = sram_size;  // never beyond the hardware aperture
+        }
+        plan = plan_sram_code_pool(sram_base, usable);
+        if (plan.base == 0) {
+            why = "no room for a code pool beside the data regions";
+        }
+    }
+    if (why != nullptr) {
+        fprintf(stderr, "ggml-gaudi: TPC code SRAM pool unavailable (%s, SRAM 0x%x at 0x%llx); "
+                        "kernel text stays in HBM\n", why, sram_size, (unsigned long long) sram_base);
+        return;
+    }
+    sram_pool_.reset(plan);
+    fprintf(stderr,
+            "ggml-gaudi: TPC code SRAM pool 0x%llx (%u B, %.1f KiB) below the scal nop slot; data below "
+            "0x%llx (%u B of %u B SRAM)\n",
+            (unsigned long long) plan.base, plan.size, (double) plan.size / 1024.0,
+            (unsigned long long) (sram_base + plan.data_bytes), plan.data_bytes, sram_size);
+}
+
+bool scal_operands::sram_code_pool_info(uint64_t sram_base, uint32_t sram_size,
+                                         sram_code_pool_plan * plan) {
+    if (plan != nullptr) {
+        *plan = {};
+    }
+    std::lock_guard<std::mutex> lock(sram_mu_);
+    resolve_sram_plan_locked(sram_base, sram_size);
+    if (sram_pool_.empty()) {
+        return false;
+    }
+    if (plan != nullptr) {
+        *plan = sram_pool_.plan();
+    }
+    return true;
+}
+
+bool scal_operands::sram_code_alloc(uint64_t sram_base, uint32_t sram_size, size_t size, uint64_t * va) {
+    if (va != nullptr) {
+        *va = 0;
+    }
+    std::lock_guard<std::mutex> lock(sram_mu_);
+    resolve_sram_plan_locked(sram_base, sram_size);
+    if (sram_pool_.empty()) {
+        return false;
+    }
+    if (sram_pool_.alloc(size, va)) {
+        return true;
+    }
+    if (!sram_exhausted_logged_) {
+        sram_exhausted_logged_ = true;
+        fprintf(stderr, "ggml-gaudi: TPC code SRAM pool exhausted (%u of %u B used, request %zu B); "
+                        "falling back to HBM for this and later kernels\n", sram_pool_.used(),
+                sram_pool_.plan().size, size);
+    }
+    return false;
+}
+
 } // namespace ggml::gaudi
 
 #else  // non-GNU hosts: there is no dlopen/scal — link-only stubs, seam always off
@@ -356,6 +435,20 @@ bool scal_operands::buffer_core_address(void *, uint32_t * core) const {
 }
 
 bool scal_operands::pool_info(size_t *, size_t *) const {
+    return false;
+}
+
+bool scal_operands::sram_code_pool_info(uint64_t, uint32_t, sram_code_pool_plan * plan) {
+    if (plan != nullptr) {
+        *plan = {};
+    }
+    return false;
+}
+
+bool scal_operands::sram_code_alloc(uint64_t, uint32_t, size_t, uint64_t * va) {
+    if (va != nullptr) {
+        *va = 0;
+    }
     return false;
 }
 

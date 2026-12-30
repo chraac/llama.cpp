@@ -39,14 +39,134 @@
 
 #pragma once
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <memory>
+#include <mutex>
 #include <string>
 
 #include "gaudi-scal-iface.h"
 
 namespace ggml::gaudi {
+
+// ---- h1479 L2: the on-chip SRAM TPC code pool ------------------------------
+//
+// Gaudi2 TPC hardware flushes its whole 64 KiB I-cache whenever the kernel base
+// address's upper 32 bits (the 4 GiB VA window, HI) change on that core, and
+// every launch invalidates the I-cache anyway; instruction refill from on-chip
+// SRAM costs 0.188 us/KiB against 0.307 us/KiB from HBM2e (GaudiRT
+// docs/gaudi2-pitfalls.md #41, Apache-2.0 documentation). scal's idle-core nop
+// kernel lives in on-chip SRAM (HI 0x1000ffff) while HBM-staged kernels are
+// HI 0x1001xxxx.
+//
+// The user SRAM aperture is [sram_base, sram_base + sram_size) (hw_ip). scal
+// keeps the top 2 KiB (SCAL_RESERVED_SRAM_SIZE_H6) for its TPC nop kernel and
+// scal_get_sram_size() already excludes it. The code pool is a slice at the
+// top of that quoted size, 0x2000-aligned (the vendor icache prefetch mask),
+// sharing the nop kernel's HI window, with the rest of the aperture left to
+// the launcher's per-launch CB ring and batch/pass images (the launcher ends
+// its data regions at `data_bytes` when a pool exists).
+inline constexpr uint32_t kSramCodePoolAlign   = 0x2000u;   // icache prefetch mask / alloc granule
+inline constexpr uint32_t kSramCodePoolTarget  = 2u << 20;  // 2 MiB default code pool
+// The launcher's data layout needs at least its 256 KiB per-launch CB ring
+// region plus the 8 MiB pass image ensure_batch() requires; a pool is only
+// carved when the aperture still leaves that much below it (no pool on the CI
+// stub's 1 MiB SRAM or any small aperture).
+inline constexpr uint32_t kSramCodePoolMinData = 0x40000u + (8u << 20);
+
+struct sram_code_pool_plan {
+    uint64_t base       = 0;  // pool base device VA; 0 = no pool
+    uint32_t size       = 0;  // pool capacity in bytes (a multiple of kSramCodePoolAlign)
+    uint32_t data_bytes = 0;  // bytes from the aperture base left below the pool
+};
+
+// Pure planner: `sram_size` is the usable (nop-slot-excluded) aperture size the
+// caller quoted; the pool is carved from its top, aligned down to the
+// allocation granule. Never more than a quarter of the aperture and never
+// leaving less than `min_data_bytes` below the pool. Returns a zero-base plan
+// (data_bytes = sram_size) when no pool fits or when the pool would straddle a
+// 4 GiB HI window (it could then itself flip the I-cache between kernels).
+inline sram_code_pool_plan plan_sram_code_pool(uint64_t sram_base, uint32_t sram_size,
+                                               uint32_t target_bytes = kSramCodePoolTarget,
+                                               uint32_t min_data_bytes = kSramCodePoolMinData) {
+    sram_code_pool_plan plan{};
+    plan.data_bytes = sram_size;
+    if (sram_base == 0 || (sram_base & (uint64_t) (kSramCodePoolAlign - 1u)) != 0 ||
+        sram_size < kSramCodePoolAlign * 4 || target_bytes < kSramCodePoolAlign ||
+        sram_base > std::numeric_limits<uint64_t>::max() - sram_size) {
+        return plan;
+    }
+    const uint32_t gran  = kSramCodePoolAlign;
+    const uint32_t raw   = sram_size & ~(gran - 1u);
+    uint32_t       want  = std::min(target_bytes & ~(gran - 1u), (raw / 4u) & ~(gran - 1u));
+    if (raw <= min_data_bytes) {
+        want = 0;
+    } else {
+        want = std::min(want, (raw - min_data_bytes) & ~(gran - 1u));
+    }
+    if (want < gran || want >= raw) {
+        return plan;
+    }
+    const uint64_t data_end = sram_base + (uint64_t) raw;
+    const uint64_t base     = data_end - (uint64_t) want;
+    if (base <= sram_base) {
+        return plan;
+    }
+    // The pool must sit inside one 4 GiB HI window and share the HI window of
+    // the region just below the quoted top (where scal's nop kernel lives when
+    // tpc_barrier_in_sram is on; this also holds for the un-reduced aperture).
+    const uint32_t hi_ref  = (uint32_t) ((sram_base + (uint64_t) sram_size - 1u) >> 32);
+    const uint32_t hi_base = (uint32_t) (base >> 32);
+    const uint32_t hi_end  = (uint32_t) ((base + (uint64_t) want - 1u) >> 32);
+    if (hi_base != hi_end || hi_base != hi_ref) {
+        return plan;
+    }
+    plan.base       = base;
+    plan.size       = want;
+    plan.data_bytes = (uint32_t) (base - sram_base);
+    return plan;
+}
+
+// The bump allocator over one plan. Kernel text is process-lifetime (the
+// loader's cache never frees), so there is no free list: every request is
+// rounded up to kSramCodePoolAlign and placed at the next address; an
+// oversized request returns false (the loader falls back to HBM) without
+// consuming capacity.
+class sram_code_pool {
+  public:
+    void reset(const sram_code_pool_plan & plan) {
+        plan_ = plan;
+        used_ = 0;
+    }
+    const sram_code_pool_plan & plan() const { return plan_; }
+    uint32_t                    used() const { return used_; }
+    bool                        empty() const { return plan_.base == 0 || plan_.size == 0; }
+
+    bool alloc(size_t bytes, uint64_t * va) {
+        if (va != nullptr) {
+            *va = 0;
+        }
+        if (empty() || bytes == 0 || bytes > (size_t) std::numeric_limits<uint32_t>::max()) {
+            return false;
+        }
+        const uint64_t step =
+            ((uint64_t) bytes + (kSramCodePoolAlign - 1u)) & ~(uint64_t) (kSramCodePoolAlign - 1u);
+        if (step > (uint64_t) plan_.size || (uint64_t) used_ > (uint64_t) plan_.size - step) {
+            return false;
+        }
+        if (va != nullptr) {
+            *va = plan_.base + used_;
+        }
+        used_ += (uint32_t) step;
+        return true;
+    }
+
+  private:
+    sram_code_pool_plan plan_{};
+    uint32_t            used_ = 0;
+};
 
 // h1317 Item 15: the fourth argument to scal_init — the ARC-FW synapse config
 // selected by GGML_GAUDI_SCAL_FW_SYNC_SCHEME.
@@ -115,6 +235,21 @@ class scal_operands {
     // get_memory). false when the pool info is unavailable.
     bool pool_info(size_t * free_bytes, size_t * total_bytes) const;
 
+    // h1479 L2: the on-chip SRAM TPC code pool (see the plan type above).
+    // `sram_code_pool_info` resolves the pool once from the Scal handle's
+    // quoted SRAM size (scal_get_sram_size) and the hardware aperture: false
+    // when GGML_GAUDI_TPC_CODE_SRAM is off, scal is absent, the queried size is
+    // unavailable, or the aperture cannot hold a pool beside the launcher's
+    // data floor. Never reads the environment (the knob is the session_knobs
+    // member). `data_bytes` is the aperture bytes left below the pool; the
+    // launcher ends its CB ring and pass images there.
+    bool sram_code_pool_info(uint64_t sram_base, uint32_t sram_size, sram_code_pool_plan * plan);
+
+    // Bump-allocate `size` bytes from the pool and return the device VA. false
+    // (and *va = 0) when the pool is off/unavailable or the request does not
+    // fit: the loader then keeps today's HBM placement.
+    bool sram_code_alloc(uint64_t sram_base, uint32_t sram_size, size_t size, uint64_t * va);
+
     // h746: the live `scal_handle_t` from scal_init (nullptr when the seam is
     // off). The GGML_GAUDI_SCAL_COPY transport resolves its streams/command
     // buffers against it — it does NOT call scal_init itself.
@@ -128,6 +263,7 @@ class scal_operands {
   private:
     scal_operands() = default;
     void destroy();
+    void resolve_sram_plan_locked(uint64_t sram_base, uint32_t sram_size);
 
     int    fd_   = -1;
     bool   owned_ = true;    // false when adopt() borrowed the handle (no destroy)
@@ -136,6 +272,13 @@ class scal_operands {
     void * scal_        = nullptr;  // scal_handle_t
     void * pool_        = nullptr;  // scal_pool_handle_t (global_hbm)
     void * pool_shared_ = nullptr;  // scal_pool_handle_t (hbm_shared)
+    // h1479 L2: the SRAM code pool state, resolved on the first query (load
+    // path only: the kernel loader's upload and the launcher's one-time SRAM
+    // sizing). Guarded by sram_mu_ like the other lazy load-path state.
+    std::mutex      sram_mu_;
+    bool            sram_planned_ = false;
+    sram_code_pool  sram_pool_{};
+    bool            sram_exhausted_logged_ = false;
 };
 
 // free-function form of scal_operands::open (the plan's `scal_operands_open`)

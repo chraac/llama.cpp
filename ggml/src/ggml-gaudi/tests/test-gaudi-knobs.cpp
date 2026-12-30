@@ -3191,3 +3191,55 @@ TEST(knobs, h1466_arc_debug_knob_parse_and_table) {
     EXPECT_NE(sched_code.find("GGML_GAUDI_ARC_DEBUG is off"), std::string::npos)
         << "sched-arc dispatch refuses by name when the knob is off";
 }
+
+// h1479 L2: GGML_GAUDI_TPC_CODE_SRAM — the on-chip SRAM kernel-text default
+// (default ON via not_zero: unset / empty are ON, only exactly "0" is OFF, so
+// compose's empty forward for an unset knob engages the default). Pins the
+// session_knobs table read and the census:
+// the knob is read once in session_knobs; the loader, the operands shim and
+// the launcher read the cached member, never the environment.
+TEST(knobs, h1479_tpc_code_sram_knob_default_on_and_table) {
+    using ggml::gaudi::session_knobs;
+    const char *      name  = "GGML_GAUDI_TPC_CODE_SRAM";
+    const char *      orig  = std::getenv(name);
+    const std::string saved = orig != nullptr ? orig : "";
+
+    env_writer::unsetenv(name);
+    EXPECT_TRUE(session_knobs::instance().tpc_code_sram()) << "unset defaults ON";
+    env_writer::setenv(name, "", 1);
+    EXPECT_TRUE(session_knobs::instance().tpc_code_sram()) << "empty (compose forward) is ON";
+    env_writer::setenv(name, "0", 1);
+    EXPECT_FALSE(session_knobs::instance().tpc_code_sram()) << "\"0\" is OFF";
+    for (const char * v : { "1", "on", "yes", "00", "0x0" }) {
+        env_writer::setenv(name, v, 1);
+        EXPECT_TRUE(session_knobs::instance().tpc_code_sram()) << "\"" << v << "\"";
+    }
+    env_writer::unsetenv(name);
+    EXPECT_TRUE(session_knobs::instance().tpc_code_sram()) << "restored unset is ON";
+    if (orig != nullptr) {
+        env_writer::setenv(name, saved.c_str(), 1);
+    }
+
+    const std::string sk = read_file(std::string(GAUDI_SOURCE_DIR) + "/gaudi-session-knobs.h");
+    ASSERT_FALSE(sk.empty());
+    const std::string sk_code = strip_cc_comments(sk);
+    EXPECT_NE(sk_code.find("tpc_code_sram_     = not_zero(\"GGML_GAUDI_TPC_CODE_SRAM\")"), std::string::npos)
+        << "the knob is read once in session_knobs";
+    EXPECT_NE(sk_code.find("bool tpc_code_sram() const"), std::string::npos) << "the knob getter exists";
+    EXPECT_EQ(sk_code.find("knob_getenv(\"GGML_GAUDI_TPC_CODE_SRAM\")"), std::string::npos)
+        << "only the table's not_zero helper reads the knob";
+
+    for (const char * file : { "gaudi-kernel-loader.cpp", "gaudi-scal-operands.cpp", "gaudi-launch-hlthunk.cpp" }) {
+        const std::string text = read_file(std::string(GAUDI_SOURCE_DIR) + "/" + file);
+        ASSERT_FALSE(text.empty()) << file;
+        const std::string code = strip_cc_comments(text);
+        EXPECT_EQ(code.find("knob_getenv(\"GGML_GAUDI_TPC_CODE_SRAM\")"), std::string::npos)
+            << file << " must not read the knob directly";
+    }
+    const std::string loader = strip_cc_comments(
+        read_file(std::string(GAUDI_SOURCE_DIR) + "/gaudi-kernel-loader.cpp"));
+    EXPECT_NE(loader.find("session_knobs::instance().tpc_code_sram()"), std::string::npos);
+    const std::string ops = strip_cc_comments(
+        read_file(std::string(GAUDI_SOURCE_DIR) + "/gaudi-scal-operands.cpp"));
+    EXPECT_NE(ops.find("session_knobs::instance().tpc_code_sram()"), std::string::npos);
+}

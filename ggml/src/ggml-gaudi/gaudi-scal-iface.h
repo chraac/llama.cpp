@@ -155,6 +155,11 @@ class scal_iface {
     using cg_info_fn       = int (*)(const scal_comp_group_handle_t comp_grp, scal_completion_group_info_t * info);
     using cg_wait_fn       = int (*)(const scal_comp_group_handle_t comp_grp, const uint64_t target,
                                      const uint64_t timeout);
+    // h1479 L2: scal_get_sram_size (scal.h:297) — the usable user-SRAM size the
+    // handle sees (scal subtracts the 2 KiB it reserves at the top for its TPC
+    // nop kernel). Optional: a library without it leaves the SRAM code pool
+    // unavailable and the kernel loader on its HBM path.
+    using sram_size_fn     = uint32_t (*)(const scal_handle_t scal);
 
     // Load libscal.so (and the optional libhl_logger.so) and resolve every
     // symbol the backend uses. Returns nullptr and fills *err only when the
@@ -181,6 +186,7 @@ class scal_iface {
     get_cg_fn        get_cg        = nullptr;
     cg_info_fn       cg_info       = nullptr;
     cg_wait_fn       cg_wait       = nullptr;
+    sram_size_fn     get_sram_size = nullptr;
 
   private:
     scal_iface() = default;
@@ -214,6 +220,7 @@ inline std::unique_ptr<scal_iface> scal_iface::load(std::string * err) {
     f->get_cg        = (get_cg_fn) sym("scal_get_completion_group_handle_by_name");
     f->cg_info       = (cg_info_fn) sym("scal_completion_group_get_info");
     f->cg_wait       = (cg_wait_fn) sym("scal_completion_group_wait");
+    f->get_sram_size = (sram_size_fn) sym("scal_get_sram_size");
     return f;
 #else
     if (err != nullptr) {

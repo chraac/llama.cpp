@@ -26,6 +26,7 @@
 
 #include "gaudi-scal-operands.h"  // h738: seam-on ELF/LUT allocations from hbm_shared
 #include "gaudi-ops.h"  // h1266: knob_getenv (load-path knobs)
+#include "gaudi-session-knobs.h"  // h1479 L2: GGML_GAUDI_TPC_CODE_SRAM (read once)
 #include "ggml-impl.h"
 
 #include <cstdio>
@@ -95,9 +96,29 @@ bool kernel_loader::upload(const std::string & name) {
     uint64_t                     va     = 0;
     uint32_t                     core   = 0;
     if (scal != nullptr) {
-        void * buf = scal->alloc(which_pool, kernel.tpc_binary_size, &va, "elf");
-        if (buf != nullptr) {
-            (void) scal->buffer_core_address(buf, &core);
+        // h1479 L2: GGML_GAUDI_TPC_CODE_SRAM (default ON, "0" opts out; read once in
+        // session_knobs) stages the text in scal's on-chip SRAM code pool (the
+        // top 2 MiB below scal's nop slot: the same 4 GiB HI window as the
+        // idle-core nop kernel, and the faster instruction refill). The pool
+        // is process-lifetime like every other kernel allocation; when it is
+        // unavailable or exhausted this falls through to today's placement
+        // byte for byte (hbm_shared / global_hbm, or the hlthunk path below
+        // when scal itself is absent).
+        bool placed = false;
+        if (session_knobs::instance().tpc_code_sram()) {
+            const hlthunk_hw_ip_info & hw      = session_.hw_ip();
+            uint64_t                   sram_va = 0;
+            if (scal->sram_code_alloc(hw.sram_base_address, hw.sram_size, kernel.tpc_binary_size, &sram_va)) {
+                va        = sram_va;
+                pool_name = "sram";
+                placed    = true;
+            }
+        }
+        if (!placed) {
+            void * buf = scal->alloc(which_pool, kernel.tpc_binary_size, &va, "elf");
+            if (buf != nullptr) {
+                (void) scal->buffer_core_address(buf, &core);
+            }
         }
     } else {
         pool_name = "hlthunk";

@@ -805,6 +805,28 @@ if (GGML_GAUDI_TESTS)
             ${CMAKE_CURRENT_SOURCE_DIR}
             ${CMAKE_CURRENT_SOURCE_DIR}/..)
         target_link_libraries(test-gaudi-scal-sync PRIVATE GTest::gtest_main ggml ${CMAKE_DL_LIBS})
+
+        # h1479 L2: the SRAM TPC code pool host test. Pure planner/allocator
+        # arms plus child probes against a mock libscal.so (tests/mock_scal.cpp,
+        # built as mock_scal/libscal.so) and the CI hlthunk stub: the operands
+        # shim's pool plan/alloc/exhaustion and the never-query knob-off path,
+        # and the kernel loader's hbm_shared/global_hbm fallback for the stub's
+        # 1 MiB SRAM aperture (knob on and off).
+        add_library(ggml-gaudi-mock-scal SHARED tests/mock_scal.cpp)
+        set_target_properties(ggml-gaudi-mock-scal PROPERTIES
+            OUTPUT_NAME "scal" PREFIX "lib" SKIP_BUILD_RPATH TRUE
+            LIBRARY_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/mock_scal")
+        add_executable(test-gaudi-sram-code-pool tests/test-gaudi-sram-code-pool.cpp)
+        target_include_directories(test-gaudi-sram-code-pool PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}
+            ${CMAKE_CURRENT_SOURCE_DIR}/..)
+        target_compile_definitions(test-gaudi-sram-code-pool PRIVATE
+            GAUDI_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}"
+            GAUDI_MOCK_SCAL_DIR="${CMAKE_CURRENT_BINARY_DIR}/mock_scal")
+        target_link_libraries(test-gaudi-sram-code-pool PRIVATE GTest::gtest_main ggml ${CMAKE_DL_LIBS})
+        target_link_options(test-gaudi-sram-code-pool PRIVATE "LINKER:--no-as-needed")
+        add_dependencies(test-gaudi-sram-code-pool ggml-gaudi-mock-scal ggml-gaudi-stub)
+        add_test(NAME test-gaudi-sram-code-pool COMMAND test-gaudi-sram-code-pool)
     endif()
 endif()
 
