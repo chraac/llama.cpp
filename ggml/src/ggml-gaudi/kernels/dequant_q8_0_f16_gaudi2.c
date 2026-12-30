@@ -34,11 +34,11 @@
 // v_f32_mul_x2_b scales it by the widened f16 scale half128, and
 // convert_float128_to_half128(y, SW_LINEAR | SW_RHNE) narrows once to f16 and
 // stores one 256-B half. No de-interleave, no byte-trick convert, no sign
-// fix. 16 VRF, no spills.
+// fix. 25 VRF, no spills.
 //
-// K LOOP. `_Pragma("clang loop unroll_count(2)")` so two 256-byte window loads
-// are in flight while the previous pair is decoded. Both loops have even trip
-// counts (paired 16 k, unpaired 32 k).
+// K LOOP. `_Pragma("clang loop unroll_count(4)")` on both loops (paired 16 k,
+// unpaired 32 k; both trip counts are multiples of 4) so four 256-byte
+// window loads are in flight while the previous group is decoded.
 //
 // ONE Q8 WINDOW, ONE READ. The index space is (rows/128) * nb flat, b-major
 // (b = it / row_blocks, rb = it % row_blocks; row_blocks = output dim0 / 128),
@@ -121,7 +121,7 @@ void main(tensor w_q, tensor w_d, tensor output, tensor mailbox, tensor dep_idx,
             const half128  dh  = v_f16_ld_tnsr_b((int5) {row_local + 128, b, 0, 0, 0}, w_d);
             const float128 fdh = convert_half128_to_float128(dh, SW_LINEAR);
 
-            _Pragma("clang loop unroll_count(2)")
+            _Pragma("clang loop unroll_count(4)")
             for (int j = 0; j < 16; ++j)
             {
                 const int k = k_blk + kk0 + j;
@@ -145,7 +145,7 @@ void main(tensor w_q, tensor w_d, tensor output, tensor mailbox, tensor dep_idx,
         }
         else
         {
-            _Pragma("clang loop unroll_count(2)")
+            _Pragma("clang loop unroll_count(4)")
             for (int j = 0; j < 32; ++j)
             {
                 const int k = k_blk + j;
