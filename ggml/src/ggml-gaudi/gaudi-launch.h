@@ -547,6 +547,24 @@ class launcher {
         return scratch(bytes);
     }
 
+    // h1493 (Phase 3 Item 2): the launcher-owned stage slots of a host-buffer
+    // activation cast (GGML_GAUDI_HOST_ACT_STAGE). A ring of four tags, one per
+    // in-flight staged cast; the index advances per staged cast so consecutive
+    // passes rotate and never share an in-flight slot. Tags 32..35 are unused
+    // by every other scratch_slot caller (kxn strip 20..24, FP8 25..31, MoE
+    // 0x41..0x72, D6 0xD6/0xD7, MME slot 3, the seam slots 1/2/4).
+    static constexpr uint32_t kHostActStageSlotBase = 32u;
+    static constexpr uint32_t kHostActStageRing     = 4u;
+
+    // h1493: one ring slot of host-activation stage scratch for `bytes`.
+    // Returns 0 when no device scratch is available or the open pass has
+    // already taken the whole ring (the caller keeps the direct mapped-host
+    // path). Default 0: the mock and every test launcher never stage.
+    virtual uint64_t host_act_stage_slot(size_t bytes) {
+        (void) bytes;
+        return 0;
+    }
+
     // D6 scratch-range tracking. Every scratch()/scratch_slot() implementation
     // calls note_scratch_handout(va, bytes) for the range it returns (including
     // the cached-hit path). scratch_range_generation() folds the per-range
@@ -725,6 +743,19 @@ class launcher {
     // the mock) never replay, so the shipped path is bit-identical.
     virtual void pass_cache_note_fill(uint64_t va, uint64_t nbytes, uint32_t value_bits, uint8_t dtype) {
         (void) va; (void) nbytes; (void) value_bits; (void) dtype;
+    }
+
+    // L10 + staged host activation (h1493, GGML_GAUDI_HOST_ACT_STAGE): the
+    // build just copied `nbytes` from the host pointer `src_host` into device
+    // scratch `dst_va` (the cast's descriptor read) before the pass being
+    // built. The copy is host work outside the pass's chunk list, so the
+    // launcher stages it against the pass ordinal and a replay re-issues the
+    // exact copy before that pass. Called after the blocking copy succeeded, so
+    // the pass ordinal already covers any flush a drain before the copy
+    // triggered. The default (and the mock) never replay, so the shipped path
+    // is byte-identical.
+    virtual void pass_cache_note_h2d(uint64_t dst_va, uint64_t src_host, uint64_t nbytes) {
+        (void) dst_va; (void) src_host; (void) nbytes;
     }
 
     // Does a pass that has been submitted but not yet drained still read or

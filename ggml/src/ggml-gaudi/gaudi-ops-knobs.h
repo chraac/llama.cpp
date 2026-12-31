@@ -46,6 +46,7 @@
 
 #include "../ggml-impl.h"  // GGML_LOG_WARN (ggml.h declares the function, not the macro)
 
+#include <cstddef>  // size_t (kHostActStageMinBytes)
 #include <cstdint>
 #include <cstdlib>  // std::strtoul
 #include <cstring>  // std::strcmp
@@ -54,6 +55,12 @@ namespace ggml::gaudi {
 
 // The two-state Q4_0 xd-in-plane reader (h1253: xp | xr).
 enum class q4_xd_in_plane_t : uint8_t { xp, xr };
+
+// h1493 (Phase 3 Item 2): the host-buffer activation staging floor. A wide-act
+// cast stages its f32 activation into device scratch only when the source
+// tensor holds at least this many bytes (1 MiB: skips decode and the small
+// prefill rows, where the staged copy cannot pay for itself).
+inline constexpr size_t kHostActStageMinBytes = size_t(1) << 20;
 
 class ops_knobs {
   public:
@@ -246,6 +253,22 @@ class ops_knobs {
     // reads only this member. q8_kxn() is the "not off" helper.
     kxn_mode         q8_kxn_mode() const { return q8_kxn_mode_; }
     bool             q8_kxn() const { return q8_kxn_mode_ != kxn_mode::off; }
+    // h1492 (Phase 3 Item 1): GGML_GAUDI_Q8_STRIP_STORE_PARTS, the TPC partition
+    // hint of the Q8_0 strip claim's MME->TPC f16->f32 widen store. 1 (the
+    // shipped single-partition store) when unset/empty/invalid; a decimal
+    // integer in 1..24 selects that many store partitions and makes the strip's
+    // widen fence use the fan-out form. Read once in the constructor; no
+    // dispatch path reads the environment.
+    uint32_t         q8_strip_store_parts() const { return q8_strip_store_parts_; }
+    // h1493 (Phase 3 Item 2): GGML_GAUDI_HOST_ACT_STAGE, the host-buffer
+    // activation cast staging route (desc_cast_wide_act copies a large f32
+    // host activation into device scratch with a blocking h2d and points the
+    // cast's descriptor at the scratch). STRICT OPT-IN, DEFAULT OFF: only the
+    // exact literal "1" enables it; unset, empty, "0" and every other text are
+    // OFF (not env_on, whose "0" arm is ON). Read once in the constructor
+    // through knob_getenv (listed in the [gaudi-knobs] line); the cast guard
+    // reads only this cached member.
+    bool             host_act_stage() const { return host_act_stage_; }
     // h1397: the strip width for the KxN strip route. 0 is one full-M strip
     // (the default: the single strip dominates 4096-row strips at every
     // n_tok); kKxnStripRowsHalf ("half", h1400) is the two-equal-strip K=2
@@ -599,6 +622,17 @@ class ops_knobs {
         // strip K=2 pair sentinel; a positive decimal multiple of 512 is that
         // strip width; anything else warns once and falls back to 0.
         q4_kxn_strip_rows_ = kxn_strip_rows_from(str("GGML_GAUDI_Q4_KXN_STRIP_ROWS"));
+        // h1492: Q8_STRIP_STORE_PARTS: unset/empty is 1 (the shipped store); a
+        // decimal integer in 1..24 is that partition hint; anything else warns
+        // once and falls back to 1.
+        q8_strip_store_parts_ = q8_strip_store_parts_from(str("GGML_GAUDI_Q8_STRIP_STORE_PARTS"));
+        // h1493: HOST_ACT_STAGE: strict opt-in, default OFF. Only the exact
+        // literal "1" enables; unset, empty, "0" and every other text are OFF
+        // (not env_on, whose "0" arm is ON). Read once here via knob_getenv.
+        {
+            const char * v  = str("GGML_GAUDI_HOST_ACT_STAGE");
+            host_act_stage_ = v != nullptr && std::strcmp(v, "1") == 0;
+        }
         gemv_sp_kernel_ = str("GGML_GAUDI_GEMV_SP_KERNEL");
         {
             const char * v = str("GGML_GAUDI_FA_KERNEL");
@@ -662,6 +696,36 @@ class ops_knobs {
             GGML_LOG_WARN("ggml-gaudi: kxn: GGML_GAUDI_Q4_KXN_STRIP_ROWS=\"%s\" is not a multiple of "
                           "512 (or full/auto/0/half); falling back to one full-M strip\n", v);
             return 0u;
+        }
+        return (uint32_t) val;
+    }
+
+    // h1492: the GGML_GAUDI_Q8_STRIP_STORE_PARTS value. Unset/empty is 1 (the
+    // shipped single-partition store); a decimal integer in 1..24 is that
+    // partition hint; anything else warns once and falls back to 1.
+    static uint32_t q8_strip_store_parts_from(const char * v) {
+        if (v == nullptr || v[0] == '\0') {
+            return 1u;
+        }
+        bool digits = true;
+        for (const char * p = v; *p != '\0'; ++p) {
+            if (*p < '0' || *p > '9') {
+                digits = false;
+                break;
+            }
+        }
+        unsigned long long val = 0;
+        if (digits) {
+            char * end = nullptr;
+            val        = std::strtoull(v, &end, 10);
+            if (end == nullptr || *end != '\0') {
+                digits = false;
+            }
+        }
+        if (!digits || val < 1ull || val > 24ull) {
+            GGML_LOG_WARN("ggml-gaudi: q8 strip: GGML_GAUDI_Q8_STRIP_STORE_PARTS=\"%s\" is not an "
+                          "integer in 1..24; using 1\n", v);
+            return 1u;
         }
         return (uint32_t) val;
     }
@@ -770,6 +834,8 @@ class ops_knobs {
     kxn_mode         q4_kxn_mode_         = kxn_mode::auto_;
     uint32_t         q4_kxn_strip_rows_   = 0u;
     kxn_mode         q8_kxn_mode_         = kxn_mode::auto_;
+    uint32_t         q8_strip_store_parts_ = 1u;
+    bool             host_act_stage_       = false;
     const char *     gemv_sp_kernel_       = nullptr;
     bool             cpy_packed_           = true;
     const char *     fa_kernel_            = "ggml_flash_attn_ext_f32_chains2";

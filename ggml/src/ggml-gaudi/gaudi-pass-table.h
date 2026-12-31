@@ -160,6 +160,25 @@ class prepared_pass_table {
         uint8_t  dtype        = 0;  // GGML_TYPE_F32 / GGML_TYPE_F16
     };
 
+    // h1493: one staged host-buffer activation copy (GGML_GAUDI_HOST_ACT_STAGE).
+    // Like a fill it is host work outside the pass's chunk list, so a prepared
+    // pass cannot carry it in its chunks: `src_host` is the CPU pointer the
+    // build copied from, `dst_va` the device scratch slot the cast's descriptor
+    // read, ordered before passes[pass_ordinal]. The destination is the exact
+    // stage slot the stored chunks bake into their CBs, so the copy record and
+    // the pass are one matched pair; a replay re-issues this copy before that
+    // pass so the staged bytes are refreshed from the live host source on every
+    // token. The host source pointer is already folded into the L10 word
+    // record (gaudi_pass_words: PC_SRC_VA = src->data of the ggml node), so a
+    // different host buffer is a different key and word record -- two host
+    // sources with the same shape and stage slot never share an entry.
+    struct h2d_copy {
+        uint32_t pass_ordinal = 0;  // replay before passes[pass_ordinal]
+        uint64_t dst_va       = 0;  // device scratch destination VA
+        uint64_t src_host     = 0;  // host source pointer
+        uint64_t nbytes       = 0;  // byte length of the copy
+    };
+
     struct entry {
         uint64_t              gen        = 0;  // arena_resets_ at build
         uint64_t              base       = 0;  // arena_sram_va_ at build
@@ -167,6 +186,7 @@ class prepared_pass_table {
         std::vector<uint64_t> words;           // exact node-list record (whole graph)
         std::vector<pass>     passes;          // the graph, in submission order
         std::vector<fill>     fills;           // the graph's host fills, by pass
+        std::vector<h2d_copy> h2ds;            // h1493: staged host activations, by pass
         // h1464 A9: verdicts computed once at insert (the arena is append-only
         // between resets and a reset clears the table; mail_pos/publish_witness
         // are fixed under pass_cache_on). Unchecked entries (host tests that
@@ -295,6 +315,58 @@ class prepared_pass_table {
     std::unordered_map<uint64_t, std::vector<entry>> map_;
     size_t                                           words_total_ = 0;  // records the table holds
 };
+
+// h1493: the L10 replay's staged-host-activation interleave, in one place so a
+// host test can pin the ordering the launcher's pass_cache_replay uses. The
+// copies are stored in build order (pass ordinals never decrease), so one
+// forward cursor interleaves them with the pass submissions exactly as the
+// fill cursor does: prepared_replay_h2ds re-issues every copy recorded for
+// `pass_ordinal` (and advances the cursor past them); prepared_replay_h2ds_after
+// runs any copy recorded at or past the last pass (defensive, mirroring the
+// fill tail). `copy` returns whether the copy landed; the first failure stops
+// the replay with false, leaving the cursor on the failed record.
+template <typename Copy>
+inline bool prepared_replay_h2ds(const prepared_pass_table::entry & e, size_t & cursor, uint32_t pass_ordinal,
+                                 Copy && copy) {
+    while (cursor < e.h2ds.size() && e.h2ds[cursor].pass_ordinal == pass_ordinal) {
+        if (!copy(e.h2ds[cursor])) {
+            return false;
+        }
+        cursor++;
+    }
+    return true;
+}
+
+// h1493 stage fix: the replay loop has just submitted the previous pass (its
+// batch_flush leaves that pass pending on the device), and that pass -- or an
+// earlier one -- can be the producer of the host activation a staged copy
+// reads (a Gaudi-claimed MUL writing a host-mapped buffer). If `pass_ordinal`
+// has at least one copy, retire every pending pass FIRST through `drain()`
+// (the launcher's batch_wait_all) and only then re-issue the copies. The
+// drain runs at most once per ordinal, before the first copy; a false return
+// stops the replay without firing the copy (a stale host read would corrupt
+// the graph). Host test: GaudiPassTable.StagedH2DCopiesReplayBeforeTheirPass.
+template <typename Drain, typename Copy>
+inline bool prepared_replay_h2ds_retiring(const prepared_pass_table::entry & e, size_t & cursor, uint32_t pass_ordinal,
+                                          Drain && drain, Copy && copy) {
+    if (cursor < e.h2ds.size() && e.h2ds[cursor].pass_ordinal == pass_ordinal) {
+        if (!drain()) {
+            return false;
+        }
+    }
+    return prepared_replay_h2ds(e, cursor, pass_ordinal, copy);
+}
+
+template <typename Copy>
+inline bool prepared_replay_h2ds_after(const prepared_pass_table::entry & e, size_t & cursor, Copy && copy) {
+    while (cursor < e.h2ds.size()) {
+        if (!copy(e.h2ds[cursor])) {
+            return false;
+        }
+        cursor++;
+    }
+    return true;
+}
 
 // h1391: append one queued MME record to the pending list. The launcher's
 // queue_mme_in_pass() calls this with the images mme_prepare_* stashed, the

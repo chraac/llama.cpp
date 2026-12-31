@@ -226,6 +226,10 @@ struct l10_census {
     // recurrent-state zero-init). Counted at note time; a replay is the only
     // consumer. Should equal the number of FILL nodes built.
     uint64_t fills   = 0;
+    // h1493: staged host-buffer activation copies the build recorded
+    // (GGML_GAUDI_HOST_ACT_STAGE). Counted at note time; a replay re-issues
+    // every one before its pass.
+    uint64_t h2ds    = 0;
     // h878: the pass cache's FINAL totals. Before this, hits/misses were only
     // printed under GGML_GAUDI_LAUNCH_TIMING, and the `[gaudi-pass-cache]`
     // store lines were periodic snapshots. A record that read one of those
@@ -253,10 +257,11 @@ void l10_census_emit() {
     }
     fprintf(stderr,
             "[gaudi-timing] --- L10 census: %llu graphs, submitted %llu chunks, %llu ops over"
-            " %llu flushes, %llu host fills; refused: %llu holds, %llu repack-gen, %llu xgen,"
+            " %llu flushes, %llu host fills, %llu staged h2d; refused: %llu holds, %llu repack-gen, %llu xgen,"
             " %llu caps, %llu moe-ids, %llu token-cache ---\n",
             (unsigned long long) g_l10.graphs, (unsigned long long) g_l10.chunks, (unsigned long long) g_l10.ops,
-            (unsigned long long) g_l10.flushes, (unsigned long long) g_l10.fills, (unsigned long long) g_l10.holds,
+            (unsigned long long) g_l10.flushes, (unsigned long long) g_l10.fills, (unsigned long long) g_l10.h2ds,
+            (unsigned long long) g_l10.holds,
             (unsigned long long) g_l10.repack, (unsigned long long) g_l10.xgen, (unsigned long long) g_l10.caps,
             (unsigned long long) g_l10.moe_ids, (unsigned long long) g_l10.token_cache);
     // h1186: passes per graph (the quantity this session made cacheable) and how
@@ -3347,6 +3352,9 @@ class hlthunk_launcher final : public launcher {
         // h1188: the host fills this graph executed, staged with every pass and
         // committed with them by the closing flush (see pass_cache_note_fill).
         pass_cache_fills_.clear();
+        // h1493: the staged host-activation copies this graph made, same rule
+        // (see pass_cache_note_h2d).
+        pass_cache_h2ds_.clear();
         pass_cache_stage_eligible_ = true;
         g_l10.graphs++;
         // L10: the repack generation at graph entry. A build that creates or
@@ -3379,6 +3387,10 @@ class hlthunk_launcher final : public launcher {
         cut_tail_launches_   = 0;
         cut_tail_certain_    = false;
         cut_tail_merged_     = false;
+        // h1493: a new graph starts with an empty open pass, so the host-act
+        // stage ring may hand out every slot again (the monotonic rotation
+        // index `stage_ring_next_` is kept so consecutive graphs rotate too).
+        stage_ring_used_     = 0;
         // h955: the copy bytes paid since the previous graph's entry, i.e. the
         // copies in the gap the previous graph opened (the 6.0 ms/token of h902).
         // Silent unless a copy ran and GGML_GAUDI_LAUNCH_TIMING is on.
@@ -3458,6 +3470,43 @@ class hlthunk_launcher final : public launcher {
         f.dtype        = dtype;
         pass_cache_fills_.push_back(f);
         g_l10.fills++;
+    }
+
+    // h1493: re-issue one recorded staged host-activation copy. The stored pass
+    // chunks bake the stage slot. The replay loop already retired every pending
+    // pass (batch_wait_all) before calling this for the ordinal, so the producer
+    // pass has completed its host write; the range drain below is the residual
+    // WAR guard for a pass still reading the slot (e.g. across graphs). Then
+    // the same blocking copy the build used.
+    bool replay_h2d(const prepared_pass_table::h2d_copy & h) {
+        if (h.nbytes == 0) {
+            return true;
+        }
+        if (h.dst_va == 0 || h.src_host == 0) {
+            return false;
+        }
+        ggml::gaudi::launcher_drain_for_range(h.dst_va, h.nbytes);
+        return session_->copy_h2d(h.dst_va, reinterpret_cast<const void *>((uintptr_t) h.src_host),
+                                  (size_t) h.nbytes);
+    }
+
+    void pass_cache_note_h2d(uint64_t dst_va, uint64_t src_host, uint64_t nbytes) override {
+        // Only a graph that is being built for a legal store stages copies; a
+        // replay returns before its node loop, so nothing is noted there.
+        if (!pass_cache_stage_eligible_) {
+            return;
+        }
+        // Pass-granularity replay is exact for the copy: the build copied into
+        // the stage slot BEFORE the cast launch, so re-issuing the copy before
+        // passes[pass_ordinal] reproduces the build order physically. Any
+        // flush the pre-copy drain triggered has already advanced the ordinal.
+        prepared_pass_table::h2d_copy h;
+        h.pass_ordinal = (uint32_t) pass_cache_stage_.size();  // the pass this copy precedes
+        h.dst_va       = dst_va;
+        h.src_host     = src_host;
+        h.nbytes       = nbytes;
+        pass_cache_h2ds_.push_back(h);
+        g_l10.h2ds++;
     }
 
     // h1294: a stored word list is replayable only if every word is a pure
@@ -3602,9 +3651,21 @@ class hlthunk_launcher final : public launcher {
             // here at their recorded ordinal, BEFORE the pass they precede. The
             // fills are stored in build order (pass ordinals only increase), so
             // a single forward cursor interleaves them with the pass submissions.
+            //
+            // h1493: the staged host-activation copies (GGML_GAUDI_HOST_ACT_STAGE)
+            // are host work outside the chunk list too, so a replay must re-issue
+            // each one (from the live host source into the stored stage slot) at
+            // its recorded ordinal, right before the pass whose cast reads it.
+            // Stage fix: the previous iteration's batch_flush only SUBMITTED the
+            // producer pass (ordinal i-1), which may still be executing the
+            // claimed MUL that writes the host source, so any ordinal carrying a
+            // copy first retires every pending pass (batch_wait_all) and only
+            // then copies (prepared_replay_h2ds_retiring); replay_h2d's own
+            // range drain covers any residual slot reader.
             const size_t npass         = hit->passes.size();
             size_t       fi            = 0;
             const size_t nfill         = hit->fills.size();
+            size_t       hi            = 0;
             // h1297: the stored chunk list already carries each pass's closer;
             // batch_flush must not append a second one.
             batch_replay_active_       = true;
@@ -3615,6 +3676,12 @@ class hlthunk_launcher final : public launcher {
                         return -1;
                     }
                     fi++;
+                }
+                if (!prepared_replay_h2ds_retiring(
+                        *hit, hi, (uint32_t) i, [this]() { return batch_wait_all(); },
+                        [this](const prepared_pass_table::h2d_copy & h) { return replay_h2d(h); })) {
+                    batch_replay_active_ = false;
+                    return -1;
                 }
                 const prepared_pass_table::pass & p = hit->passes[i];
                 // h1357: re-publish this pass's MME images and stage its dispatch
@@ -3653,6 +3720,14 @@ class hlthunk_launcher final : public launcher {
                     return -1;
                 }
                 fi++;
+            }
+            // h1493: the same defensive tail for a staged copy recorded at or
+            // past the last pass (never in the build's own order).
+            if (!prepared_replay_h2ds_after(*hit, hi, [this](const prepared_pass_table::h2d_copy & h) {
+                    return replay_h2d(h);
+                })) {
+                batch_replay_active_ = false;
+                return -1;
             }
             pass_cache_hits_++;
             g_l10.pc_hits++;
@@ -3784,6 +3859,10 @@ class hlthunk_launcher final : public launcher {
             // h1188: the host fills the build executed, ordered by pass. A
             // replay re-issues each before the pass it precedes.
             e.fills = std::move(pass_cache_fills_);
+            // h1493: the staged host-activation copies the build made, ordered
+            // by pass; a replay re-issues each before the pass whose cast read
+            // the stage slot.
+            e.h2ds = std::move(pass_cache_h2ds_);
             // h1464 A9: record the hit-time verdicts once at insert (the
             // arena is append-only until a reset clears the table, and the
             // store branch only runs when the words are pure).
@@ -3816,6 +3895,7 @@ class hlthunk_launcher final : public launcher {
         // The armed store is consumed: nothing more stages this graph.
         pass_cache_stage_.clear();
         pass_cache_fills_.clear();
+        pass_cache_h2ds_.clear();
         pass_cache_stage_eligible_ = false;
     }
 
@@ -3946,6 +4026,29 @@ class hlthunk_launcher final : public launcher {
     // The probe buffer: 1 MiB, a distinct key, allocated once and never used.
     uint64_t probe_scratch(uint32_t idx = 0) {
         return scratch_keyed(((uint64_t) (0xA110C + idx) << 40) | (1u << 20), 1u << 20);
+    }
+
+    // h1493: host-buffer activation stage slots (GGML_GAUDI_HOST_ACT_STAGE).
+    // A ring of kHostActStageRing tags (32..35, unused by every other scratch
+    // caller); the rotation index advances per staged cast, so consecutive
+    // passes never share a slot and a wrapped ring is covered by the caller's
+    // launcher_drain_for_range before the copy. A pass's chunks read the stage
+    // at execute time, so two casts in the same open pass must not share a
+    // slot: `stage_ring_used_` caps the open pass at one ring's worth of casts
+    // and the caller keeps the direct mapped-host path once it is spent. It
+    // resets when the open pass flushes and at graph_begin.
+    uint64_t host_act_stage_slot(size_t bytes) override {
+        if (session_ == nullptr || bytes == 0 || stage_ring_used_ >= kHostActStageRing) {
+            return 0;
+        }
+        const uint32_t idx = stage_ring_next_ % kHostActStageRing;
+        const uint64_t va  = scratch_slot(kHostActStageSlotBase + idx, bytes);
+        if (va == 0) {
+            return 0;
+        }
+        stage_ring_next_++;
+        stage_ring_used_++;
+        return va;
     }
 
     // GGML_GAUDI_ALLOC_PROBE = construct | first | matmul | norm, optional
@@ -8418,6 +8521,10 @@ class hlthunk_launcher final : public launcher {
         batch_pub_pending_.clear();
         batch_pub_op_.clear();
         batch_ranges_.clear();  // S20: on submit it moved into inflight_ranges_
+        // h1493: the pass just flushed, so the open pass is empty and the
+        // host-act stage ring may hand out its slots again (the rotation index
+        // keeps advancing so the next pass takes the next slot).
+        stage_ring_used_ = 0;
         batch_so_next_[0] = batch_so_next_[1] = batch_so_next_[2] = batch_so_next_[3] = 0;
         batch_ring_pos_ = (batch_ring_pos_ + 1) % batch_ring;
         launches_++;
@@ -8819,6 +8926,12 @@ class hlthunk_launcher final : public launcher {
     // pass that saw a different one (a reset split the graph -- not cacheable).
     std::vector<prepared_pass_table::pass> pass_cache_stage_;
     std::vector<prepared_pass_table::fill> pass_cache_fills_;      // h1188: host fills, by pass
+    // h1493: staged host-buffer activation copies (GGML_GAUDI_HOST_ACT_STAGE),
+    // by pass; committed with the fills and replayed before their pass.
+    std::vector<prepared_pass_table::h2d_copy> pass_cache_h2ds_;
+    // h1493: host-activation stage ring state (see host_act_stage_slot).
+    uint32_t                               stage_ring_next_ = 0;  // next ring slot (monotonic, mod ring)
+    uint32_t                               stage_ring_used_ = 0;  // slots spent in the open pass
     std::vector<byte_range>                pass_cache_ranges_cur_;
     std::vector<batch_word>                pass_cache_words_cur_;  // h1294: words of the pass being staged
     // h1357: the merged MME the pass being flushed carries, captured from the

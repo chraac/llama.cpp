@@ -100,6 +100,20 @@ std::string read_file(const std::string & path) {
     return ss.str();
 }
 
+// Whitespace-free view of comment-stripped source: source-scan literals stay
+// valid when a formatter re-aligns the code (the h1493 getter literal broke on
+// alignment spaces once).
+std::string squeeze_ws(const std::string & s) {
+    std::string out;
+    out.reserve(s.size());
+    for (const unsigned char c : s) {
+        if (!std::isspace(c)) {
+            out += (char) c;
+        }
+    }
+    return out;
+}
+
 // Strip // and /* */ comments so the source census tests the code, not prose.
 std::string strip_cc_comments(const std::string & s) {
     std::string out;
@@ -1144,6 +1158,128 @@ TEST(knobs, cast_body_default_shipped_and_unroll) {
     env_writer::setenv("GGML_GAUDI_CAST_BODY", "bogus", 1);
     EXPECT_FALSE(ops_knobs::instance().cast_unroll());
     env_writer::unsetenv("GGML_GAUDI_CAST_BODY");
+}
+
+// h1492 (Phase 3 Item 1): GGML_GAUDI_Q8_STRIP_STORE_PARTS = 1 (default) or a
+// decimal integer in 1..24; unset/empty/invalid fall back to 1.
+TEST(knobs, q8_strip_store_parts_default_and_bounds) {
+    using ggml::gaudi::ops_knobs;
+    env_writer::unsetenv("GGML_GAUDI_Q8_STRIP_STORE_PARTS");
+    EXPECT_EQ(ops_knobs::instance().q8_strip_store_parts(), 1u);
+    env_writer::setenv("GGML_GAUDI_Q8_STRIP_STORE_PARTS", "", 1);
+    EXPECT_EQ(ops_knobs::instance().q8_strip_store_parts(), 1u);
+    for (const char * v : { "1", "8", "24" }) {
+        env_writer::setenv("GGML_GAUDI_Q8_STRIP_STORE_PARTS", v, 1);
+        EXPECT_EQ(ops_knobs::instance().q8_strip_store_parts(),
+                  static_cast<uint32_t>(std::strtoul(v, nullptr, 10)))
+            << v;
+    }
+    for (const char * v : { "0", "25", "-1", "8x", "abc", " 8" }) {
+        env_writer::setenv("GGML_GAUDI_Q8_STRIP_STORE_PARTS", v, 1);
+        EXPECT_EQ(ops_knobs::instance().q8_strip_store_parts(), 1u) << v;
+    }
+    env_writer::unsetenv("GGML_GAUDI_Q8_STRIP_STORE_PARTS");
+    EXPECT_EQ(ops_knobs::instance().q8_strip_store_parts(), 1u);
+}
+
+// h1493 (Phase 3 Item 2): GGML_GAUDI_HOST_ACT_STAGE is STRICT OPT-IN, default
+// OFF: only the exact literal "1" enables the host-buffer activation staging
+// route; unset, empty, "0" and every other text are OFF (not env_on, whose
+// "0" arm is ON). Read once in ops_knobs through knob_getenv (registered in
+// the [gaudi-knobs] line); the cast guard reads the cached getter.
+TEST(knobs, h1493_host_act_stage_knob_strict_opt_in_default_off) {
+    using ggml::gaudi::ops_knobs;
+    const char *      name = "GGML_GAUDI_HOST_ACT_STAGE";
+    const char *      orig = std::getenv(name);
+    const std::string saved = orig != nullptr ? orig : "";
+
+    env_writer::unsetenv(name);
+    EXPECT_FALSE(ops_knobs::instance().host_act_stage()) << "unset defaults OFF";
+    env_writer::setenv(name, "", 1);
+    EXPECT_FALSE(ops_knobs::instance().host_act_stage()) << "empty is OFF";
+    env_writer::setenv(name, "0", 1);
+    EXPECT_FALSE(ops_knobs::instance().host_act_stage()) << "exactly \"0\" is OFF";
+    for (const char * v : { "1", "on", "yes", "00", " 1", "1x" }) {
+        env_writer::setenv(name, v, 1);
+        EXPECT_EQ(ops_knobs::instance().host_act_stage(), std::strcmp(v, "1") == 0) << "\"" << v << "\"";
+    }
+    env_writer::setenv(name, "1", 1);
+    EXPECT_TRUE(ops_knobs::instance().host_act_stage());
+    env_writer::unsetenv(name);
+    EXPECT_FALSE(ops_knobs::instance().host_act_stage()) << "restored unset";
+    if (orig != nullptr) {
+        env_writer::setenv(name, saved.c_str(), 1);
+    }
+
+    const std::string knobs_code = strip_cc_comments(
+        read_file(std::string(GAUDI_SOURCE_DIR) + "/gaudi-ops-knobs.h"));
+    EXPECT_NE(knobs_code.find("str(\"GGML_GAUDI_HOST_ACT_STAGE\")"), std::string::npos)
+        << "the knob is read once in ops_knobs (knob_getenv registry)";
+    EXPECT_NE(knobs_code.find("host_act_stage() const"), std::string::npos) << "the knob getter exists";
+    const std::string ops = strip_cc_comments(read_file(std::string(GAUDI_SOURCE_DIR) + "/gaudi-ops.cpp"));
+    EXPECT_NE(ops.find("ops_knobs::instance().host_act_stage()"), std::string::npos)
+        << "desc_cast_wide_act reads the cached getter";
+    EXPECT_EQ(ops.find("knob_getenv(\"GGML_GAUDI_HOST_ACT_STAGE\")"), std::string::npos)
+        << "gaudi-ops.cpp must not read the knob directly";
+}
+
+// h1493 stage fix: the host-activation staging route is scoped to the Q8 strip
+// A-cast, and its blocking h2d MUST follow a synchronize() (submit the open
+// pass + drain every pending pass), because the producer of the host
+// activation can be a Gaudi-claimed MUL in the SAME open pass that has not run
+// at graph-build time. The L10 replay loop must likewise retire pending passes
+// before re-issuing a recorded copy. Whitespace-tolerant source scans.
+TEST(knobs, h1493_host_act_stage_fix_staging_order_and_scope) {
+    const std::string ops = squeeze_ws(strip_cc_comments(read_file(std::string(GAUDI_SOURCE_DIR) + "/gaudi-ops.cpp")));
+    EXPECT_NE(ops.find("boolstage_host_act=false)"), std::string::npos)
+        << "desc_cast_wide_act has a trailing stage_host_act default";
+    const std::string guard = "if(stage_host_act&&ops_knobs::instance().host_act_stage())";
+    const size_t      branch = ops.find(guard);
+    ASSERT_NE(branch, std::string::npos) << "staging is gated by stage_host_act AND the cached knob";
+
+    // Inside the staging branch: synchronize() strictly before copy_h2d, the
+    // note strictly after the copy, and no reliance on the old range drain.
+    const size_t sync_at = ops.find("if(l.flush_pass()!=0||l.synchronize()!=0)", branch);
+    const size_t copy_at = ops.find("gaudi_session_copy_h2d(fd,stage_va,x->data,bytes)", branch);
+    const size_t note_at = ops.find("pass_cache_note_h2d(stage_va,", branch);
+    ASSERT_NE(sync_at, std::string::npos) << "staging must flush + synchronize before the copy";
+    ASSERT_NE(copy_at, std::string::npos);
+    ASSERT_NE(note_at, std::string::npos);
+    EXPECT_LT(sync_at, copy_at) << "synchronize() (submit + drain) must precede copy_h2d";
+    EXPECT_LT(copy_at, note_at) << "the copy is noted after it lands";
+    const size_t branch_end = ops.find("autod=ggml::gaudi::gaudi_build(l,kernel,{cast_items,n_tok},ggml::gaudi::in(x),", branch);
+    ASSERT_NE(branch_end, std::string::npos) << "the direct-cast fallback follows the staging branch";
+    const std::string stage_block = ops.substr(branch, branch_end - branch);
+    EXPECT_EQ(stage_block.find("launcher_drain_for_range"), std::string::npos)
+        << "staging must not rely on the already-submitted-only range drain";
+
+    // Scope: ONLY the Q8 strip call site passes stage_host_act=true; the Q4
+    // strip call (same cast helper, same shape) keeps the default (false).
+    EXPECT_NE(ops.find("desc_cast_wide_act(l,\"ggml_cast_f32_to_f16\",x,a16_va,k,n_tok,1u,0u,0u,true)"),
+              std::string::npos)
+        << "the Q8 strip claim opts into staging";
+    EXPECT_NE(ops.find("desc_cast_wide_act(l,\"ggml_cast_f32_to_f16\",x,a16_va,k,n_tok,1u))"), std::string::npos)
+        << "the Q4 strip claim must stay on the default (no staging)";
+
+    // The L10 replay loop drains pending passes through the retiring helper
+    // before its copies run.
+    const std::string lh = squeeze_ws(
+        strip_cc_comments(read_file(std::string(GAUDI_SOURCE_DIR) + "/gaudi-launch-hlthunk.cpp")));
+    EXPECT_NE(lh.find("prepared_replay_h2ds_retiring(*hit,hi,(uint32_t)i,[this](){returnbatch_wait_all();},"
+                      "[this](constprepared_pass_table::h2d_copy&h){returnreplay_h2d(h);})"),
+              std::string::npos)
+        << "the replay loop must call batch_wait_all before re-issuing staged copies";
+
+    // The retiring helper itself drains BEFORE prepared_replay_h2ds.
+    const std::string pt =
+        squeeze_ws(strip_cc_comments(read_file(std::string(GAUDI_SOURCE_DIR) + "/gaudi-pass-table.h")));
+    const size_t help_at = pt.find("inlineboolprepared_replay_h2ds_retiring(");
+    ASSERT_NE(help_at, std::string::npos) << "the retiring helper exists";
+    const size_t help_drain = pt.find("if(!drain())", help_at);
+    const size_t help_copy  = pt.find("returnprepared_replay_h2ds(e,cursor,pass_ordinal,copy);", help_at);
+    ASSERT_NE(help_drain, std::string::npos);
+    ASSERT_NE(help_copy, std::string::npos);
+    EXPECT_LT(help_drain, help_copy) << "drain must precede the copy in the retiring helper";
 }
 
 // h1441: the three compound-sigmoid-island knobs. Default ON, `=0` off:

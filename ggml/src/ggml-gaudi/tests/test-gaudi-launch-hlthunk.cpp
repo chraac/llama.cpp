@@ -29,6 +29,7 @@
 #include "../gaudi-launch.h"
 #include "../gaudi-mme-desc.h"       // h1391 gap A: mme_prepare_fp16_ab offset/slot-3 bounds
 #include "../gaudi-pass-table.h"  // h1357: the L10 table + the merged-MME replay apply
+#include "../gaudi-pass-fold.h"   // h1493: the L10 word fold (staged host source key test)
 #include "../gaudi-scal-tpc-pass.h"  // h1391 gap B: prepared_mme_to_scal (the real arm-word builder)
 
 // h237: gaudi_build() is a header template over real ggml_tensor operands;
@@ -4380,6 +4381,239 @@ TEST(GaudiPassTable, StoredEntryVerdictsSkipPerHitRescans) {
     auto validate = [](uint64_t, uint64_t, uint32_t, uint64_t) { return false; };
     EXPECT_EQ(prepared_mme_resident_tokens_refusal(bad, validate), nullptr);
     EXPECT_NE(prepared_mme_resident_refusal(bad, validate), nullptr);
+}
+
+// h1493 (Phase 3 Item 2): the L10 staged host-activation copy (h2d) record.
+// The table stores the copies beside the fills, ordered by the pass they
+// precede; the replay helper re-issues every copy recorded for pass i BEFORE
+// pass i is submitted (mirroring pass_cache_replay's fill cursor), so a
+// prepared-pass hit refreshes the stage scratch from the live host source.
+// Plant: a replay that skipped the h2d copies records only the two pass
+// events, so the ASSERT_EQ(events.size(), 5) / per-event EXPECTs fail.
+TEST(GaudiPassTable, StagedH2DCopiesReplayBeforeTheirPass) {
+    using namespace ggml::gaudi;
+    prepared_pass_table table;
+    constexpr uint64_t   key     = 0x1493;
+    constexpr uint64_t   sram    = 0x90000000ull;
+    constexpr uint64_t   window  = 0x10000;
+    constexpr uint64_t   stage_a = 0x100000000ull;
+    constexpr uint64_t   stage_b = 0x100020000ull;
+    constexpr uint64_t   host_a  = 0x7f0000001000ull;
+    constexpr uint64_t   host_b  = 0x7f0000200000ull;
+    constexpr uint64_t   nbytes  = 12582912ull;  // 6144 * 512 * 4
+
+    prepared_pass_table::entry e;
+    e.gen        = 3;
+    e.base       = sram;
+    e.gen_repack = 1;
+    e.words      = { 0x1493, 0x4242 };
+    prepared_pass_table::pass p0;
+    p0.ops = 1;
+    p0.chunks.push_back({ sram + 0x40u, 64u, 20u });
+    prepared_pass_table::pass p1;
+    p1.ops = 1;
+    p1.chunks.push_back({ sram + 0x800u, 64u, 20u });
+    e.passes.push_back(std::move(p0));
+    e.passes.push_back(std::move(p1));
+    // Pass 0 holds two staged casts (two distinct stage slots); pass 1 one.
+    e.h2ds.push_back({ 0u, stage_a, host_a, nbytes });
+    e.h2ds.push_back({ 0u, stage_b, host_b, nbytes });
+    e.h2ds.push_back({ 1u, stage_a, host_b, nbytes });
+    const prepared_pass_table::entry stored = e;  // entry copy keeps the records
+    ASSERT_EQ(stored.h2ds.size(), 3u);
+    ASSERT_EQ(table.insert(key, std::move(e), /*repack_moved=*/false, /*multi_on=*/true), -1);
+
+    const prepared_pass_table::entry * hit = table.find(key, { 0x1493, 0x4242 }, 3, sram, 1, sram, (size_t) window);
+    ASSERT_NE(hit, nullptr);
+    ASSERT_EQ(hit->h2ds.size(), 3u);
+    EXPECT_EQ(hit->h2ds[0].pass_ordinal, 0u);
+    EXPECT_EQ(hit->h2ds[0].dst_va, stage_a);
+    EXPECT_EQ(hit->h2ds[0].src_host, host_a);
+    EXPECT_EQ(hit->h2ds[0].nbytes, nbytes);
+    EXPECT_EQ(hit->h2ds[1].pass_ordinal, 0u);
+    EXPECT_EQ(hit->h2ds[1].dst_va, stage_b);
+    EXPECT_EQ(hit->h2ds[1].src_host, host_b);
+    EXPECT_EQ(hit->h2ds[2].pass_ordinal, 1u);
+    EXPECT_EQ(hit->h2ds[2].dst_va, stage_a);
+    EXPECT_EQ(hit->h2ds[2].src_host, host_b);
+
+    // Replay order, exactly as pass_cache_replay runs it: the copies for
+    // ordinal i are re-issued before pass i is submitted, and (h1493 stage
+    // fix) every ordinal that carries a copy first retires the pending passes
+    // -- the producer pass was just submitted by the previous iteration's
+    // flush and may be the claimed MUL writing the host source -- BEFORE the
+    // first copy callback fires.
+    enum event_kind { copy_ev, pass_ev, drain_ev };
+    struct event {
+        event_kind kind;
+        uint64_t   value;  // pass index, or the staged copy's src_host
+    };
+    std::vector<event> events;
+    size_t             cursor = 0;
+    auto               drain  = [&]() {
+        events.push_back({ drain_ev, 0 });
+        return true;
+    };
+    auto copy = [&](const prepared_pass_table::h2d_copy & h) {
+        events.push_back({ copy_ev, h.src_host });
+        return true;
+    };
+    for (uint32_t i = 0; i < (uint32_t) hit->passes.size(); i++) {
+        ASSERT_TRUE(prepared_replay_h2ds_retiring(*hit, cursor, i, drain, copy));
+        events.push_back({ pass_ev, (uint64_t) i });
+    }
+    ASSERT_TRUE(prepared_replay_h2ds_after(*hit, cursor, copy));
+    EXPECT_EQ(cursor, 3u);
+    const std::vector<event> expected = {
+        { drain_ev, 0 }, { copy_ev, host_a }, { copy_ev, host_b }, { pass_ev, 0 },
+        { drain_ev, 0 }, { copy_ev, host_b }, { pass_ev, 1 },
+    };
+    ASSERT_EQ(events.size(), expected.size());
+    for (size_t k = 0; k < expected.size(); k++) {
+        EXPECT_EQ(events[k].kind, expected[k].kind) << "event " << k;
+        EXPECT_EQ(events[k].value, expected[k].value) << "event " << k;
+    }
+    // Every copy fires only after the pending passes were drained for that
+    // ordinal (and the drain resets at each pass event).
+    bool drained_since_pass = false;
+    for (size_t k = 0; k < events.size(); k++) {
+        if (events[k].kind == drain_ev) {
+            drained_since_pass = true;
+        } else if (events[k].kind == copy_ev) {
+            EXPECT_TRUE(drained_since_pass) << "copy " << k << " fired before the pending passes were drained";
+        } else {  // pass_ev: the next ordinal must drain again before its copies
+            drained_since_pass = false;
+        }
+    }
+
+    // A failed drain stops the replay BEFORE the copy fires (the copy callback
+    // must not read a possibly-stale host source) and leaves the cursor on the
+    // first copy of that ordinal.
+    size_t                drain_fail_cursor = 0;
+    std::vector<uint64_t> copied_after_fail;
+    int                   drain_calls = 0;
+    auto                  second_drain_fails = [&]() {
+        return ++drain_calls != 2;  // ordinal 0 drains, ordinal 1 fails
+    };
+    auto record_copy = [&](const prepared_pass_table::h2d_copy & h) {
+        copied_after_fail.push_back(h.src_host);
+        return true;
+    };
+    ASSERT_TRUE(prepared_replay_h2ds_retiring(*hit, drain_fail_cursor, 0, second_drain_fails, record_copy));
+    EXPECT_EQ(drain_fail_cursor, 2u);
+    EXPECT_EQ(copied_after_fail.size(), 2u);
+    EXPECT_FALSE(prepared_replay_h2ds_retiring(*hit, drain_fail_cursor, 1, second_drain_fails, record_copy));
+    EXPECT_EQ(copied_after_fail.size(), 2u) << "a failed drain must not fire the copy callback";
+    EXPECT_EQ(drain_fail_cursor, 2u) << "the cursor stops before the skipped copy";
+
+    // A failed copy stops the replay and leaves the cursor on the failed record
+    // (the launcher then fails the graph rather than submitting a stale stage).
+    size_t                fail_cursor = 0;
+    std::vector<uint64_t> attempted;
+    auto                  ok_drain    = []() { return true; };
+    auto                  fail_second = [&](const prepared_pass_table::h2d_copy & h) {
+        attempted.push_back(h.src_host);
+        return attempted.size() != 2;
+    };
+    EXPECT_FALSE(prepared_replay_h2ds_retiring(*hit, fail_cursor, 0, ok_drain, fail_second));
+    EXPECT_EQ(attempted.size(), 2u);
+    EXPECT_EQ(attempted[1], host_b);
+    EXPECT_EQ(fail_cursor, 1u) << "the cursor stops on the copy that failed";
+}
+
+// h1493 (Phase 3 Item 2): the L10 word record distinguishes the host source
+// pointer of a staged cast even when the cast's descriptor input VA is the
+// same stage_va and the shape is the same. The words are folded from the ggml
+// graph nodes (gaudi_pass_words: src[s]->data -> PC_SRC_VA), never from the
+// launcher descriptor, so swapping the descriptor's device_addr to scratch
+// leaves the host source in the key; changing it changes the key, the words,
+// and the table verdict. The stage_va itself is not a key word: it rides in
+// the stored pass chunks and the stored h2d_copy as one matched pair.
+TEST(GaudiPassFold, StagedHostSourceChangesTheL10KeyAndWords) {
+    using namespace ggml::gaudi;
+    constexpr uint64_t stage_va = 0x100000000ull;  // the same stage slot for both
+    constexpr uint64_t dst_va   = 0x50000000ull;
+    constexpr uint64_t w_va     = 0x30000000ull;
+
+    ggml_tensor w{}, x_a{}, x_b{}, dst{};
+    auto init_tensor = [](ggml_tensor & t, ggml_op op, ggml_type type, uint64_t addr, int64_t ne0, int64_t ne1) {
+        std::memset(&t, 0, sizeof(t));
+        t.op    = op;
+        t.type  = type;
+        t.flags = GGML_TENSOR_FLAG_COMPUTE;
+        t.data  = reinterpret_cast<void *>((uintptr_t) addr);
+        t.ne[0] = ne0;
+        t.ne[1] = ne1;
+        t.ne[2] = 1;
+        t.ne[3] = 1;
+        const size_t es = (type == GGML_TYPE_F32) ? 4u : 2u;
+        t.nb[0] = es;
+        t.nb[1] = es * (size_t) ne0;
+        t.nb[2] = t.nb[1] * (size_t) ne1;
+        t.nb[3] = t.nb[2];
+    };
+    init_tensor(w, GGML_OP_NONE, GGML_TYPE_F32, w_va, 6144, 5120);
+    init_tensor(x_a, GGML_OP_NONE, GGML_TYPE_F32, 0x7f0000001000ull, 6144, 512);
+    init_tensor(x_b, GGML_OP_NONE, GGML_TYPE_F32, 0x7f0000200000ull, 6144, 512);
+    init_tensor(dst, GGML_OP_MUL_MAT, GGML_TYPE_F32, dst_va, 5120, 512);
+    dst.src[0] = &w;
+    dst.src[1] = &x_a;
+    const ggml_tensor *   nodes[1] = { &dst };
+    std::vector<uint64_t> words_a, words_b;
+    const uint64_t        key_a = gaudi_pass_words_fast(nodes, 1, words_a, nullptr, nullptr, nullptr);
+    dst.src[1]                  = &x_b;
+    const uint64_t        key_b = gaudi_pass_words_fast(nodes, 1, words_b, nullptr, nullptr, nullptr);
+
+    // Different host source -> different key AND different word record.
+    EXPECT_NE(key_a, key_b);
+    EXPECT_NE(words_a, words_b);
+    ASSERT_EQ(words_a.size(), words_b.size());
+    // The host pointer is a folded PC_SRC_VA word (a staged cast's node still
+    // names the host tensor); the stage scratch VA is never folded.
+    const uint64_t host_a = (uint64_t) (uintptr_t) x_a.data;
+    const uint64_t host_b = (uint64_t) (uintptr_t) x_b.data;
+    EXPECT_NE(std::find(words_a.begin(), words_a.end(), host_a), words_a.end());
+    EXPECT_NE(std::find(words_b.begin(), words_b.end(), host_b), words_b.end());
+    EXPECT_EQ(std::find(words_a.begin(), words_a.end(), stage_va), words_a.end());
+
+    // Table verdict: entry A (stored under A's key/words, with its h2d copy
+    // recorded for the same stage_va) never replays for graph B; a lookup with
+    // A's key but B's words (a hash collision candidate) also misses, because
+    // the word record is the verdict; a matching lookup returns A's own copy.
+    prepared_pass_table       table;
+    constexpr uint64_t        sram = 0x90000000ull;
+    prepared_pass_table::entry e;
+    e.gen        = 1;
+    e.base       = sram;
+    e.gen_repack = 0;
+    e.words      = words_a;
+    prepared_pass_table::pass p;
+    p.ops = 1;
+    p.chunks.push_back({ sram + 0x40u, 64u, 20u });
+    e.passes.push_back(std::move(p));
+    e.h2ds.push_back({ 0u, stage_va, host_a, (uint64_t) 6144u * 512u * 4u });
+    ASSERT_EQ(table.insert(key_a, std::move(e), /*repack_moved=*/false, /*multi_on=*/true), -1);
+
+    EXPECT_EQ(table.find(key_b, words_b, 1, sram, 0, sram, 0x1000u), nullptr)
+        << "the same stage slot and shape with another host source must miss";
+    EXPECT_EQ(table.find(key_a, words_b, 1, sram, 0, sram, 0x1000u), nullptr)
+        << "the word record is the verdict, not the key";
+    const prepared_pass_table::entry * hit = table.find(key_a, words_a, 1, sram, 0, sram, 0x1000u);
+    ASSERT_NE(hit, nullptr);
+    ASSERT_EQ(hit->h2ds.size(), 1u);
+    EXPECT_EQ(hit->h2ds[0].dst_va, stage_va);
+    EXPECT_EQ(hit->h2ds[0].src_host, host_a);
+    EXPECT_EQ(hit->h2ds[0].nbytes, (uint64_t) 6144u * 512u * 4u);
+    // ... and a matching replay re-issues that exact recorded copy before pass 0.
+    std::vector<uint64_t> replayed;
+    size_t                cursor = 0;
+    ASSERT_TRUE(prepared_replay_h2ds(*hit, cursor, 0, [&](const prepared_pass_table::h2d_copy & h) {
+        replayed.push_back(h.dst_va);
+        replayed.push_back(h.src_host);
+        replayed.push_back(h.nbytes);
+        return true;
+    }));
+    EXPECT_EQ(replayed, (std::vector<uint64_t>{ stage_va, host_a, 6144ull * 512ull * 4ull }));
 }
 
 } // namespace

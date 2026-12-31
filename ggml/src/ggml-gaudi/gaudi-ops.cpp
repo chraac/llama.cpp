@@ -3230,10 +3230,71 @@ bool desc_cast_wide_act(ggml::gaudi::launcher & l,
                         uint32_t                n_tok,
                         uint32_t                parts_hint = 0,
                         uint32_t                tpc_offset = 0,
-                        uint32_t                parts_cap  = 0) {
+                        uint32_t                parts_cap  = 0,
+                        bool                    stage_host_act = false) {
     // h1422 Job 2: the one-kernel cast bodies; the unrolled u2 body owns
     // ceil(K/256) items (two 128-element groups per work item).
     const uint32_t cast_items = std::strcmp(kernel, "ggml_cast_f32_to_bf16_u2") == 0 ? (k + 255) / 256 : (k + 127) / 128;
+    // h1493 (Phase 3 Item 2) + h1493 stage fix: host-buffer activation staging,
+    // STRICT OPT-IN and DEFAULT OFF (GGML_GAUDI_HOST_ACT_STAGE=1 only), scoped
+    // to the Q8 strip A-cast (only that call site passes stage_host_act=true;
+    // every other caller of this helper keeps the original body). A large
+    // contiguous f32 activation living in a host buffer is read by the TPC over
+    // the mapped host VA (the slow PCIe path); the guard copies it once into
+    // device scratch with one blocking h2d and points the cast's input
+    // descriptor at that HBM scratch, so the cast itself reads HBM (rung: 3.47x
+    // on 12.6 MB, 100 % bit-exact). The copy is recorded for L10 replay
+    // (pass_cache_note_h2d) so a prepared-pass hit refreshes the scratch from
+    // the live host source. Knob OFF (the default), stage_host_act=false, or
+    // any failed guard executes the original body below unchanged.
+    if (stage_host_act && ops_knobs::instance().host_act_stage()) {
+        const size_t bytes = (size_t) k * (size_t) n_tok * sizeof(float);
+        const int    fd    = l.device_fd();
+        if (x != nullptr && x->buffer != nullptr && x->type == GGML_TYPE_F32 &&
+            ggml_backend_buffer_is_host(x->buffer) && bytes >= ggml::gaudi::kHostActStageMinBytes &&
+            l.real_device() && fd >= 0 && x->data != nullptr && x->ne[0] == (int64_t) k &&
+            x->ne[1] == (int64_t) n_tok && x->ne[2] == 1 && x->ne[3] == 1 && ggml_is_contiguous(x)) {
+            const uint64_t stage_va = l.host_act_stage_slot(bytes);
+            if (stage_va != 0) {
+                // h1493 stage fix: the producer of a host-buffer activation can
+                // be a Gaudi-claimed MUL in the SAME open pass as this cast
+                // (e.g. the gated-norm mul before o_proj), which has NOT run at
+                // graph-build time, and a previous pass may still be reading
+                // the stage slot (WAR) or writing the host source (RAW). The
+                // old range-drain saw only already-submitted passes, copied
+                // stale host bytes, and never flushed the open producer pass.
+                // synchronize() submits the open pass AND drains every pending
+                // pass, so BOTH the producer write and the slot's previous
+                // reader have retired before copy_h2d reads host memory.
+                if (l.flush_pass() != 0 || l.synchronize() != 0) {
+                    // A failed drain must not stage from a possibly-stale host
+                    // buffer; fall through to the original direct-cast body.
+                } else if (ggml::gaudi::gaudi_session_copy_h2d(fd, stage_va, x->data, bytes)) {
+                    // Record the copy AFTER synchronize(): the flushed producer
+                    // pass has advanced the staged-pass count to this cast's own
+                    // ordinal p, so the L10 replay re-issues the copy before
+                    // pass p (the cast's pass).
+                    l.pass_cache_note_h2d(stage_va, (uint64_t) (uintptr_t) x->data, (uint64_t) bytes);
+                    // The cast's input descriptor is the staged HBM scratch with
+                    // the same shape in(x) would emit for a contiguous {k,
+                    // n_tok} f32 tensor (in() trims a trailing extent-1 dim to
+                    // 0; raw_va carries no strides, like the trim view).
+                    auto d = ggml::gaudi::gaudi_build(
+                        l, kernel, { cast_items, n_tok },
+                        ggml::gaudi::in(ggml::gaudi::raw_va(
+                            stage_va, { k, n_tok > 1 ? n_tok : 0u, 0u, 0u, 0u }, 4)),
+                        ggml::gaudi::out(ggml::gaudi::raw_va(x16_va, { k, n_tok, 0, 0, 0 }, 2)));
+                    d.n_tok      = n_tok;       // h1312 Round 2
+                    d.parts_hint = parts_hint;  // h1337 Item 3: one engine under MME_IN_PASS
+                    d.tpc_offset = tpc_offset;
+                    if (parts_cap != 0 && d.parts_hint == 0) {
+                        d.parts_hint = parts_cap;
+                    }
+                    return l.launch(d) == 0;
+                }
+            }
+        }
+    }
     auto d       = ggml::gaudi::gaudi_build(l, kernel, { cast_items, n_tok }, ggml::gaudi::in(x),
                                             ggml::gaudi::out(ggml::gaudi::raw_va(x16_va, { k, n_tok, 0, 0, 0 }, 2)));
     d.n_tok      = n_tok;       // h1312 Round 2
@@ -4816,6 +4877,11 @@ bool mme_mul_mat_q8_kxn_claim(ggml::gaudi::launcher &                  l,
         return false;
     }
     // -- pure guards passed -------------------------------------------------
+    // h1492: the widen-store partition hint, read once (cached by ops_knobs):
+    // 1 is the shipped single-partition store and plain (TPC0) widen fence;
+    // > 1 widens the fence to the fan-out form and splits the store across
+    // that many TPC partitions.
+    const uint32_t strip_store_parts = ops_knobs::instance().q8_strip_store_parts();
     const int      fd     = l.device_fd();
     const uint64_t dst_va = gaudi_tensor_addr(dst, fd);
     if (dst_va == 0) {
@@ -4859,7 +4925,8 @@ bool mme_mul_mat_q8_kxn_claim(ggml::gaudi::launcher &                  l,
                       (unsigned long long) q_va, (unsigned long long) d_va, (unsigned long long) q_bytes);
     }
     // A: cast the f32 activation once, its own pass flushed before the loop.
-    if (!desc_cast_wide_act(l, "ggml_cast_f32_to_f16", x, a16_va, k, n_tok, 1u)) {
+    // Only this Q8 strip claim opts into host-activation staging (h1493).
+    if (!desc_cast_wide_act(l, "ggml_cast_f32_to_f16", x, a16_va, k, n_tok, 1u, 0u, 0u, true)) {
         GGML_LOG_ERROR("ggml-gaudi: mme-mulmat seam: Q8 strip claim: activation cast failed\n");
         return false;
     }
@@ -4924,12 +4991,15 @@ bool mme_mul_mat_q8_kxn_claim(ggml::gaudi::launcher &                  l,
             GGML_LOG_ERROR("ggml-gaudi: mme-mulmat seam: Q8 strip claim: queue-in-pass refused (strip %u)\n", si);
             return false;
         }
-        if (!gaudi_launcher_mme_fence_widen(l)) {
+        const bool widen_fence_ok = strip_store_parts > 1u
+                                        ? gaudi_launcher_mme_fence_widen_fanout(l)
+                                        : gaudi_launcher_mme_fence_widen(l);
+        if (!widen_fence_ok) {
             gaudi_launcher_clear_pending_mme(l);
             GGML_LOG_ERROR("ggml-gaudi: mme-mulmat seam: Q8 strip claim: widen fence not armed (strip %u)\n", si);
             return false;
         }
-        if (!desc_cast_f16_to_f32_strip(l, c_va, dst_va, s.row0, s.rows, n, n_tok, 1u)) {
+        if (!desc_cast_f16_to_f32_strip(l, c_va, dst_va, s.row0, s.rows, n, n_tok, strip_store_parts)) {
             gaudi_launcher_clear_pending_mme(l);
             GGML_LOG_ERROR("ggml-gaudi: mme-mulmat seam: Q8 strip claim: strip store failed (strip %u row0 %u rows "
                            "%u)\n",
