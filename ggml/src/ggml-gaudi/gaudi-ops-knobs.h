@@ -254,8 +254,8 @@ class ops_knobs {
     kxn_mode         q8_kxn_mode() const { return q8_kxn_mode_; }
     bool             q8_kxn() const { return q8_kxn_mode_ != kxn_mode::off; }
     // h1492 (Phase 3 Item 1): GGML_GAUDI_Q8_STRIP_STORE_PARTS, the TPC partition
-    // hint of the Q8_0 strip claim's MME->TPC f16->f32 widen store. 1 (the
-    // shipped single-partition store) when unset/empty/invalid; a decimal
+    // hint of the Q8_0 strip claim's MME->TPC f16->f32 widen store. Default 8
+    // when unset/empty (explicit "1" selects single-partition store); a decimal
     // integer in 1..24 selects that many store partitions and makes the strip's
     // widen fence use the fan-out form. Read once in the constructor; no
     // dispatch path reads the environment.
@@ -700,12 +700,12 @@ class ops_knobs {
         return (uint32_t) val;
     }
 
-    // h1492: the GGML_GAUDI_Q8_STRIP_STORE_PARTS value. Unset/empty is 1 (the
-    // shipped single-partition store); a decimal integer in 1..24 is that
-    // partition hint; anything else warns once and falls back to 1.
+    // h1492: the GGML_GAUDI_Q8_STRIP_STORE_PARTS value. Unset/empty is 8
+    // (h1492 flagless default flip; explicit "1" keeps single-partition store);
+    // a decimal integer in 1..24 is that partition hint; invalid warns + 8.
     static uint32_t q8_strip_store_parts_from(const char * v) {
         if (v == nullptr || v[0] == '\0') {
-            return 1u;
+            return 8u;
         }
         bool digits = true;
         for (const char * p = v; *p != '\0'; ++p) {
@@ -724,8 +724,8 @@ class ops_knobs {
         }
         if (!digits || val < 1ull || val > 24ull) {
             GGML_LOG_WARN("ggml-gaudi: q8 strip: GGML_GAUDI_Q8_STRIP_STORE_PARTS=\"%s\" is not an "
-                          "integer in 1..24; using 1\n", v);
-            return 1u;
+                          "integer in 1..24; using 8\n", v);
+            return 8u;
         }
         return (uint32_t) val;
     }
@@ -834,7 +834,7 @@ class ops_knobs {
     kxn_mode         q4_kxn_mode_         = kxn_mode::auto_;
     uint32_t         q4_kxn_strip_rows_   = 0u;
     kxn_mode         q8_kxn_mode_         = kxn_mode::auto_;
-    uint32_t         q8_strip_store_parts_ = 1u;
+    uint32_t         q8_strip_store_parts_ = 8u;
     bool             host_act_stage_       = false;
     const char *     gemv_sp_kernel_       = nullptr;
     bool             cpy_packed_           = true;

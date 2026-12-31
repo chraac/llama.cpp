@@ -1160,14 +1160,14 @@ TEST(knobs, cast_body_default_shipped_and_unroll) {
     env_writer::unsetenv("GGML_GAUDI_CAST_BODY");
 }
 
-// h1492 (Phase 3 Item 1): GGML_GAUDI_Q8_STRIP_STORE_PARTS = 1 (default) or a
+// h1492 (Phase 3 Item 1): GGML_GAUDI_Q8_STRIP_STORE_PARTS = 8 (default) or a
 // decimal integer in 1..24; unset/empty/invalid fall back to 1.
 TEST(knobs, q8_strip_store_parts_default_and_bounds) {
     using ggml::gaudi::ops_knobs;
     env_writer::unsetenv("GGML_GAUDI_Q8_STRIP_STORE_PARTS");
-    EXPECT_EQ(ops_knobs::instance().q8_strip_store_parts(), 1u);
+    EXPECT_EQ(ops_knobs::instance().q8_strip_store_parts(), 8u);
     env_writer::setenv("GGML_GAUDI_Q8_STRIP_STORE_PARTS", "", 1);
-    EXPECT_EQ(ops_knobs::instance().q8_strip_store_parts(), 1u);
+    EXPECT_EQ(ops_knobs::instance().q8_strip_store_parts(), 8u);
     for (const char * v : { "1", "8", "24" }) {
         env_writer::setenv("GGML_GAUDI_Q8_STRIP_STORE_PARTS", v, 1);
         EXPECT_EQ(ops_knobs::instance().q8_strip_store_parts(),
@@ -1176,10 +1176,10 @@ TEST(knobs, q8_strip_store_parts_default_and_bounds) {
     }
     for (const char * v : { "0", "25", "-1", "8x", "abc", " 8" }) {
         env_writer::setenv("GGML_GAUDI_Q8_STRIP_STORE_PARTS", v, 1);
-        EXPECT_EQ(ops_knobs::instance().q8_strip_store_parts(), 1u) << v;
+        EXPECT_EQ(ops_knobs::instance().q8_strip_store_parts(), 8u) << v;
     }
     env_writer::unsetenv("GGML_GAUDI_Q8_STRIP_STORE_PARTS");
-    EXPECT_EQ(ops_knobs::instance().q8_strip_store_parts(), 1u);
+    EXPECT_EQ(ops_knobs::instance().q8_strip_store_parts(), 8u);
 }
 
 // h1493 (Phase 3 Item 2): GGML_GAUDI_HOST_ACT_STAGE is STRICT OPT-IN, default
