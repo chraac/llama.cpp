@@ -211,4 +211,64 @@ inline bool conv_update_state_cpy_form(const ggml_tensor * op) {
     return !conv_update_host_root(op);
 }
 
+// h1485: the device SiLU on the decode conv output. The delta tower runs
+// ggml_silu(conv_output_proper) where conv_output_proper is the SSM_CONV
+// output (src/models/qwen35.cpp: conv_output_proper = ggml_ssm_conv(...);
+// conv_output_silu = ggml_silu(ctx0, conv_output_proper)); at decode it is
+// the dense {ch, 1, 1, 1} f32 row the conv produces (ch = 10240 = 6144 +
+// 2*16*128 on the 27B). Claiming this SILU keeps its input on the device
+// (no 40,960-B d2h read-back) and lets the device GDN recurrence consume the
+// SILU output in the same pass.
+//
+// The predicate is deliberately narrow — NEVER a blanket SILU:
+//   * op is GGML_OP_UNARY, GGML_UNARY_OP_SILU, f32, dense {N, 1, 1, 1};
+//   * src[0] is the conv output: its op is GGML_OP_SSM_CONV and it satisfies
+//     conv_update_ssm_conv_form (the decode conv over the conv-state window
+//     CONCAT with a dense {4, ch} f32 weight; one token, one sequence — the
+//     CONCAT form already refuses prefill);
+//   * the 27B conv-output width ch == 10240 is pinned;
+//   * the destination is dense with the same shape and the same element
+//     count; source and destination roots are device-resident (the -nkvo 1
+//     host-state path is refused; an unallocated planning-pass tensor is
+//     not host).
+// The SILU claim does not depend on GGML_GAUDI_CONV_UPDATE: the conv output
+// is "the claimed-or-unclaimed conv output tensor". With CONV_UPDATE=0 the
+// SSM_CONV stays on the CPU (its output is copied h2d to the claimed SILU);
+// with CONV_UPDATE=1 the conv runs on the device and no copy is needed.
+// Reads layout and buffer residency only (never tensor data), so the
+// scheduler's unallocated and allocated passes agree.
+inline bool conv_update_silu_form(const ggml_tensor * op) {
+    if (op == nullptr || op->op != GGML_OP_UNARY || op->type != GGML_TYPE_F32) {
+        return false;
+    }
+    if (ggml_get_unary_op(op) != GGML_UNARY_OP_SILU) {
+        return false;
+    }
+    const ggml_tensor * a = op->src[0];
+    if (a == nullptr || a->type != GGML_TYPE_F32) {
+        return false;
+    }
+    // the conv output: the SSM_CONV decode form, at the 27B width
+    if (a->op != GGML_OP_SSM_CONV) {
+        return false;
+    }
+    if (a->ne[0] != 10240 || a->ne[1] != 1 || a->ne[2] != 1 || a->ne[3] != 1) {
+        return false;
+    }
+    if (!conv_update_ssm_conv_form(a)) {
+        return false;
+    }
+    // destination: dense f32 of the same shape
+    if (op->ne[0] != a->ne[0] || op->ne[1] != 1 || op->ne[2] != 1 || op->ne[3] != 1) {
+        return false;
+    }
+    if (!ggml_is_contiguous(op)) {
+        return false;
+    }
+    if (conv_update_host_root(op) || conv_update_host_root(a)) {
+        return false;
+    }
+    return true;
+}
+
 }  // namespace ggml::gaudi

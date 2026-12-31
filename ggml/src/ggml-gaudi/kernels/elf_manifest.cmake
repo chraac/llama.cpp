@@ -525,6 +525,12 @@ set(ELF_MANIFEST_ROWS
     # it cannot race a read. Card-only, no glue blob, no sim test (the protocol
     # kernels have none by design).
     "seq_advance|1|0|-||-1||||1"
+    # h1485: the bit-exact f32 SiLU of the delta-net conv output (1 in / 1 out,
+    # flat 64-lane blocks; the ggml-cpu AVX2+FMA vec.h ggml_v_silu formula over
+    # every f32 input, stored as u32 bit patterns). Glue + sim twin
+    # tests/silu_exact_f32_test.cpp. Dispatched only with
+    # GGML_GAUDI_CONV_SILU (default OFF).
+    "silu_exact_f32|1|1|generic|silu_exact_f32|110|ggml_silu_exact_f32|instantiate_unary_f32|i|1"
     # h1180: the SSM_CONV depthwise conv body (d_conv == 4). Card-only: it is
     # claimed through the backend, not driven by a sim fixture, so it carries no
     # glue blob and no named sim test.

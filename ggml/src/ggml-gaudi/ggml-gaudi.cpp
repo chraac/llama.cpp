@@ -2572,6 +2572,27 @@ struct ggml_backend_gaudi_device_impl {
         // (gelu, relu, exp, ...) stays on the CPU until something needs it.
         // Opt-in for the same measured reason as SCALE above (h19's switch).
         if (op->op == GGML_OP_UNARY) {
+            // h1485: the device SiLU on the delta-net conv output
+            // (GGML_GAUDI_CONV_SILU, strict opt-in, default OFF). Narrow
+            // structural predicate (gaudi-conv-update-claims.h
+            // conv_update_silu_form): f32 SILU over the claimed-or-unclaimed
+            // decode conv-update SSM_CONV output row {10240, 1, 1, 1} — never
+            // a blanket SILU (prefill, other widths, leaf/non-conv and
+            // host-state forms are refused). With GGML_GAUDI_CONV_UPDATE on,
+            // both the conv output and this SILU live on the device, so the
+            // 40,960-B conv-output d2h read-back disappears and the SILU
+            // rides the pass as a dependent chunk (no scratch, no hold: the
+            // body is a pointwise elementwise pass, range-tracked through its
+            // in/out tensor addresses like any TPC op; the L10 pass key
+            // already carries the node's op/VAs/shapes). The body is
+            // kernels/silu_exact_f32_gaudi2.c via the UNARY SILU dispatch.
+            if (kb.conv_silu() && !gaudi_hlthunk_is_stub() &&
+                ggml::gaudi::conv_update_silu_form(op)) {
+                if (kb.claim_trace()) {
+                    GGML_LOG_INFO("ggml-gaudi: conv-update SILU CLAIMED (%s)\n", op->name);
+                }
+                return true;
+            }
             // h1440 Item 2: the exact SIGMOID claim. STRICT opt-in
             // GGML_GAUDI_SIGMOID_EXACT, default OFF, kept SEPARATE from the
             // broad claim family below: SILU and SOFTPLUS stay unclaimed by

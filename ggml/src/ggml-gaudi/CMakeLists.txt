@@ -777,6 +777,37 @@ if (GGML_GAUDI_TESTS)
         target_link_libraries(test-gaudi-sigmoid-exact PRIVATE GTest::gtest_main ggml)
         target_link_options(test-gaudi-sigmoid-exact PRIVATE "LINKER:--no-as-needed")
 
+        # h1485: host twin for the bit-exact SiLU body
+        # (kernels/silu_exact_f32_gaudi2.c + silu_exact.h), compiled with the
+        # TPC intrinsics swapped for scalar 64-lane loops
+        # (tests/h1441-host-twin-shim.h) under -ffp-contract=off and compared
+        # bitwise with the scalar ggml-cpu vec.h AVX2+FMA ggml_v_silu replica
+        # on the production 10240 row, a 256-exponent + specials sweep
+        # (subnormals, +-0, NaN payloads, +-inf, 88.7 / 103.97 edges, +-80),
+        # dense regime bands and tail widths. Host-only: no card, no backend.
+        add_executable(test-gaudi-silu-exact-twin tests/test-gaudi-silu-exact-twin.cpp)
+        target_include_directories(test-gaudi-silu-exact-twin PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
+        target_compile_options(test-gaudi-silu-exact-twin PRIVATE -ffp-contract=off)
+        target_link_libraries(test-gaudi-silu-exact-twin PRIVATE GTest::gtest_main)
+        add_test(NAME test-gaudi-silu-exact-twin COMMAND test-gaudi-silu-exact-twin)
+
+        # h1485: card cell for the bit-exact device SiLU of the delta-net conv
+        # output (GGML_GAUDI_CONV_SILU, strict opt-in default OFF +
+        # kernels/silu_exact_f32_gaudi2.c). Links the shipped backend; asserts
+        # the narrow claim gate (27B conv-output SILU only, never a blanket
+        # SILU), bitwise equality against ggml-cpu's own GGML_OP_UNARY SILU on
+        # the production row / edge sweep / exponent sweep and on the claimed
+        # conv chain's device conv output (CONV_UPDATE=1 + CONV_SILU=1),
+        # determinism, and that the loader names ggml_silu_exact_f32 (not
+        # ggml_unary_silu). SKIPs without a card.
+        add_executable(test-gaudi-silu-exact tests/test-gaudi-silu-exact.cpp)
+        target_include_directories(test-gaudi-silu-exact PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}
+            ${CMAKE_CURRENT_SOURCE_DIR}/..)
+        target_compile_options(test-gaudi-silu-exact PRIVATE -ffp-contract=off)
+        target_link_libraries(test-gaudi-silu-exact PRIVATE GTest::gtest_main ggml)
+        target_link_options(test-gaudi-silu-exact PRIVATE "LINKER:--no-as-needed")
+
         # h1443: host twin for the exact SCALE body
         # (kernels/scale_f32_exact_gaudi2.c), compiled with the TPC intrinsics
         # swapped for scalar 64-lane loops (tests/h1441-host-twin-shim.h) under

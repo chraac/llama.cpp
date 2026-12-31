@@ -354,7 +354,11 @@ enum ggml_gaudi2_kernel : uint32_t {
     // gather; kernels/ssm_conv_update_f32_gaudi2.c), dispatched only with
     // GGML_GAUDI_CONV_UPDATE (default OFF).
     GGML_GAUDI2_KERNEL_SSM_CONV_UPDATE_F32 = 109,
-    GGML_GAUDI2_KERNEL_COUNT = 110,
+    // h1485: the bit-exact f32 SiLU of the delta-net conv output (1 in / 1
+    // out, flat 64-lane blocks; kernels/silu_exact_f32_gaudi2.c), dispatched
+    // only with GGML_GAUDI_CONV_SILU (default OFF).
+    GGML_GAUDI2_KERNEL_SILU_EXACT_F32 = 110,
+    GGML_GAUDI2_KERNEL_COUNT = 111,
 };
 
 // gated_delta_net row ranges per head: the launch's index-space dim0 is

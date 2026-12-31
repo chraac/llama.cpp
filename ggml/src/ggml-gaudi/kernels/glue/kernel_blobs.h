@@ -331,4 +331,7 @@ extern unsigned char _binary___scale_f32_exact_gaudi2_o_end[];
 // h1479 L3: the decode conv-update body (own ELF).
 extern unsigned char _binary___ssm_conv_update_f32_gaudi2_o_start[];
 extern unsigned char _binary___ssm_conv_update_f32_gaudi2_o_end[];
+// h1485: the bit-exact f32 SiLU (own ELF).
+extern unsigned char _binary___silu_exact_f32_gaudi2_o_start[];
+extern unsigned char _binary___silu_exact_f32_gaudi2_o_end[];
 }

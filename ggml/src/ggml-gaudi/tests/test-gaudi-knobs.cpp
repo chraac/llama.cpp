@@ -3612,3 +3612,124 @@ TEST(knobs, h1479_conv_update_snapshot_gather_state_refused) {
 
     ggml_free(ctx);
 }
+
+// h1485: GGML_GAUDI_CONV_SILU is a strict opt-in (default OFF): OFF for unset,
+// empty and exactly "0"; ON for any other non-empty value. Read once in
+// backend_knobs; the claim and the UNARY SILU dispatch read the cached getter.
+TEST(knobs, h1485_conv_silu_knob_strict_opt_in_default_off) {
+    using ggml::gaudi::backend_knobs;
+    const char * name = "GGML_GAUDI_CONV_SILU";
+    const char * orig = std::getenv(name);
+    const std::string saved = orig != nullptr ? orig : "";
+
+    env_writer::unsetenv(name);
+    EXPECT_FALSE(backend_knobs::instance().conv_silu()) << "unset defaults OFF";
+    env_writer::setenv(name, "", 1);
+    EXPECT_FALSE(backend_knobs::instance().conv_silu()) << "empty is OFF";
+    env_writer::setenv(name, "0", 1);
+    EXPECT_FALSE(backend_knobs::instance().conv_silu()) << "exactly \"0\" is OFF";
+    for (const char * v : { "1", "on", "yes", "00" }) {
+        env_writer::setenv(name, v, 1);
+        EXPECT_TRUE(backend_knobs::instance().conv_silu()) << "\"" << v << "\"";
+    }
+    env_writer::unsetenv(name);
+    EXPECT_FALSE(backend_knobs::instance().conv_silu()) << "restored unset";
+    if (orig != nullptr) {
+        env_writer::setenv(name, saved.c_str(), 1);
+    }
+
+    // the knob table reads it once (strict_on) and the claim/dispatch call
+    // sites read the cached getter, never the environment
+    const std::string knobs_code = strip_cc_comments(
+        read_file(std::string(GAUDI_SOURCE_DIR) + "/gaudi-backend-knobs.h"));
+    EXPECT_NE(knobs_code.find("conv_silu_           = strict_on(\"GGML_GAUDI_CONV_SILU\")"), std::string::npos)
+        << "the knob is read once in backend_knobs";
+    EXPECT_NE(knobs_code.find("bool conv_silu() const"), std::string::npos) << "the knob getter exists";
+    const std::string backend = strip_cc_comments(
+        read_file(std::string(GAUDI_SOURCE_DIR) + "/ggml-gaudi.cpp"));
+    EXPECT_NE(backend.find("kb.conv_silu()"), std::string::npos) << "the claim reads the cached getter";
+    EXPECT_NE(backend.find("conv_update_silu_form(op)"), std::string::npos) << "the claim predicate is wired";
+    EXPECT_EQ(backend.find("knob_getenv(\"GGML_GAUDI_CONV_SILU\")"), std::string::npos)
+        << "ggml-gaudi.cpp must not read the knob directly";
+    const std::string ops = strip_cc_comments(read_file(std::string(GAUDI_SOURCE_DIR) + "/gaudi-ops.cpp"));
+    EXPECT_NE(ops.find("backend_knobs::instance().conv_silu()"), std::string::npos)
+        << "the UNARY SILU dispatch reads the cached getter";
+    EXPECT_NE(ops.find("\"ggml_silu_exact_f32\""), std::string::npos) << "the exact body is dispatched by name";
+    EXPECT_EQ(ops.find("knob_getenv(\"GGML_GAUDI_CONV_SILU\")"), std::string::npos)
+        << "gaudi-ops.cpp must not read the knob directly";
+}
+
+// h1485: the narrow conv-output SILU claim predicate
+// (gaudi-conv-update-claims.h conv_update_silu_form) against the delta tower
+// decode graph metadata: admitted ONLY for the f32 SILU over the 27B
+// conv-update decode SSM_CONV output row {10240,1,1,1}; refused for prefill,
+// other channel counts, leaf/non-conv SILU, the other unaries, and a
+// non-conv-update SSM_CONV form. Never a blanket SILU.
+TEST(knobs, h1485_conv_silu_form_predicate_narrow_decode_conv_only) {
+    struct ggml_init_params ip = {
+        /*.mem_size   =*/ ggml_tensor_overhead() * 128 + ggml_graph_overhead(),
+        /*.mem_buffer =*/ nullptr,
+        /*.no_alloc   =*/ true,
+    };
+    ggml_context * ctx = ggml_init(ip);
+    ASSERT_NE(ctx, nullptr);
+
+    using ggml::gaudi::conv_update_silu_form;
+
+    const int64_t ch    = 10240;  // 27B conv_channels: 6144 + 2*16*128
+    ggml_tensor * cache = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 3 * ch, 1);
+    ggml_tensor * st    = ggml_reshape_3d(ctx, cache, 3, ch, 1);
+    ggml_tensor * x     = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, ch, 1);
+    ggml_tensor * tr    = ggml_transpose(ctx, x);
+    ggml_tensor * cat   = ggml_concat(ctx, st, tr, 0);
+    ggml_tensor * w     = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 4, ch);
+    ggml_tensor * conv  = ggml_ssm_conv(ctx, cat, w);
+    ggml_tensor * silu  = ggml_silu(ctx, conv);
+
+    // unallocated planning pass: admitted on the decode form
+    EXPECT_TRUE(conv_update_silu_form(silu)) << "27B decode conv-output SILU admitted";
+    EXPECT_FALSE(conv_update_silu_form(conv)) << "not a UNARY";
+    EXPECT_FALSE(conv_update_silu_form(nullptr));
+
+    // the other unaries on the same conv output are not this claim
+    EXPECT_FALSE(conv_update_silu_form(ggml_sigmoid(ctx, conv)));
+    EXPECT_FALSE(conv_update_silu_form(ggml_softplus(ctx, conv)));
+
+    // prefill conv: two tokens -> the SSM_CONV form is refused
+    ggml_tensor * x2    = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, ch, 2);
+    ggml_tensor * tr2   = ggml_transpose(ctx, x2);
+    ggml_tensor * cat2  = ggml_concat(ctx, st, tr2, 0);
+    ggml_tensor * conv2 = ggml_ssm_conv(ctx, cat2, w);
+    ggml_tensor * silu2 = ggml_silu(ctx, conv2);
+    EXPECT_FALSE(conv_update_silu_form(silu2)) << "prefill conv-output SILU refused";
+
+    // wrong channel count (164 ch) is not the 27B conv-output row
+    const int64_t ch16   = 16;
+    ggml_tensor * cache16 = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 3 * ch16, 1);
+    ggml_tensor * st16    = ggml_reshape_3d(ctx, cache16, 3, ch16, 1);
+    ggml_tensor * x16     = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, ch16, 1);
+    ggml_tensor * cat16   = ggml_concat(ctx, st16, ggml_transpose(ctx, x16), 0);
+    ggml_tensor * conv16  = ggml_ssm_conv(ctx, cat16, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 4, ch16));
+    EXPECT_FALSE(conv_update_silu_form(ggml_silu(ctx, conv16))) << "channel count != 10240 refused";
+
+    // wrong tap count: the conv output is not the conv-update SSM_CONV form
+    ggml_tensor * w3    = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 3, ch);
+    ggml_tensor * conv3 = ggml_ssm_conv(ctx, cat, w3);
+    EXPECT_FALSE(conv_update_silu_form(ggml_silu(ctx, conv3))) << "d_conv != 4 refused";
+
+    // the same {10240} SILU shape over a LEAF / non-conv producer is refused:
+    // the 1B / FFN silu shapes are never caught by this claim
+    ggml_tensor * leaf     = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, ch);
+    ggml_tensor * leaf_silu = ggml_silu(ctx, leaf);
+    EXPECT_FALSE(conv_update_silu_form(leaf_silu)) << "leaf {10240} SILU refused";
+    ggml_tensor * sum_silu = ggml_silu(ctx, ggml_add(ctx, leaf, leaf));
+    EXPECT_FALSE(conv_update_silu_form(sum_silu)) << "ADD {10240} SILU refused";
+    ggml_tensor * ffn_silu = ggml_silu(ctx, ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 4096));
+    EXPECT_FALSE(conv_update_silu_form(ffn_silu)) << "FFN-width SILU refused";
+
+    // non-f32 SILU refused
+    ggml_tensor * f16_silu = ggml_silu(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_F16, ch, 1));
+    EXPECT_FALSE(conv_update_silu_form(f16_silu)) << "non-f32 SILU refused";
+
+    ggml_free(ctx);
+}

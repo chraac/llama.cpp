@@ -183,6 +183,8 @@ const blob blobs[GGML_GAUDI2_KERNEL_COUNT] = {
     {_binary___scale_f32_exact_gaudi2_o_start, _binary___scale_f32_exact_gaudi2_o_end},
     // h1479 L3: the decode conv-update body (own blob; sim-tested, gate-dispatched).
     {_binary___ssm_conv_update_f32_gaudi2_o_start, _binary___ssm_conv_update_f32_gaudi2_o_end},
+    // h1485: the bit-exact SiLU of the conv output (own blob; sim-tested, gate-dispatched).
+    {_binary___silu_exact_f32_gaudi2_o_start, _binary___silu_exact_f32_gaudi2_o_end},
 };
 
 const char kernel_names[GGML_GAUDI2_KERNEL_COUNT][tpc_lib_api::MAX_NODE_NAME] = {
@@ -319,6 +321,8 @@ const char kernel_names[GGML_GAUDI2_KERNEL_COUNT][tpc_lib_api::MAX_NODE_NAME] = 
     "ggml_scale_f32_exact",
     // h1479 L3: the decode conv-update body
     "ggml_ssm_conv_update_f32",
+    // h1485: the bit-exact SiLU of the conv output
+    "ggml_silu_exact_f32",
 };
 
 // ---- shared helpers -------------------------------------------------------
@@ -3990,6 +3994,11 @@ extern "C" tpc_lib_api::GlueCodeReturn InstantiateTpcKernel(
                     // h1443: the bit-exact scalar multiply (2 in / 1 out); the
                     // same flat-f32 geometry as scale_f32.
                     return ggml::gaudi::glue::instantiate_flat_f32(in_defs, out_defs, i, /*has_scalar*/ true);
+                case ggml::gaudi::glue::GGML_GAUDI2_KERNEL_SILU_EXACT_F32:
+                    // h1485: the bit-exact f32 SiLU of the conv output (1 in /
+                    // 1 out, flat 64-lane blocks; same geometry as the unary
+                    // bodies).
+                    return ggml::gaudi::glue::instantiate_unary_f32(in_defs, out_defs, i);
             }
         }
     }

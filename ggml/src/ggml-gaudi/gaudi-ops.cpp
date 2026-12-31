@@ -9474,7 +9474,17 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher &             l,
                 const char * kernel = nullptr;
                 switch (ggml_get_unary_op(dst)) {
                     case GGML_UNARY_OP_SILU:
-                        kernel = "ggml_unary_silu";
+                        // h1485: with GGML_GAUDI_CONV_SILU on, the bit-exact
+                        // body (kernels/silu_exact_f32_gaudi2.c, the ggml-cpu
+                        // AVX2+FMA vec.h ggml_v_silu formula over every f32
+                        // input) replaces the LUT-tanh unary body. The knob is
+                        // read once in backend_knobs; the narrow claim
+                        // predicate (gaudi-conv-update-claims.h
+                        // conv_update_silu_form) is what admits a node at the
+                        // scheduler, desc_unary is unchanged (same flat
+                        // geometry, same hold path).
+                        kernel = ggml::gaudi::backend_knobs::instance().conv_silu() ? "ggml_silu_exact_f32"
+                                                                                     : "ggml_unary_silu";
                         break;
                     case GGML_UNARY_OP_SIGMOID:
                         // h1440 Item 2: with GGML_GAUDI_SIGMOID_EXACT on, the

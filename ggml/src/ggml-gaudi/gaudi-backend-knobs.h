@@ -281,6 +281,22 @@ class backend_knobs {
     // other shape stay on the CPU.
     bool conv_update() const { return conv_update_; }
 
+    // h1485: GGML_GAUDI_CONV_SILU — the device SiLU of the delta-net conv
+    // output (strict opt-in, default OFF: OFF when unset, empty or exactly
+    // "0"; ON for any other non-empty value). ON claims the 27B decode
+    // delta tower's SILU over the SSM_CONV conv-output row
+    // (gaudi-conv-update-claims.h conv_update_silu_form: f32, one token,
+    // src[0] the claimed-or-unclaimed conv-update SSM_CONV form at the
+    // 10240-channel decode shape — never a blanket SILU) and selects the
+    // bit-exact body kernels/silu_exact_f32_gaudi2.c in the UNARY SILU
+    // dispatch (the ggml-cpu AVX2+FMA vec.h ggml_v_silu formula, bit-exact
+    // over every f32 input). It does not require GGML_GAUDI_CONV_UPDATE and
+    // does not claim the CONCAT / SSM_CONV / CPY; the two knobs are meant to
+    // be used together (both A/B arms CONV_UPDATE=1) so the conv output
+    // stays on the device and its 40,960-B d2h read-back disappears. The
+    // dispatch reads this getter, never the environment.
+    bool conv_silu() const { return conv_silu_; }
+
     // h1443 (port of the h1431 candidate): GGML_GAUDI_CLAIM_CONT — the
     // hyper-connection stream mean's decode 2-D strided f32 CONT. Default ON,
     // `=0` off (not_zero form): unset, empty and any value but exactly "0" are
@@ -493,6 +509,8 @@ class backend_knobs {
         claim_concat_decode_ = not_zero("GGML_GAUDI_CLAIM_CONCAT_DECODE");
         // h1479 L3: decode conv-update claim; strict opt-in (unset/empty OFF).
         conv_update_         = strict_on("GGML_GAUDI_CONV_UPDATE");
+        // h1485: device SiLU on the conv output; strict opt-in (unset/empty OFF).
+        conv_silu_           = strict_on("GGML_GAUDI_CONV_SILU");
         // h1443 (h1431 candidate): default ON, "0" off (see the getter).
         claim_cont_        = not_zero("GGML_GAUDI_CLAIM_CONT");
         // h1440 Item 2: default ON, "0" off (see the getter).
@@ -602,6 +620,7 @@ class backend_knobs {
     bool        claim_mul_dim0_   = true;
     bool        claim_concat_decode_ = true;
     bool        conv_update_      = false;
+    bool        conv_silu_        = false;
     bool        claim_cont_        = true;
     bool        sigmoid_exact_    = true;
     bool        claim_scale_decode_ = true;
