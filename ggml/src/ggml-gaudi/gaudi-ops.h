@@ -740,7 +740,7 @@ bool mme_mul_mat_kxn_claim(ggml::gaudi::launcher & l,
                            uint32_t n_tok);
 
 // h1472: the Q8_0 KxN strip sibling (GGML_GAUDI_Q8_KXN, default AUTO: strips
-// only when n_tok >= 32; exact "0" is off; any other value forces all
+// only when n_tok >= 8; exact "0" is off; any other value forces all
 // n_tok > 1). Reads the same natural plane as the Q8 GEMV through
 // gaudi_q8_0_repack, so it needs the dispatch state's arena. Every guard
 // refuses before any side effect; a refusal falls through to the TPC Q8 path.

@@ -4725,7 +4725,7 @@ bool mme_mul_mat_kxn_claim(ggml::gaudi::launcher & l,
 // h1472 Item 1 — the Q8_0 multi-token KxN on-the-fly strip claim, the sibling
 // of mme_mul_mat_kxn_claim tried right after it when GGML_GAUDI_Q8_KXN permits
 // (three-state kxn_mode in gaudi-kxn-strip.h: default AUTO engages only when
-// n_tok >= 32 = kKxnQ8AutoMinTok 32, exact "0" is off, any other value forces
+// n_tok >= 8 = kKxnQ8AutoMinTok 8, exact "0" is off, any other value forces
 // every n_tok > 1). It reads the SAME Q8_0 natural plane the decode GEMV reads
 // (gaudi_q8_0_repack / q8_repack_ensure — one repack per tensor, no second
 // plane), dequantizes one strip into the same scratch f16 B slot the Q4 strip
@@ -5553,7 +5553,7 @@ static bool gaudi_compute_mul_mat(ggml::gaudi::launcher &             l,
     }
     // h1472 Item 1: the Q8_0 multi-token KxN strip sibling, tried right after
     // the Q4 claim when the weight is Q8_0 and GGML_GAUDI_Q8_KXN permits
-    // (default AUTO: n_tok >= 32; exact "0" off; any other value force). A
+    // (default AUTO: n_tok >= 8; exact "0" off; any other value force). A
     // refusal falls through to the copy claim / TPC Q8 path unchanged.
     if (!moe_slice && w->type == GGML_TYPE_Q8_0 &&
         ops_knobs::instance().q8_kxn_mode() != ggml::gaudi::kxn_mode::off &&

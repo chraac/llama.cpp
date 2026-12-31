@@ -22,8 +22,8 @@
 // kxn_mode in gaudi-kxn-strip.h: unset/empty/"auto" = auto, "0" = off, any
 // other non-empty value = force.
 // GGML_GAUDI_Q8_KXN is the Q8_0 strip sibling's three-state selector
-// (h1472): unset/empty/"auto" = auto (engage only when n_tok >= 32, the
-// kKxnQ8AutoMinTok = 32 floor), exactly "0" = off, any other non-empty value
+// (h1472): unset/empty/"auto" = auto (engage only when n_tok >= 8, the
+// kKxnQ8AutoMinTok = 8 floor), exactly "0" = off, any other non-empty value
 // = force for every n_tok > 1.
 // GGML_GAUDI_Q4_KXN_STRIP_ROWS is the strip width (uint32_t): unset/empty/
 // "auto"/"full"/"0" = 0 (one strip over all n rows, the h1397 default); the
@@ -240,7 +240,7 @@ class ops_knobs {
     bool             q4_kxn() const { return q4_kxn_mode_ != kxn_mode::off; }
     // h1472: the Q8_0 multi-token KxN on-the-fly strip route, three-state and
     // DEFAULT AUTO: unset, empty or exactly "auto" is auto_ (strips only when
-    // n_tok >= 32, kKxnQ8AutoMinTok = 32; the user's floor); exactly "0" is
+    // n_tok >= 8, kKxnQ8AutoMinTok = 8; the user's floor); exactly "0" is
     // off; any other non-empty value is force (strips for every n_tok > 1, the
     // A/B control override). Read once in the constructor; the dispatch seam
     // reads only this member. q8_kxn() is the "not off" helper.
@@ -585,7 +585,7 @@ class ops_knobs {
                            : std::strcmp(v, "0") == 0                                   ? kxn_mode::off
                                                                                         : kxn_mode::force;
         }
-        // h1472: Q8_KXN: three-state, default AUTO, with the n_tok >= 32
+        // h1472: Q8_KXN: three-state, default AUTO, with the n_tok >= 8
         // floor in kxn_q8_claim_guards. Unset, empty or exactly "auto" is
         // auto_; exactly "0" is off; any other non-empty text is force.
         {
