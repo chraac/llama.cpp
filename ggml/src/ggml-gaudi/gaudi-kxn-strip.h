@@ -51,7 +51,9 @@
 // h1472: the Q8_0 sibling (GGML_GAUDI_Q8_KXN) reads the Q8_0 natural plane
 // (the decode GEMV's w_q / w_d, one byte per weight) through the same strip
 // decomposition and the same serial chain, with the user's floor: AUTO engages
-// only when n_tok >= 8 (kKxnQ8AutoMinTok = 8); exact "0" is off; any other
+// when n_tok >= 8 (kKxnQ8AutoMinTok = 8), or from n_tok >= 4
+// (kKxnQ8SmallNMinTok) on the small-N window kxn_q8_small_n_ok (nrb < 32,
+// k >= 4096); exact "0" is off; any other
 // non-empty value forces every n_tok > 1. It adds the kernel's own
 // row0 % 256 == 0 requirement (already implied by the 512-row strip base) and
 // its own volumes: n_pad = ceil(n/256)*256 (the natural plane's 256-row
@@ -83,6 +85,15 @@ inline constexpr uint32_t kKxnAutoMinTok         = 128u;   // AUTO engages the Q
 // faster from 32 tokens on; h1491 floor 8 candidate moves it to 8; below 8 it
 // stays on the TPC/copy path).
 inline constexpr uint32_t kKxnQ8AutoMinTok       = 8u;
+// h1492 small-N window: shapes whose 256-row-padded n has fewer than 32 row
+// blocks (n_pad / 256 < 32, i.e. n <= 7936) with k >= 4096 use the split-K4
+// TPC Q8 path for n_tok > 1, so the strip route wins there at both n_tok = 3
+// and 4 (measured +10.7 % to +26.5 % on n = 5120 / 6144); the window opens
+// conservatively at n_tok = 4. Large-N shapes (e.g. 17408 x 5120, nrb = 68)
+// use the fast single-kernel ggml_gemv_q8_0_lanes_c and lose at n_tok = 3
+// (-42.6 %) and 4 (-16.8 %); they keep the floor of 8 and only win from
+// n_tok = 5 on.
+inline constexpr uint32_t kKxnQ8SmallNMinTok     = 4u;
 // The legacy fixed split width (the h1392-h1396 5-strip 27B decomposition);
 // GGML_GAUDI_Q4_KXN_STRIP_ROWS=4096 selects it. The default is 0 = one
 // full-M strip (kxn_strip_decompose's strip_rows == 0).
@@ -167,6 +178,19 @@ inline bool kxn_strip_decompose(uint32_t n, uint32_t strip_rows, std::vector<kxn
 // h1472: the Q8_0 natural-plane volumes (one byte per weight, 256-row pad).
 inline constexpr uint32_t kxn_q8_n_pad(uint32_t n) {
     return (uint32_t) (((uint64_t) n + 255ull) / 256ull * 256ull);
+}
+// h1492 small-N AUTO window: n_pad / 256 is the row-block count `nrb`; shapes
+// with nrb < 32 (n <= 7936) and k >= 4096 may engage the strip route from
+// kKxnQ8SmallNMinTok = 4 tokens (the split-K4 TPC Q8 path they replace is slow
+// at small n_tok). Larger shapes keep the kKxnQ8AutoMinTok = 8 floor.
+inline constexpr bool kxn_q8_small_n_ok(uint32_t n_rows, uint32_t k) {
+    return k >= 4096u && (kxn_q8_n_pad(n_rows) / 256u) < 32u;
+}
+inline constexpr bool kxn_q8_auto_floor_ok(uint32_t n_rows, uint32_t k, uint32_t n_tok) {
+    if (n_tok >= kKxnQ8AutoMinTok) {
+        return true;
+    }
+    return n_tok >= kKxnQ8SmallNMinTok && kxn_q8_small_n_ok(n_rows, k);
 }
 inline constexpr uint64_t kxn_q8_q_bytes(uint32_t n, uint32_t k) {
     return (uint64_t) kxn_q8_n_pad(n) * (uint64_t) k;
@@ -484,7 +508,7 @@ inline kxn_q8_refusal kxn_q8_claim_guards(const kxn_q8_guard_inputs & g) {
     if (g.mode == kxn_mode::off) {
         return kxn_q8_refusal::knob_off;
     }
-    if (g.mode == kxn_mode::auto_ && g.n_tok < kKxnQ8AutoMinTok) {
+    if (g.mode == kxn_mode::auto_ && !kxn_q8_auto_floor_ok(g.n, g.k, g.n_tok)) {
         return kxn_q8_refusal::n_tok_below_auto;
     }
     if (g.n_tok <= 1u) {

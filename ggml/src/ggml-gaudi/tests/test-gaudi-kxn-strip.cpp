@@ -59,6 +59,8 @@
 namespace {
 
 using ggml::gaudi::kKxnAutoMinTok;
+using ggml::gaudi::kKxnQ8AutoMinTok;
+using ggml::gaudi::kKxnQ8SmallNMinTok;
 using ggml::gaudi::kKxnStripRowsHalf;
 using ggml::gaudi::kKxnStripScratchASlot;
 using ggml::gaudi::kKxnStripScratchB1Slot;
@@ -68,6 +70,13 @@ using ggml::gaudi::kKxnStripScratchCSlot;
 using ggml::gaudi::kxn_claim_guards;
 using ggml::gaudi::kxn_guard_inputs;
 using ggml::gaudi::kxn_mode;
+using ggml::gaudi::kxn_mode_name;
+using ggml::gaudi::kxn_q8_auto_floor_ok;
+using ggml::gaudi::kxn_q8_claim_guards;
+using ggml::gaudi::kxn_q8_guard_inputs;
+using ggml::gaudi::kxn_q8_refusal;
+using ggml::gaudi::kxn_q8_refusal_name;
+using ggml::gaudi::kxn_q8_small_n_ok;
 using ggml::gaudi::kxn_refusal;
 using ggml::gaudi::kxn_refusal_name;
 using ggml::gaudi::kxn_strip;
@@ -734,4 +743,109 @@ TEST(GaudiKxnStrip, HalfStripClaimRefusesQuietly) {
 
     env_writer::unsetenv("GGML_GAUDI_Q4_KXN_STRIP_ROWS");
     env_writer::unsetenv("GGML_GAUDI_Q4_KXN");
+}
+
+// h1492: the Q8_0 small-N AUTO window predicate. nrb = n_pad / 256 < 32
+// (n_pad <= 7936, i.e. n <= 7936) and k >= 4096. n_rows = 0 has nrb = 0, so the
+// pure predicate reports true (later guards reject n == 0 as layout_overflow).
+TEST(GaudiKxnStrip, Q8SmallNWindowPredicateBoundaries) {
+    EXPECT_EQ(kKxnQ8AutoMinTok, 8u);
+    EXPECT_EQ(kKxnQ8SmallNMinTok, 4u);
+
+    EXPECT_TRUE(kxn_q8_small_n_ok(6144, 5120));
+    EXPECT_TRUE(kxn_q8_small_n_ok(5120, 5120));
+    EXPECT_TRUE(kxn_q8_small_n_ok(7936, 5120)) << "n_pad 7936 => nrb 31";
+    EXPECT_FALSE(kxn_q8_small_n_ok(7937, 5120)) << "n_pad 8192 => nrb 32";
+    EXPECT_FALSE(kxn_q8_small_n_ok(8192, 5120)) << "n_pad 8192 => nrb 32";
+    EXPECT_FALSE(kxn_q8_small_n_ok(17408, 5120)) << "nrb 68";
+    EXPECT_FALSE(kxn_q8_small_n_ok(6144, 4095));
+    EXPECT_TRUE(kxn_q8_small_n_ok(6144, 4096));
+    EXPECT_TRUE(kxn_q8_small_n_ok(0, 5120)) << "formula: nrb 0 < 32 and k >= 4096";
+}
+
+// h1492: the Q8_0 AUTO floor predicate: >= 8 always passes; 4..7 passes iff
+// the small-N window holds; 0..3 always refuses.
+TEST(GaudiKxnStrip, Q8AutoFloorPredicateBoundaries) {
+    const uint32_t small_n[] = { 6144, 5120, 7936 };
+    const uint32_t large_n[] = { 7937, 8192, 17408 };
+
+    for (uint32_t n_tok = 0; n_tok <= 3; n_tok++) {
+        for (uint32_t n : small_n) {
+            EXPECT_FALSE(kxn_q8_auto_floor_ok(n, 5120, n_tok)) << "n=" << n << " n_tok=" << n_tok;
+        }
+        for (uint32_t n : large_n) {
+            EXPECT_FALSE(kxn_q8_auto_floor_ok(n, 5120, n_tok)) << "n=" << n << " n_tok=" << n_tok;
+        }
+    }
+    for (uint32_t n_tok : { 4u, 5u, 6u, 7u }) {
+        for (uint32_t n : small_n) {
+            EXPECT_EQ(kxn_q8_auto_floor_ok(n, 5120, n_tok), kxn_q8_small_n_ok(n, 5120))
+                << "n=" << n << " n_tok=" << n_tok;
+            EXPECT_TRUE(kxn_q8_auto_floor_ok(n, 5120, n_tok)) << "n=" << n << " n_tok=" << n_tok;
+        }
+        for (uint32_t n : large_n) {
+            EXPECT_EQ(kxn_q8_auto_floor_ok(n, 5120, n_tok), kxn_q8_small_n_ok(n, 5120))
+                << "n=" << n << " n_tok=" << n_tok;
+            EXPECT_FALSE(kxn_q8_auto_floor_ok(n, 5120, n_tok)) << "n=" << n << " n_tok=" << n_tok;
+        }
+        EXPECT_FALSE(kxn_q8_auto_floor_ok(6144, 2048, n_tok));
+        EXPECT_FALSE(kxn_q8_auto_floor_ok(6144, 4095, n_tok));
+        EXPECT_TRUE(kxn_q8_auto_floor_ok(6144, 4096, n_tok));
+    }
+    for (uint32_t n_tok : { 8u, 12u, 512u }) {
+        EXPECT_TRUE(kxn_q8_auto_floor_ok(6144, 5120, n_tok));
+        EXPECT_TRUE(kxn_q8_auto_floor_ok(17408, 5120, n_tok));
+        EXPECT_TRUE(kxn_q8_auto_floor_ok(99999, 512, n_tok));
+    }
+}
+
+// h1492: the Q8_0 claim guards under the small-N AUTO window. Baseline
+// n_tok = 8 passes; AUTO opens 4..7 only for nrb < 32 with k >= 4096; the
+// refusal keeps its name and priority (it precedes n_tok_le_1); FORCE bypasses
+// the floor; OFF refuses as knob_off.
+TEST(GaudiKxnStrip, Q8ClaimGuardsSmallNWindow) {
+    auto base = [](kxn_mode mode, uint32_t n, uint32_t k, uint32_t n_tok) {
+        kxn_q8_guard_inputs g;
+        g.n     = n;
+        g.k     = k;
+        g.n_tok = n_tok;
+        g.mode  = mode;  // every other flag defaults true
+        return g;
+    };
+    auto expect = [](const kxn_q8_guard_inputs & g, kxn_q8_refusal want) {
+        const kxn_q8_refusal r = kxn_q8_claim_guards(g);
+        EXPECT_EQ(r, want) << "n=" << g.n << " k=" << g.k << " n_tok=" << g.n_tok
+                           << " mode=" << kxn_mode_name(g.mode) << " got " << kxn_q8_refusal_name(r)
+                           << " want " << kxn_q8_refusal_name(want);
+    };
+
+    // Default-valid fixture: n_tok = 8 is ok in AUTO.
+    EXPECT_EQ(kxn_q8_refusal_name(kxn_q8_refusal::n_tok_below_auto), "n_tok below the Q8 auto floor (< 8)");
+    expect(base(kxn_mode::auto_, 6144, 5120, 8), kxn_q8_refusal::ok);
+
+    // Small-N eligible: 4..7 open.
+    for (uint32_t t : { 4u, 5u, 6u, 7u }) {
+        expect(base(kxn_mode::auto_, 6144, 5120, t), kxn_q8_refusal::ok);
+        expect(base(kxn_mode::auto_, 7936, 5120, t), kxn_q8_refusal::ok);
+    }
+    // nrb 32 boundary: 7937 pads to 8192 -> floor 8 stays.
+    for (uint32_t t : { 4u, 5u, 6u, 7u }) {
+        expect(base(kxn_mode::auto_, 7937, 5120, t), kxn_q8_refusal::n_tok_below_auto);
+        expect(base(kxn_mode::auto_, 8192, 5120, t), kxn_q8_refusal::n_tok_below_auto);
+        expect(base(kxn_mode::auto_, 17408, 5120, t), kxn_q8_refusal::n_tok_below_auto);
+        expect(base(kxn_mode::auto_, 6144, 2048, t), kxn_q8_refusal::n_tok_below_auto);
+    }
+    expect(base(kxn_mode::auto_, 17408, 5120, 3), kxn_q8_refusal::n_tok_below_auto);
+    expect(base(kxn_mode::auto_, 17408, 5120, 8), kxn_q8_refusal::ok);
+
+    // The auto floor precedes n_tok_le_1: 1..3 refuse as n_tok_below_auto.
+    for (uint32_t t : { 1u, 2u, 3u }) {
+        expect(base(kxn_mode::auto_, 6144, 5120, t), kxn_q8_refusal::n_tok_below_auto);
+        expect(base(kxn_mode::auto_, 17408, 5120, t), kxn_q8_refusal::n_tok_below_auto);
+    }
+
+    // OFF refuses any n_tok; FORCE bypasses the floor (even on a large shape).
+    expect(base(kxn_mode::off, 6144, 5120, 8), kxn_q8_refusal::knob_off);
+    expect(base(kxn_mode::off, 6144, 5120, 4), kxn_q8_refusal::knob_off);
+    expect(base(kxn_mode::force, 17408, 5120, 4), kxn_q8_refusal::ok);
 }
