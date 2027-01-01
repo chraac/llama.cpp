@@ -260,6 +260,14 @@ class ops_knobs {
     // widen fence use the fan-out form. Read once in the constructor; no
     // dispatch path reads the environment.
     uint32_t         q8_strip_store_parts() const { return q8_strip_store_parts_; }
+    // h1492 Q4 sibling: GGML_GAUDI_Q4_STRIP_STORE_PARTS, the TPC partition hint
+    // of the Q4_0 strip claim's MME->TPC f16->f32 widen store. Default 8 when
+    // unset/empty (explicit "1" selects the shipped single-partition store); a
+    // decimal integer in 1..24 selects that many store partitions and makes the
+    // serial strip's widen fence use the fan-out form. The cumulative K=2 pair
+    // path stays single-partition (see mme_mul_mat_kxn_claim). Read once in the
+    // constructor; no dispatch path reads the environment.
+    uint32_t         q4_strip_store_parts() const { return q4_strip_store_parts_; }
     // h1493 (Phase 3 Item 2): GGML_GAUDI_HOST_ACT_STAGE, the host-buffer
     // activation cast staging route (desc_cast_wide_act copies a large f32
     // host activation into device scratch with a blocking h2d and points the
@@ -626,6 +634,9 @@ class ops_knobs {
         // decimal integer in 1..24 is that partition hint; anything else warns
         // once and falls back to 1.
         q8_strip_store_parts_ = q8_strip_store_parts_from(str("GGML_GAUDI_Q8_STRIP_STORE_PARTS"));
+        // h1492 Q4 sibling: Q4_STRIP_STORE_PARTS, same 8 default, 1..24 range
+        // and invalid-warns-then-8 rule as the Q8 knob above.
+        q4_strip_store_parts_ = q4_strip_store_parts_from(str("GGML_GAUDI_Q4_STRIP_STORE_PARTS"));
         // h1493: HOST_ACT_STAGE: strict opt-in, default OFF. Only the exact
         // literal "1" enables; unset, empty, "0" and every other text are OFF
         // (not env_on, whose "0" arm is ON). Read once here via knob_getenv.
@@ -724,6 +735,36 @@ class ops_knobs {
         }
         if (!digits || val < 1ull || val > 24ull) {
             GGML_LOG_WARN("ggml-gaudi: q8 strip: GGML_GAUDI_Q8_STRIP_STORE_PARTS=\"%s\" is not an "
+                          "integer in 1..24; using 8\n", v);
+            return 8u;
+        }
+        return (uint32_t) val;
+    }
+
+    // h1492 Q4 sibling: the GGML_GAUDI_Q4_STRIP_STORE_PARTS value. Unset/empty
+    // is 8 (explicit "1" keeps the single-partition store); a decimal integer
+    // in 1..24 is that partition hint; invalid warns + 8.
+    static uint32_t q4_strip_store_parts_from(const char * v) {
+        if (v == nullptr || v[0] == '\0') {
+            return 8u;
+        }
+        bool digits = true;
+        for (const char * p = v; *p != '\0'; ++p) {
+            if (*p < '0' || *p > '9') {
+                digits = false;
+                break;
+            }
+        }
+        unsigned long long val = 0;
+        if (digits) {
+            char * end = nullptr;
+            val        = std::strtoull(v, &end, 10);
+            if (end == nullptr || *end != '\0') {
+                digits = false;
+            }
+        }
+        if (!digits || val < 1ull || val > 24ull) {
+            GGML_LOG_WARN("ggml-gaudi: q4 strip: GGML_GAUDI_Q4_STRIP_STORE_PARTS=\"%s\" is not an "
                           "integer in 1..24; using 8\n", v);
             return 8u;
         }
@@ -835,6 +876,7 @@ class ops_knobs {
     uint32_t         q4_kxn_strip_rows_   = 0u;
     kxn_mode         q8_kxn_mode_         = kxn_mode::auto_;
     uint32_t         q8_strip_store_parts_ = 8u;
+    uint32_t         q4_strip_store_parts_ = 8u;
     bool             host_act_stage_       = false;
     const char *     gemv_sp_kernel_       = nullptr;
     bool             cpy_packed_           = true;

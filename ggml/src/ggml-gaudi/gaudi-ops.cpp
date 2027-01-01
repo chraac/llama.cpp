@@ -4427,6 +4427,12 @@ bool mme_mul_mat_kxn_claim(ggml::gaudi::launcher & l,
     // ping-pong pair path, decimal widths stay on the serial loop).
     const uint32_t strip_width = ops_knobs::instance().q4_kxn_strip_rows();
     const bool     pair_half   = strip_width == kKxnStripRowsHalf;
+    // h1492 Q4 sibling: the serial strip's widen-store partition hint, read
+    // once (cached by ops_knobs): 1 is the shipped single-partition store with
+    // the plain (TPC0) widen fence; > 1 splits the store across that many TPC
+    // partitions and uses the fan-out widen fence. The cumulative K=2 pair
+    // path always stores single-partition (see the pair block below).
+    const uint32_t store_parts = ops_knobs::instance().q4_strip_store_parts();
     const bool trace = ops_knobs::instance().claim_trace();
     const bool dt_bf16 = mme_seam_is_bf16(mme_seam_dt(), w->type);
     const ggml_tensor * x = dst->src[1];
@@ -4672,6 +4678,17 @@ bool mme_mul_mat_kxn_claim(ggml::gaudi::launcher & l,
             }
         }
         // -- two fenced strip stores, one pass flush ----------------------------
+        // h1492 Q4 sibling: the pair path stays single-partition (plain 1u
+        // store, plain widen fence) even when store_parts > 1. The pair is the
+        // cumulative-SOB chain with TWO MME records in one pass, and the
+        // fan-out fence cannot be used there: prepared_mme_refusal refuses
+        // fan-out + cumulative ("mutually exclusive") and refuses a fan-out
+        // record when the pass has more than one MME record; the cumulative
+        // monitor credits only the fixed TPC0 fence register, so a multi-TPC
+        // store would never be released; and launch() attaches the captured
+        // fan-out destinations to pending_mme_.back() (record 1 only). The
+        // default serial path (strip_width 0 = one full-M strip) carries the
+        // multi-part store.
         if (!gaudi_launcher_mme_fence_widen(l)) {
             gaudi_launcher_clear_pending_mme(l);
             GGML_LOG_ERROR("ggml-gaudi: mme-mulmat seam: strip claim: pair widen fence not armed (strip 0)\n");
@@ -4755,12 +4772,15 @@ bool mme_mul_mat_kxn_claim(ggml::gaudi::launcher & l,
             GGML_LOG_ERROR("ggml-gaudi: mme-mulmat seam: strip claim: queue-in-pass refused (strip %u)\n", si);
             return false;
         }
-        if (!gaudi_launcher_mme_fence_widen(l)) {
+        const bool widen_fence_ok = store_parts > 1u
+                                        ? gaudi_launcher_mme_fence_widen_fanout(l)
+                                        : gaudi_launcher_mme_fence_widen(l);
+        if (!widen_fence_ok) {
             gaudi_launcher_clear_pending_mme(l);
             GGML_LOG_ERROR("ggml-gaudi: mme-mulmat seam: strip claim: widen fence not armed (strip %u)\n", si);
             return false;
         }
-        if (!desc_cast_f16_to_f32_strip(l, c_va, dst_va, s.row0, s.rows, n, n_tok, 1u)) {
+        if (!desc_cast_f16_to_f32_strip(l, c_va, dst_va, s.row0, s.rows, n, n_tok, store_parts)) {
             gaudi_launcher_clear_pending_mme(l);
             GGML_LOG_ERROR("ggml-gaudi: mme-mulmat seam: strip claim: strip store failed (strip %u row0 %u rows "
                            "%u)\n",
