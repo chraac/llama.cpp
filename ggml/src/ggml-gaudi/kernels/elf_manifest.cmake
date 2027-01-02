@@ -544,6 +544,7 @@ set(ELF_MANIFEST_ROWS
     # {ch} and state row {3*ch}; glue + sim twin
     # tests/ssm_conv_update_f32_test.cpp. Dispatched only with
     # GGML_GAUDI_CONV_UPDATE (default OFF).
+    "ssm_conv_silu_state_f32|1|0|-||-1||||1"
     "ssm_conv_update_f32|1|1|generic|ssm_conv_update_f32|109|ggml_ssm_conv_update_f32|instantiate_ssm_conv_update_f32||1"
     # h1265: the staged blk128 load-rate probes (stage0..7, stage9, stage10)
     # were retired with their sources; the stage-probe stage arm is gone.

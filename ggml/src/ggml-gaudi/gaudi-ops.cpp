@@ -42,6 +42,7 @@
 #include "gaudi-router-claim.h"  // h1451: the MoE router chain's decode form predicates
 #include "gaudi-conv-update-claims.h"  // h1479 L3: the decode conv-update claim forms
 #include "gaudi-conv-update-dirs.h"    // h1479 L3: the f32 shuffle direction table (1536 B)
+#include "gaudi-conv-silu-dirs.h"      // fused conv+SiLU direction table (2560 B)
 #include "gaudi-router-chain.h"  // h1451 Stage B: the fused router chain plan + armed helper
 #include "gaudi-q6-kernel-name.h"
 #include "gaudi-q8-kernel-name.h"
@@ -470,6 +471,78 @@ uint64_t conv_dir_ensure(ggml::gaudi::gaudi_dispatch_state & state, int fd) {
     ggml::gaudi::gaudi_repack_note_plane();  // L10: a new plane VA exists
     state.conv_dirs[fd] = a.va;
     return a.va;
+}
+
+// Fused conv+SiLU+state direction table (10 x 256 B = 2560 B; gaudi-conv-silu-dirs.h).
+uint64_t conv_silu_dir_ensure(ggml::gaudi::gaudi_dispatch_state & state, int fd) {
+    if (state.arena == nullptr || fd < 0) {
+        return 0;
+    }
+    std::lock_guard<std::mutex> lock(state.arena->mu);
+    gaudi_arena &               ar = *state.arena;
+    if (auto it = state.conv_silu_dirs.find(fd); it != state.conv_silu_dirs.end()) {
+        return it->second;
+    }
+    uint8_t dirs[2560];
+    ggml::gaudi::conv_silu_dir_table(dirs);
+    repack_alloc a = repack_alloc_device(ar, fd, sizeof(dirs));
+    if (a.va == 0) {
+        GGML_LOG_ERROR("ggml-gaudi: conv-silu direction table alloc failed (%zu B)\n", sizeof(dirs));
+        return 0;
+    }
+    if (!ggml::gaudi::gaudi_session_for_fd(fd).copy_h2d(a.va, dirs, sizeof(dirs))) {
+        GGML_LOG_ERROR("ggml-gaudi: conv-silu direction table upload failed (%zu B)\n", sizeof(dirs));
+        return 0;
+    }
+    ggml::gaudi::gaudi_repack_note_plane();
+    state.conv_silu_dirs[fd] = a.va;
+    return a.va;
+}
+
+// GGML_GAUDI_CONV_FUSED (default ON, =0 opts out): hold CPY -> hold SSM_CONV -> launch one
+// fused kernel at SILU (ssm_conv_silu_state_f32) writing SILU dst and cpy_dst once.
+// Plain fallback re-dispatches held nodes recursively with csu_in_flush set.
+struct conv_csu_hold_state {
+    int stage = 0;  // 0 none, 1 CPY held, 2 CPY+SSM_CONV held
+    ggml::gaudi::gaudi_dispatch_state * state_ptr = nullptr;
+    ggml_tensor * cpy_node = nullptr;
+    ggml_tensor * ssm_node = nullptr;
+    const ggml_tensor * expected_ssm = nullptr;
+    const ggml_tensor * expected_silu = nullptr;
+};
+conv_csu_hold_state csu_hold;
+bool csu_in_flush = false;
+
+bool conv_csu_flush(ggml::gaudi::launcher & l) {
+    if (csu_hold.stage == 0) {
+        return true;
+    }
+    auto * st_ptr = csu_hold.state_ptr;
+    ggml_tensor * cpy_node = csu_hold.cpy_node;
+    ggml_tensor * ssm_node = csu_hold.ssm_node;
+    const int saved_stage = csu_hold.stage;
+    csu_hold = {};
+    if (st_ptr == nullptr || cpy_node == nullptr) {
+        return false;
+    }
+    csu_in_flush = true;
+    const bool ok1 = ggml_gaudi_compute_forward(l, cpy_node, *st_ptr);
+    bool ok2 = true;
+    if (ok1 && saved_stage == 2) {
+        ok2 = ssm_node != nullptr && ggml_gaudi_compute_forward(l, ssm_node, *st_ptr);
+    }
+    csu_in_flush = false;
+    return ok1 && ok2;
+}
+
+bool conv_csu_will_pair(const ggml_tensor * dst) {
+    if (csu_hold.stage == 1) {
+        return dst != nullptr && dst == csu_hold.expected_ssm;
+    }
+    if (csu_hold.stage == 2) {
+        return dst != nullptr && dst == csu_hold.expected_silu;
+    }
+    return true;
 }
 
 }  // namespace
@@ -3758,7 +3831,7 @@ bool gdn_blk_fire(ggml::gaudi::launcher &                l,
 // state -- but a replay skips the node loop that would carry it, so it must refuse.
 // File scope on purpose: the state is in the anonymous namespace above, this is not.
 bool gaudi_holds_armed() {
-    return d4_state.armed || vk_state.armed || bias_armed() || gdn_blk.armed || rms_scale_state.armed;
+    return d4_state.armed || vk_state.armed || bias_armed() || gdn_blk.armed || rms_scale_state.armed || csu_hold.stage != 0;
 }
 
 // h36 item 1: a no-op for the GDN tower. The backend's graph_compute runs once
@@ -3791,6 +3864,9 @@ bool gaudi_gdn_block_flush(ggml::gaudi::launcher & l) {
     // then refuses the next segment's L10 replay (h912: 6,192 of 51,729 passes
     // lost replay, the whole -2.47 %). bias_flush is a no-op unless armed.
     if (!bias_flush(l)) {
+        return false;
+    }
+    if (!conv_csu_flush(l)) {
         return false;
     }
     return true;
@@ -9156,6 +9232,9 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher &             l,
     if (rms_scale_state.armed && !rms_scale_pairs(dst) && !gaudi_rms_scale_flush(l)) {
         return false;
     }
+    if (csu_hold.stage != 0 && !conv_csu_will_pair(dst) && !conv_csu_flush(l)) {
+        return false;
+    }
     // h36 item 1: while the delta block is armed, a node that consumes a held
     // output (and is not the state CPY that fires the block) forces the held
     // launches out first. Same rule as D4: the fallback is unconditional.
@@ -9561,6 +9640,41 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher &             l,
                     bias_state.sp_dst = dst;
                     return true;
                 }
+
+                if (csu_hold.stage == 2 && csu_hold.expected_silu == dst && !csu_in_flush &&
+                    ggml_get_unary_op(dst) == GGML_UNARY_OP_SILU &&
+                    ggml::gaudi::conv_update_silu_form(dst) && l.real_device()) {
+                    const int fd = l.device_fd();
+                    const ggml_tensor * sx = csu_hold.ssm_node->src[0];
+                    const ggml_tensor * cw = csu_hold.ssm_node->src[1];
+                    const uint64_t v_va = sx != nullptr ? gaudi_tensor_addr(sx, fd) : 0;
+                    const uint64_t w_va = cw != nullptr ? conv_weight_ensure(state, fd, cw) : 0;
+                    const uint64_t d_va = conv_silu_dir_ensure(state, fd);
+                    const uint64_t o_va = gaudi_tensor_addr(dst, fd);
+                    const uint64_t st_va = csu_hold.cpy_node != nullptr ? gaudi_tensor_addr(csu_hold.cpy_node, fd) : 0;
+                    const uint32_t ch = (uint32_t) dst->ne[0];
+                    if (sx != nullptr && cw != nullptr && v_va != 0 && w_va != 0 && d_va != 0 && o_va != 0 &&
+                        st_va != 0 && ch > 0 && ch == (uint32_t) sx->ne[1]) {
+                        ggml::gaudi::gaudi_launch_desc f = {};
+                        f.kernel_name    = "ggml_ssm_conv_silu_state_f32";
+                        f.index_space[0] = (ch + 63) / 64;
+                        f.index_space[1] = 1;
+                        f.index_space[2] = 1;
+                        f.n_tok          = 1;
+                        f.tensors[0]     = { v_va,  { 4u * ch, 0, 0, 0, 0 }, 4, {} };
+                        f.tensors[1]     = { w_va,  { 4u * ch, 0, 0, 0, 0 }, 4, {} };
+                        f.tensors[2]     = { d_va,  { 2560, 0, 0, 0, 0 },     1, {} };
+                        f.tensors[3]     = { o_va,  { ch, 0, 0, 0, 0 },       4, {} };
+                        f.tensors[4]     = { st_va, { 3u * ch, 0, 0, 0, 0 },  4, {} };
+                        f.n_inputs       = 3;
+                        f.n_outputs      = 2;
+                        csu_hold = {};
+                        return l.launch(f) == 0;
+                    }
+                    if (!conv_csu_flush(l)) {
+                        return false;
+                    }
+                }
                 const char * kernel = nullptr;
                 switch (ggml_get_unary_op(dst)) {
                     case GGML_UNARY_OP_SILU:
@@ -9699,6 +9813,28 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher &             l,
                 // project before.
                 if (n == 0) {
                     return true;
+                }
+
+                // Fused conv+SiLU state chain: hold the store CPY when its immediate
+                // next non-metadata node is a qualifying SSM_CONV on the same window.
+                if (ggml::gaudi::backend_knobs::instance().csu_fused_active() && l.real_device() && !csu_in_flush &&
+                    csu_hold.stage == 0 && ggml::gaudi::conv_update_state_cpy_form(dst)) {
+                    const ggml_tensor * nx = state.next_node != nullptr ? state.next_node : nullptr;
+                    const ggml_tensor * sx = a->view_src != nullptr ? a->view_src : a->src[0];
+                    const uint64_t cpy_va = gaudi_tensor_addr(dst, fd);
+                    const uint64_t st_va  = (sx != nullptr && sx->src[0] != nullptr) ? gaudi_tensor_addr(sx->src[0], fd) : 0;
+                    if (nx != nullptr && nx->op == GGML_OP_SSM_CONV && sx != nullptr && nx->src[0] == sx &&
+                        ggml::gaudi::conv_update_ssm_conv_form(nx) && nx->src[1] != nullptr &&
+                        nx->src[0] != nullptr && nx->src[0]->src[0] != nullptr &&
+                        cpy_va != 0 && cpy_va == st_va) {
+                        csu_hold.stage         = 1;
+                        csu_hold.state_ptr     = &state;
+                        csu_hold.cpy_node      = dst;
+                        csu_hold.ssm_node      = nullptr;
+                        csu_hold.expected_ssm  = nx;
+                        csu_hold.expected_silu = nullptr;
+                        return true;
+                    }
                 }
 
                 const uint32_t es = (uint32_t) ggml_element_size(a);
@@ -10144,6 +10280,28 @@ bool ggml_gaudi_compute_forward(ggml::gaudi::launcher &             l,
                 // only this SSM_CONV dispatch switches on the predicate. Launch
                 // order is graph order: conv update -> recurrence (GDN) ->
                 // state write (the GDN new-state CPY).
+                if (csu_hold.stage == 1 && csu_hold.expected_ssm == dst && !csu_in_flush) {
+                    // Held store CPY pairs with this SSM_CONV; hold SSM_CONV too and
+                    // release both with SILU in one fused launch.
+                    const ggml_tensor * nx = state.next_node != nullptr ? state.next_node : nullptr;
+                    if (nx != nullptr && nx != dst && nx->op == GGML_OP_UNARY &&
+                        nx->src[0] == dst && ggml::gaudi::conv_update_silu_form(nx)) {
+                        csu_hold.stage         = 2;
+                        csu_hold.ssm_node      = dst;
+                        csu_hold.expected_silu = nx;
+                        return true;
+                    }
+                    // SILU did not follow in this split or form mismatch: release held CPY now.
+                    if (!conv_csu_flush(l)) {
+                        return false;
+                    }
+                }
+                if (ggml::gaudi::backend_knobs::instance().csu_fused_active() && l.real_device() && !csu_in_flush &&
+                    csu_hold.stage == 0 && ggml::gaudi::conv_update_ssm_conv_form(dst) &&
+                    state.next_node != nullptr && state.next_node->op == GGML_OP_UNARY &&
+                    state.next_node->src[0] == dst && ggml::gaudi::conv_update_silu_form(state.next_node)) {
+                    // SSM_CONV without a held CPY before it: cannot absorb state CPY safely; do not hold.
+                }
                 if (ggml::gaudi::backend_knobs::instance().conv_update() &&
                     ggml::gaudi::conv_update_ssm_conv_form(dst)) {
                     const ggml_tensor * st = sx->src[0];            // conv-state row {3, ch, 1}

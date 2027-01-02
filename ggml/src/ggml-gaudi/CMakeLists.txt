@@ -777,6 +777,14 @@ if (GGML_GAUDI_TESTS)
         target_link_libraries(test-gaudi-conv-update PRIVATE GTest::gtest_main ggml)
         target_link_options(test-gaudi-conv-update PRIVATE "LINKER:--no-as-needed")
 
+        add_executable(test-gaudi-conv-fused tests/test-gaudi-conv-fused.cpp)
+        target_include_directories(test-gaudi-conv-fused PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}
+            ${CMAKE_CURRENT_SOURCE_DIR}/..)
+        target_compile_options(test-gaudi-conv-fused PRIVATE -ffp-contract=off)
+        target_link_libraries(test-gaudi-conv-fused PRIVATE GTest::gtest_main ggml)
+        target_link_options(test-gaudi-conv-fused PRIVATE "LINKER:--no-as-needed")
+
         # h1484 Lane C: model-free card cell for the default GDN recurrence body
         # (ggml_gated_delta_net_f32) against the pre-h1484 scalar body staged as
         # kernels/gdn_oldbody_gaudi2.o (a copy of the baseline ELF; no new ELF is

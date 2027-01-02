@@ -3428,6 +3428,50 @@ TEST(knobs, h1479_conv_update_knob_strict_opt_in_default_off) {
     }
 }
 
+// GGML_GAUDI_CONV_FUSED defaults ON via not_zero (unset/empty/non-"0" ON, "0"
+// OFF), and the CPY-absorbing hold yields to explicit legacy L1 opt-ins.
+TEST(knobs, conv_fused_default_on_not_zero_and_l1_precedence) {
+    using ggml::gaudi::backend_knobs;
+    const char * names[3] = { "GGML_GAUDI_CONV_FUSED", "GGML_GAUDI_CONV_UPDATE", "GGML_GAUDI_CONV_SILU" };
+    std::string saved[3];
+    bool had[3];
+    for (int i = 0; i < 3; ++i) {
+        const char * v = std::getenv(names[i]);
+        had[i] = v != nullptr;
+        saved[i] = had[i] ? v : "";
+        env_writer::unsetenv(names[i]);
+    }
+    auto & kb = backend_knobs::instance();
+    EXPECT_TRUE(kb.conv_fused()) << "unset defaults ON";
+    EXPECT_TRUE(kb.csu_fused_active()) << "hold active by default";
+
+    env_writer::setenv(names[0], "", 1);
+    EXPECT_TRUE(kb.conv_fused()) << "empty is ON (not_zero)";
+    EXPECT_TRUE(kb.csu_fused_active());
+    env_writer::setenv(names[0], "0", 1);
+    EXPECT_FALSE(kb.conv_fused()) << "exactly \"0\" is OFF";
+    EXPECT_FALSE(kb.csu_fused_active());
+    for (const char * v : { "1", "on", "00" }) {
+        env_writer::setenv(names[0], v, 1);
+        EXPECT_TRUE(kb.conv_fused()) << "\"" << v << "\"";
+    }
+    env_writer::unsetenv(names[0]);
+
+    env_writer::setenv(names[1], "1", 1);
+    EXPECT_TRUE(kb.conv_fused()) << "getter reflects its own env";
+    EXPECT_FALSE(kb.csu_fused_active()) << "explicit CONV_UPDATE=1 takes precedence over fused hold";
+    env_writer::unsetenv(names[1]);
+    env_writer::setenv(names[2], "1", 1);
+    EXPECT_FALSE(kb.csu_fused_active()) << "explicit CONV_SILU=1 takes precedence over fused hold";
+    env_writer::unsetenv(names[2]);
+    EXPECT_TRUE(kb.csu_fused_active());
+
+    for (int i = 0; i < 3; ++i) {
+        if (had[i]) env_writer::setenv(names[i], saved[i].c_str(), 1);
+        else        env_writer::unsetenv(names[i]);
+    }
+}
+
 // h1479 L3: the decode conv-update form predicates (gaudi-conv-update-claims.h)
 // against the delta tower decode graph shapes: the conv-state prepend CONCAT,
 // the SSM_CONV over it and the conv-state store CPY are admitted at decode and
@@ -3525,8 +3569,16 @@ std::string h1479_dispatch_fold_violation() {
     if (cpy0 == std::string::npos || cpy1 == std::string::npos) {
         return "CPY dispatch block bounds not found";
     }
-    if (ops.substr(cpy0, cpy1 - cpy0).find("conv_update") != std::string::npos) {
+    const std::string cpy_body = ops.substr(cpy0, cpy1 - cpy0);
+    // CPY must never fold under conv_update() (h1479 D1). It may fold under the
+    // separate GGML_GAUDI_CONV_FUSED knob, which holds CPY and writes cpy_dst
+    // from the fused kernel (predicate name conv_update_state_cpy_form is a
+    // shape helper, not a knob read).
+    if (cpy_body.find(".conv_update()") != std::string::npos) {
         return "the conv-state store CPY dispatch folds under GGML_GAUDI_CONV_UPDATE";
+    }
+    if (cpy_body.find("csu_hold") == std::string::npos && cpy_body.find(".conv_fused()") != std::string::npos) {
+        return "conv_fused CPY block missing state helpers";
     }
     const size_t ssm0 = ops.find("case GGML_OP_SSM_CONV:");
     if (ssm0 == std::string::npos || ssm0 > cat0) {

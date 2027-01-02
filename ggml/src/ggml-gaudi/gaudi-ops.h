@@ -319,6 +319,7 @@ struct gaudi_dispatch_state {
     // uploaded once per fd into the arena; an arena sub-allocation, so this
     // struct must not free device memory on destruction.
     std::unordered_map<int, uint64_t> conv_dirs;
+    std::unordered_map<int, uint64_t> conv_silu_dirs;
 
     // h1201: the scalar-fold constant plane. The l2-norm SCALE folds into the
     // RMS_NORM by handing the fused body a {K} all-equal-s weight; the content

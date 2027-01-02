@@ -296,6 +296,14 @@ class backend_knobs {
     // stays on the device and its 40,960-B d2h read-back disappears. The
     // dispatch reads this getter, never the environment.
     bool conv_silu() const { return conv_silu_; }
+    // GGML_GAUDI_CONV_FUSED — default ON (not_zero form: unset, empty and any
+    // value but exactly "0" are ON; literal "0" opts out). Single fused
+    // conv+SiLU+shifted-state kernel absorbs store CPY + SSM_CONV + conv SILU.
+    bool conv_fused() const { return conv_fused_; }
+    // csu_fused_active(): csu_hold CPY-absorbing chain is active by default and
+    // yields to the explicit legacy L1 opt-in knobs (CONV_UPDATE / CONV_SILU =1)
+    // so those flags reproduce their original bodies unchanged.
+    bool csu_fused_active() const { return conv_fused_ && !conv_update_ && !conv_silu_; }
 
     // h1443 (port of the h1431 candidate): GGML_GAUDI_CLAIM_CONT — the
     // hyper-connection stream mean's decode 2-D strided f32 CONT. Default ON,
@@ -511,6 +519,7 @@ class backend_knobs {
         conv_update_         = strict_on("GGML_GAUDI_CONV_UPDATE");
         // h1485: device SiLU on the conv output; strict opt-in (unset/empty OFF).
         conv_silu_           = strict_on("GGML_GAUDI_CONV_SILU");
+        conv_fused_          = not_zero("GGML_GAUDI_CONV_FUSED");
         // h1443 (h1431 candidate): default ON, "0" off (see the getter).
         claim_cont_        = not_zero("GGML_GAUDI_CLAIM_CONT");
         // h1440 Item 2: default ON, "0" off (see the getter).
@@ -621,6 +630,7 @@ class backend_knobs {
     bool        claim_concat_decode_ = true;
     bool        conv_update_      = false;
     bool        conv_silu_        = false;
+    bool        conv_fused_       = true;
     bool        claim_cont_        = true;
     bool        sigmoid_exact_    = true;
     bool        claim_scale_decode_ = true;

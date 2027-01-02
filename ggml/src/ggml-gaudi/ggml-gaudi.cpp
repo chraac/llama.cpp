@@ -1432,6 +1432,7 @@ struct ggml_backend_gaudi_context {
         ctx->dispatch.rms_scale_consts.clear();
         ctx->dispatch.conv_weights.clear();  // h1479 L3: decode conv weight plane
         ctx->dispatch.conv_dirs.clear();     // h1479 L3: decode conv direction table
+        ctx->dispatch.conv_silu_dirs.clear(); // fused conv+SiLU direction table
 
         // Drop this context's claim on the shared arena first; the arena is
         // only freed when it was the last context and no weight repack still
@@ -2696,7 +2697,7 @@ struct ggml_backend_gaudi_device_impl {
             // in/out tensor addresses like any TPC op; the L10 pass key
             // already carries the node's op/VAs/shapes). The body is
             // kernels/silu_exact_f32_gaudi2.c via the UNARY SILU dispatch.
-            if (kb.conv_silu() && !gaudi_hlthunk_is_stub() &&
+            if ((kb.conv_silu() || kb.conv_fused()) && !gaudi_hlthunk_is_stub() &&
                 ggml::gaudi::conv_update_silu_form(op)) {
                 if (kb.claim_trace()) {
                     GGML_LOG_INFO("ggml-gaudi: conv-update SILU CLAIMED (%s)\n", op->name);
@@ -3124,7 +3125,7 @@ struct ggml_backend_gaudi_device_impl {
             // cache shifted on the device; nothing is elided, so a graph whose
             // weight or consumer does not qualify is unaffected. See
             // gaudi-conv-update-claims.h.
-            if (kb.conv_update() && ggml::gaudi::conv_update_state_cpy_form(op)) {
+            if ((kb.conv_update() || (kb.conv_fused() && !gaudi_hlthunk_is_stub())) && ggml::gaudi::conv_update_state_cpy_form(op)) {
                 if (kb.claim_trace()) {
                     GGML_LOG_INFO("ggml-gaudi: conv-update state CPY CLAIMED (%s)\n", op->name);
                 }
@@ -3438,7 +3439,7 @@ struct ggml_backend_gaudi_device_impl {
             // always materialises the concatenated window on the device; the
             // update kernel reads that window. Decode only: the form predicates
             // fix the token row to one token and the state to {3, ch, 1}.
-            if (kb.conv_update() && ggml::gaudi::conv_update_concat_form(op)) {
+            if ((kb.conv_update() || (kb.conv_fused() && !gaudi_hlthunk_is_stub())) && ggml::gaudi::conv_update_concat_form(op)) {
                 if (kb.claim_trace()) {
                     GGML_LOG_INFO("ggml-gaudi: conv-update CONCAT CLAIMED (%s)\n", op->name);
                 }
@@ -3519,7 +3520,7 @@ struct ggml_backend_gaudi_device_impl {
             // prefill (the concatenated token row would have ne0 > 1), a
             // host-resident state, and any other weight, in which case the
             // ordinary path runs untouched (nothing is elided).
-            if (kb.conv_update() && ggml::gaudi::conv_update_ssm_conv_form(op)) {
+            if ((kb.conv_update() || (kb.conv_fused() && !gaudi_hlthunk_is_stub())) && ggml::gaudi::conv_update_ssm_conv_form(op)) {
                 if (kb.claim_trace()) {
                     GGML_LOG_INFO("ggml-gaudi: conv-update SSM_CONV CLAIMED (%s)\n", op->name);
                 }
