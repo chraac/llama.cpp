@@ -310,6 +310,20 @@ if (GGML_GAUDI_TESTS)
         add_dependencies(test-gaudi-cont-claim ggml-gaudi-stub)
         add_test(NAME test-gaudi-cont-claim COMMAND test-gaudi-cont-claim)
 
+        # GDN replay guard: GGML_OP_GATED_DELTA_NET supports_op must refuse
+        # replay nodes (non-null src[6..9] = pend_k/pend_v/pend_gb/n_rep) and
+        # keep claiming the non-replay decode form. Runs on the CI stub
+        # (GGML_GAUDI_FAKE) card-free; skips when neither a card nor the stub
+        # module is present.
+        add_executable(test-gaudi-gdn-replay-guard tests/test-gaudi-gdn-replay-guard.cpp)
+        target_include_directories(test-gaudi-gdn-replay-guard PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}
+            ${CMAKE_CURRENT_SOURCE_DIR}/..)
+        target_link_libraries(test-gaudi-gdn-replay-guard PRIVATE GTest::gtest_main ggml)
+        target_link_options(test-gaudi-gdn-replay-guard PRIVATE "LINKER:--no-as-needed")
+        add_dependencies(test-gaudi-gdn-replay-guard ggml-gaudi-stub)
+        add_test(NAME test-gaudi-gdn-replay-guard COMMAND test-gaudi-gdn-replay-guard)
+
         # h1265: the stage-probe body selector, host-side. The retired stage/
         # half arms must be refused and the live arms (shuf/bias/xdrow) must
         # still select; the predicate is the shared stage-probe-selector.h that

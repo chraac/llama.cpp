@@ -3166,6 +3166,15 @@ struct ggml_backend_gaudi_device_impl {
                 st == nullptr) {
                 return false;
             }
+            // Replay GDN (src[6..9] = pend_k/pend_v/pend_gb/n_rep, with
+            // op_params[1] = n_pend and op_params[2] = keep) must stay on the
+            // reference CPU path: this backend ignores the replay operands
+            // and would silently skip the pending-token replay. Refuse any
+            // replay operand (ggml_gated_delta_net_ext sets all four or none).
+            if (op->src[6] != nullptr || op->src[7] != nullptr || op->src[8] != nullptr ||
+                op->src[9] != nullptr) {
+                return false;
+            }
             if (op->type != GGML_TYPE_F32 || q->type != GGML_TYPE_F32 || k->type != GGML_TYPE_F32 ||
                 v->type != GGML_TYPE_F32 || g->type != GGML_TYPE_F32 || beta->type != GGML_TYPE_F32 ||
                 st->type != GGML_TYPE_F32) {
