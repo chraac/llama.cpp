@@ -66,6 +66,24 @@ GGML_BACKEND_API bool ggml_backend_is_gaudi(ggml_backend_t backend);
  */
 GGML_BACKEND_API int32_t ggml_backend_gaudi_get_device_count(void);
 
+/**
+ * @brief Test-only: the launcher pointer a Gaudi backend context uses.
+ *
+ * Design S gives every context on one device the same device-owned launcher.
+ * Returns nullptr for a null or non-Gaudi backend.
+ *
+ * @param backend A Gaudi backend instance.
+ * @return The context's borrowed launcher pointer, or nullptr.
+ */
+GGML_BACKEND_API void * ggml_backend_gaudi_test_launcher_ptr(ggml_backend_t backend);
+
+/**
+ * @brief Test-only: number of currently registered Gaudi launchers.
+ *
+ * @return ggml::gaudi::launcher_registry().size().
+ */
+GGML_BACKEND_API size_t ggml_backend_gaudi_test_registered_launcher_count(void);
+
 #ifdef __cplusplus
 }
 #endif

@@ -24,6 +24,7 @@ ggml_add_backend_library(${TARGET_NAME}
     gaudi-fp8.h
     gaudi-q8-kernel-name.h
     gaudi-launch.h
+    gaudi-shared-launcher.h  # Design S: per-device shared launcher slot
     gaudi-quant-cache.h
     gaudi-host-map.h
     gaudi-host-map.cpp
@@ -323,6 +324,21 @@ if (GGML_GAUDI_TESTS)
         target_link_options(test-gaudi-gdn-replay-guard PRIVATE "LINKER:--no-as-needed")
         add_dependencies(test-gaudi-gdn-replay-guard ggml-gaudi-stub)
         add_test(NAME test-gaudi-gdn-replay-guard COMMAND test-gaudi-gdn-replay-guard)
+
+        # Design S: one shared launcher per device. Host test for the slot
+        # factory/mutex plus a two-context stub integration test (same launcher
+        # pointer, one registered launcher, context A free leaves it alive and
+        # registered). Custom main arms the CI stub env before the first
+        # ggml_backend_gaudi_init; the exported accessors are resolved by dlsym
+        # so the same binary FAILs cleanly against an unpatched libggml-gaudi.so.
+        add_executable(test-gaudi-shared-launcher tests/test-gaudi-shared-launcher.cpp)
+        target_include_directories(test-gaudi-shared-launcher PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}
+            ${CMAKE_CURRENT_SOURCE_DIR}/..)
+        target_link_libraries(test-gaudi-shared-launcher PRIVATE GTest::gtest ggml ${CMAKE_DL_LIBS} Threads::Threads)
+        target_link_options(test-gaudi-shared-launcher PRIVATE "LINKER:--no-as-needed")
+        add_dependencies(test-gaudi-shared-launcher ggml-gaudi-stub)
+        add_test(NAME test-gaudi-shared-launcher COMMAND test-gaudi-shared-launcher)
 
         # h1265: the stage-probe body selector, host-side. The retired stage/
         # half arms must be refused and the live arms (shuf/bias/xdrow) must

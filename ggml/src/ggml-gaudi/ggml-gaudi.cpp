@@ -53,6 +53,7 @@
 #include "gaudi-pass-fold.h"
 #include "gaudi-prof.h"
 #include "gaudi-scal-operands.h"
+#include "gaudi-shared-launcher.h"
 #include "gaudi-timing.h"
 #include "ggml-backend-impl.h"
 #include "ggml-impl.h"
@@ -374,6 +375,42 @@ static ggml::gaudi::launcher * ggml_gaudi_load_launcher(int fd);
 static void ggml_gaudi_register_load_launcher(int fd, ggml::gaudi::launcher * l);
 static void ggml_gaudi_unregister_load_launcher(int fd, ggml::gaudi::launcher * l);
 
+// Design S: one shared launcher per device (see gaudi-shared-launcher.h). The
+// context, the buffer vtables and the load hook all borrow the device's single
+// launcher and serialize through its slot mutex. Defined after the device
+// objects and the load-launcher map; forward-declared here because the context
+// (and the device destructor) appear earlier in the file.
+struct ggml_backend_gaudi_device_impl;
+static ggml_backend_gaudi_device_impl * gaudi_device_for_fd(int fd);
+static ggml_backend_gaudi_device_impl * gaudi_device_impl_for_device(int32_t device);
+static std::recursive_mutex &           gaudi_device_launch_mu_for_device(int32_t device);
+static ggml::gaudi::shared_launcher_slot * gaudi_device_launch_slot_for_fd(int fd);
+static bool                             gaudi_shared_launcher_enabled();
+static std::shared_ptr<ggml::gaudi::launcher> gaudi_shared_launcher_for_device(
+    ggml_backend_gaudi_device_impl * impl);
+static std::shared_ptr<ggml::gaudi::launcher> gaudi_context_make_owned_launcher(int32_t device);
+static ggml::gaudi::launcher * gaudi_context_bind_launcher(
+    int32_t device, const std::shared_ptr<ggml::gaudi::launcher> & owned);
+static void gaudi_shared_context_add_ref(int32_t device);
+static void gaudi_shared_context_release_ref(ggml_backend_gaudi_device_impl * impl, int fd,
+                                             ggml::gaudi::launcher * l);
+static void gaudi_drain_for_range_locked(int fd, uint64_t addr, uint64_t bytes);
+static void gaudi_device_release_shared_launcher(ggml_backend_gaudi_device_impl * impl);
+
+// Run `fn` under the launch-slot mutex of the device that owns `fd` (a host
+// buffer, fd < 0, has no device slot: run unguarded). Recursive: a buffer
+// callback may already be inside a graph compute on this thread.
+template <typename Fn>
+static void with_gaudi_launch_lock_for_fd(int fd, Fn && fn) {
+    ggml::gaudi::shared_launcher_slot * slot = gaudi_device_launch_slot_for_fd(fd);
+    if (slot != nullptr) {
+        std::lock_guard<std::recursive_mutex> lock(slot->mu);
+        fn();
+    } else {
+        fn();
+    }
+}
+
 struct ggml_backend_gaudi_buffer_impl {
     const int      fd;
     const uint64_t handle;  // hlthunk allocation handle (device buffers)
@@ -544,7 +581,7 @@ struct ggml_backend_gaudi_buffer_impl {
                               size_t                offset,
                               size_t                size) {
         // S20: a deferred pass may still be reading or writing this range
-        ggml::gaudi::launcher_drain_for_range((uint64_t) tensor->data + offset, size);
+        gaudi_drain_for_range_locked(from_buffer(buffer)->fd, (uint64_t) tensor->data + offset, size);
         // D6: a written range invalidates cached activations/planes it touches.
         from_buffer(buffer)->notify_tensor_write(buffer, tensor, offset, size);
         if (from_buffer(buffer)->host) {
@@ -567,7 +604,7 @@ struct ggml_backend_gaudi_buffer_impl {
                            size_t                size) {
         // S20: the host is about to overwrite this range; a deferred pass that
         // still touches it must finish first (see launcher_drain_for_range).
-        ggml::gaudi::launcher_drain_for_range((uint64_t) tensor->data + offset, size);
+        gaudi_drain_for_range_locked(from_buffer(buffer)->fd, (uint64_t) tensor->data + offset, size);
         // D6: graph-input leaves and CPU-split writes arrive through this
         // vtable; invalidate any cached activation/plane range they touch.
         from_buffer(buffer)->notify_tensor_write(buffer, tensor, offset, size);
@@ -613,10 +650,21 @@ struct ggml_backend_gaudi_buffer_impl {
                     }
                     if (free_bytes < need_bytes) {
                         copy_failed = true;
-                    } else if (ggml::gaudi::f16_plane_materialise(*from_buffer(buffer)->arena,
-                                                                 from_buffer(buffer)->fd, tensor, data,
-                                                                 size, ggml_gaudi_load_launcher(from_buffer(buffer)->fd)) == 0) {
-                        copy_failed = true;
+                    } else {
+                        // Design S: the device's launch slot guards weight-plane
+                        // builds too, so a pre-context load hook and a context's
+                        // deferred pass cannot race the same launcher/SRAM.
+                        bool materialised = false;
+                        with_gaudi_launch_lock_for_fd(
+                            from_buffer(buffer)->fd, [&]() {
+                                materialised = ggml::gaudi::f16_plane_materialise(
+                                                   *from_buffer(buffer)->arena, from_buffer(buffer)->fd, tensor,
+                                                   data, size,
+                                                   ggml_gaudi_load_launcher(from_buffer(buffer)->fd)) != 0;
+                            });
+                        if (!materialised) {
+                            copy_failed = true;
+                        }
                     }
                     if (copy_failed) {
                         static bool warned = false;
@@ -696,7 +744,7 @@ struct ggml_backend_gaudi_buffer_impl {
         }
         // S20: reading a range a deferred pass still writes would return stale
         // or half-written bytes; drain it first.
-        ggml::gaudi::launcher_drain_for_range((uint64_t) tensor->data + offset, size);
+        gaudi_drain_for_range_locked(from_buffer(buffer)->fd, (uint64_t) tensor->data + offset, size);
         if (from_buffer(buffer)->host) {
             memcpy(data, (const char *) tensor->data + offset, size);
         } else {
@@ -707,7 +755,7 @@ struct ggml_backend_gaudi_buffer_impl {
     static void clear(ggml_backend_buffer_t buffer, uint8_t value) {
         ggml_backend_gaudi_buffer_impl * ctx = from_buffer(buffer);
         // S20: the whole buffer is about to be rewritten on the host
-        ggml::gaudi::launcher_drain_for_range(ctx->base, buffer->size);
+        gaudi_drain_for_range_locked(ctx->fd, ctx->base, buffer->size);
         // D6: a clear rewrites the whole buffer range.
         ctx->notify_buffer_clear(buffer);
 
@@ -1224,8 +1272,21 @@ bool fold_time_on() {
 static fold_clock g_fold;
 
 struct ggml_backend_gaudi_context {
-    const int32_t                                device;
-    const std::unique_ptr<ggml::gaudi::launcher> launcher;
+    const int32_t               device;
+    // Design S: the owning device's shared-launcher mutex (borrowed; the
+    // device object is process-lifetime). Every launcher access from this
+    // context — the whole graph_compute, synchronize(), the buffer drain hooks
+    // and the load hook — serializes on it, because every context on the
+    // device shares ONE launcher (and with it the SRAM CB arena, SOB slots
+    // and SM monitor ids).
+    std::recursive_mutex &      launch_mu;
+    // Design S: non-null only with GGML_GAUDI_SHARED_LAUNCHER=0 (bisect
+    // opt-out), where the context owns the historical private launcher. In
+    // the default shared mode the device's launch slot owns the launcher.
+    std::shared_ptr<ggml::gaudi::launcher> owned_launcher;
+    // Borrowed: the device's shared launcher (default), or owned_launcher.get()
+    // in opt-out mode. Never destroyed by the context in shared mode.
+    ggml::gaudi::launcher * const launcher;
     // D10: dispatch state this backend owns. It used to be file-scope statics
     // in gaudi-ops.cpp keyed by fd; the first extraction (the scalar-f32 cache)
     // lives here now, dies with the context, and reaches the descriptor
@@ -1265,7 +1326,9 @@ struct ggml_backend_gaudi_context {
 
     explicit ggml_backend_gaudi_context(int32_t device) :
         device(device),
-        launcher(ggml::gaudi::create_launcher(ggml::gaudi::launch_mode::AUTO, ggml_gaudi_device_fd(device))),
+        launch_mu(gaudi_device_launch_mu_for_device(device)),
+        owned_launcher(gaudi_context_make_owned_launcher(device)),
+        launcher(gaudi_context_bind_launcher(device, owned_launcher)),
         dispatch(),
         arena(ggml_gaudi_device_repack(device)),
         hub(ggml_gaudi_device_hub(device)),
@@ -1295,10 +1358,16 @@ struct ggml_backend_gaudi_context {
         (void) ggml::gaudi::q4_f16_load_mode_knob::instance();
         q4_f16_load_cooldown_ms_ = ggml::gaudi::q4_f16_load_cooldown_ms_parse(
             ggml::gaudi::knob_getenv("GGML_GAUDI_Q4_F16_LOAD_COOLDOWN_MS"));
-        ggml_gaudi_register_load_launcher(ggml_gaudi_device_fd(device), launcher.get());
+        // Design S: the load-launcher map already points at this context's
+        // launcher — gaudi_shared_launcher_for_device() published the shared
+        // one under its slot lock, and the opt-out path registered its own in
+        // gaudi_context_make_owned_launcher().
         ggml::gaudi::ops_knobs::instance().report();
         // h878: the census rides on the same record; it never decides a replay.
         g_pc_diff.enabled = pc_diff_;
+        if (owned_launcher == nullptr) {
+            gaudi_shared_context_add_ref(device);
+        }
     }
 
     static ggml_backend_gaudi_context * from_backend(ggml_backend_t backend) {
@@ -1325,11 +1394,25 @@ struct ggml_backend_gaudi_context {
         // and outlived the context; they now live on the dispatch state).
         ggml_backend_gaudi_context * ctx = from_backend(backend);
         const int                    fd  = ggml_gaudi_device_fd(ctx->device);
-        ggml_gaudi_unregister_load_launcher(fd, ctx->launcher.get());
+
+        // Design S: serialize the teardown with every other context on this
+        // device. Freeing a context does NOT drop the shared launcher while
+        // other contexts are still alive (so a later weight load cannot spawn
+        // a second private launcher). When the LAST context on the device is
+        // freed, the shared launcher is destroyed below before `delete ctx`
+        // leaves the lock, so the next non-overlapping context gets a fresh
+        // arena and L10 table exactly as with per-context launchers. Only the
+        // opt-out private launcher unregisters from the load map here.
+        std::lock_guard<std::recursive_mutex> launch_lock(ctx->launch_mu);
+        const bool shared_mode = (ctx->owned_launcher == nullptr);
+        ggml_backend_gaudi_device_impl * dev_impl = gaudi_device_impl_for_device(ctx->device);
+        if (!shared_mode) {
+            ggml_gaudi_unregister_load_launcher(fd, ctx->launcher);
+        }
 
         // h272: end_graph() is not a guaranteed drain, so drain explicitly
         // before any arena VA is dropped.
-        if (ctx->launcher) {
+        if (ctx->launcher != nullptr) {
             ctx->launcher->synchronize();
         }
 
@@ -1358,6 +1441,9 @@ struct ggml_backend_gaudi_context {
             release_fd_arena(*ctx->arena, fd);
         }
 
+        if (shared_mode) {
+            gaudi_shared_context_release_ref(dev_impl, fd, ctx->launcher);
+        }
         delete ctx;
     }
 
@@ -1411,12 +1497,23 @@ struct ggml_backend_gaudi_context {
         GGML_GAUDI_PROF_SPAN(prof_sync, "sync", "drain", -1, -1, -1);
         ggml_backend_gaudi_context * ctx = from_backend(backend);
         if (ctx->launcher != nullptr) {
+            // Design S: drain only while holding the device's launch slot;
+            // recursive so a synchronize() from inside graph_compute (error
+            // paths) or get_tensor_async nesting works.
+            std::lock_guard<std::recursive_mutex> launch_lock(ctx->launch_mu);
             ctx->launcher->synchronize();
         }
     }
 
     static enum ggml_status graph_compute(ggml_backend_t backend, struct ggml_cgraph * cgraph) {
         ggml_backend_gaudi_context * ctx = from_backend(backend);
+        // Design S: one graph at a time per device. The shared launcher's
+        // SRAM CB arena, SOB slots and monitor ids are chip-wide; holding the
+        // device launch mutex for the whole graph (L10 replay, global holds in
+        // gaudi-ops.cpp and end_graph() included) makes concurrent contexts
+        // execute strictly sequentially, exactly as the single-context path
+        // was designed to.
+        std::lock_guard<std::recursive_mutex> launch_lock(ctx->launch_mu);
         // h1396 P1: one-shot load cooldown (GGML_GAUDI_Q4_F16_LOAD_COOLDOWN_MS,
         // parsed once in the context ctor) before this process's first graph
         // compute — the thermal/clock isolation arm for the h1364b decode gap.
@@ -1839,6 +1936,12 @@ void ggml_backend_gaudi_context::gaudi_graph_optimize(
 struct ggml_backend_gaudi_device_impl {
     const int           device;
     const int           fd;            // hlthunk fd (-1 when open failed)
+    // Design S: this device's one shared launcher (lazily created by the first
+    // context or the load hook) and the recursive mutex serializing every
+    // access to it. Destroyed explicitly in the destructor below, before the
+    // fd/session teardown; never copied (recursive_mutex is non-copyable, and
+    // the device object lives in a unique_ptr).
+    ggml::gaudi::shared_launcher_slot launch_slot;
     // h700: the per-fd scal operand shim. Created between open_fd() and
     // memory_total so scal_init (which claims the whole DRAM for FullPool) runs
     // before the first hlthunk_device_memory_alloc on this fd. Null unless
@@ -1900,6 +2003,13 @@ struct ggml_backend_gaudi_device_impl {
     }
 
     ~ggml_backend_gaudi_device_impl() {
+        // Design S: drop the shared launcher FIRST, while the fd and the
+        // session are still alive (~hlthunk_launcher drains every pending pass
+        // and releases its SRAM/DRAM allocations; ~mock_launcher is trivial).
+        // Erases this fd's load-map entry and the launcher-registry entry,
+        // then resets the slot under its mutex. Runs before the #if so all
+        // toolchains release the mock launcher too.
+        gaudi_device_release_shared_launcher(this);
 #if defined(__GNUC__) || defined(__clang__)
         // h1311: destroy this fd's session FIRST — while scal and the fd are
         // both still alive. With GGML_GAUDI_SCAL_OPERANDS on, scal_operands::
@@ -3645,8 +3755,13 @@ struct load_launcher_registry {
     std::unordered_map<int, ggml::gaudi::launcher *> by_fd;
 };
 load_launcher_registry & load_launchers() {
-    static load_launcher_registry r;
-    return r;
+    // Design S: never deleted. The device destructor (running while the
+    // process-lifetime device registry is destroyed at exit) erases its fd from
+    // this map, after a function-local static constructed later in the run
+    // would already be gone. One intentionally leaked singleton, like
+    // env_snapshot::instance().
+    static load_launcher_registry * const r = new load_launcher_registry();
+    return *r;
 }
 }  // namespace
 
@@ -3670,22 +3785,47 @@ static ggml::gaudi::launcher * ggml_gaudi_load_launcher(int fd) {
     if (fd < 0) {
         return nullptr;
     }
-    std::lock_guard<std::mutex> lock(load_launchers().mu);
-    auto & by_fd = load_launchers().by_fd;
-    auto   it    = by_fd.find(fd);
-    if (it != by_fd.end()) {
-        return it->second;
+    {
+        std::lock_guard<std::mutex> lock(load_launchers().mu);
+        auto & by_fd = load_launchers().by_fd;
+        auto   it    = by_fd.find(fd);
+        if (it != by_fd.end()) {
+            return it->second;
+        }
     }
-    // h1364b: model weights arrive through set_tensor BEFORE any backend
-    // context (and its launcher) exists, so the registry is empty at load.
-    // Create a process-lifetime launcher on the shared fd for the load hook's
-    // TPC dequant; the backend's own launcher registers here when the context
-    // is created and takes over. A mock launcher (no real device) is refused
-    // and the host builder runs instead.
+    // Design S (default): a miss resolves to the device's ONE shared launcher,
+    // the same instance every context on the device borrows. Release the
+    // load-map lock first: gaudi_shared_launcher_for_device() takes the device
+    // launch slot and then re-takes this map as a leaf (lock order:
+    // launch_slot.mu -> load_launchers().mu, never the reverse).
+    if (gaudi_shared_launcher_enabled()) {
+        ggml_backend_gaudi_device_impl * impl = gaudi_device_for_fd(fd);
+        if (impl != nullptr) {
+            std::shared_ptr<ggml::gaudi::launcher> l = gaudi_shared_launcher_for_device(impl);
+            return l.get();  // the device slot keeps it alive; by_fd[fd] now maps to it
+        }
+    }
+    // h1364b (GGML_GAUDI_SHARED_LAUNCHER=0 opt-out, or an fd with no device
+    // impl): model weights arrive through set_tensor BEFORE any backend
+    // context (and its launcher) exists, so create the historical private
+    // launcher on the shared fd for the load hook's TPC dequant; a backend
+    // context registers here when it is created and takes over. A mock
+    // launcher (no real device) is refused and the host builder runs instead.
     ggml::gaudi::launcher * l = ggml::gaudi::create_launcher(ggml::gaudi::launch_mode::AUTO, fd);
     if (l == nullptr || !l->real_device()) {
         delete l;
         l = nullptr;
+    }
+    std::lock_guard<std::mutex> lock(load_launchers().mu);
+    auto &                      by_fd = load_launchers().by_fd;
+    auto                        it    = by_fd.find(fd);
+    if (it != by_fd.end()) {
+        // Another thread published an entry while the launcher was being
+        // built; drop ours (it never entered the launcher registry).
+        if (it->second != l) {
+            delete l;
+        }
+        return it->second;
     }
     by_fd[fd] = l;
     return l;
@@ -3761,6 +3901,16 @@ struct ggml_backend_gaudi_reg_context {
         reg(ggml_backend_reg{ /* .api_version = */ GGML_BACKEND_API_VERSION,
                               /* .iface       = */ iface,
                               /* .context     = */ this }) {
+        // Design S: construct the launcher registry BEFORE this object
+        // completes construction, so it is destroyed AFTER the device objects
+        // (reverse completion order). The device destructor unregisters its
+        // shared launcher from this registry (and ~hlthunk_launcher drains and
+        // reports through timing + the host-map census), all of which are
+        // function-local singletons that would otherwise be constructed after
+        // this registry and destroyed before the device destructor runs.
+        (void) ggml::gaudi::launcher_registry();
+        (void) ggml::gaudi::timing::get();
+        (void) ggml::gaudi::gaudi_host_map_count();
         for (int32_t i = 0; i < ggml_gaudi_info().device_count; i++) {
             devices.push_back(std::make_unique<ggml_backend_gaudi_device_impl>(i, &reg));
         }
@@ -3859,6 +4009,185 @@ static ggml_backend_gaudi_device_impl * gaudi_device_for_fd(int fd) {
         }
     }
     return nullptr;
+}
+
+// ---------------------------------------------------------------------------
+// Design S: per-device shared launcher helpers.
+//
+// Lock hierarchy (strict, no reverse path anywhere):
+//   device launch_slot.mu  ->  load_launchers().mu  (leaf)
+//   device launch_slot.mu  ->  arena mu  (existing launcher/repack order)
+//   device launch_slot.mu  ->  launcher_registry()  (unsynchronized vector;
+//                                                     only touched under the
+//                                                     slot mutex here)
+// launch_slot.mu is a recursive_mutex: a buffer callback (drain / materialise)
+// may re-enter from inside graph_compute on the same thread, and nested
+// synchronize() calls are legal. load_launchers().mu never calls out while
+// held, so it can never acquire a slot mutex.
+// ---------------------------------------------------------------------------
+
+static bool gaudi_shared_launcher_enabled() {
+    // GGML_GAUDI_SHARED_LAUNCHER: default ON (one launcher per device, shared
+    // by every context). Exactly "0" opts out and restores the historical
+    // per-context private launcher (bisect knob). Read once per process, at
+    // construction time of the first device's launcher / context — never on a
+    // per-pass or per-launch path.
+    static const bool on = []() {
+        const char * v = ggml::gaudi::knob_getenv("GGML_GAUDI_SHARED_LAUNCHER");
+        return v == nullptr || std::strcmp(v, "0") != 0;
+    }();
+    return on;
+}
+
+static ggml_backend_gaudi_device_impl * gaudi_device_impl_for_device(int32_t device) {
+    if (device < 0) {
+        return nullptr;
+    }
+    ggml_backend_reg_t reg = ggml_backend_gaudi_reg();
+    if (reg == nullptr || (size_t) device >= ggml_backend_reg_dev_count(reg)) {
+        return nullptr;
+    }
+    ggml_backend_dev_t dev = ggml_backend_reg_dev_get(reg, (size_t) device);
+    if (dev == nullptr || dev->context == nullptr) {
+        return nullptr;
+    }
+    return ggml_backend_gaudi_device_impl::from_dev(dev);
+}
+
+static std::recursive_mutex & gaudi_device_launch_mu_for_device(int32_t device) {
+    ggml_backend_gaudi_device_impl * impl = gaudi_device_impl_for_device(device);
+    if (impl != nullptr) {
+        return impl->launch_slot.mu;
+    }
+    // Unreachable through ggml_backend_gaudi_init (the registry owns one impl
+    // per valid device index); keep the reference member well-formed anyway.
+    static std::recursive_mutex fallback;
+    return fallback;
+}
+
+static ggml::gaudi::shared_launcher_slot * gaudi_device_launch_slot_for_fd(int fd) {
+    ggml_backend_gaudi_device_impl * impl = gaudi_device_for_fd(fd);
+    return impl != nullptr ? &impl->launch_slot : nullptr;
+}
+
+static std::shared_ptr<ggml::gaudi::launcher> gaudi_shared_launcher_for_device(ggml_backend_gaudi_device_impl * impl) {
+    if (impl == nullptr) {
+        return nullptr;
+    }
+    // Outer lock held across creation AND publication so the load map and the
+    // launcher registry always agree with the slot (the helper re-locks the
+    // recursive mutex internally). The load map is a leaf acquired underneath.
+    std::lock_guard<std::recursive_mutex> lock(impl->launch_slot.mu);
+    std::shared_ptr<ggml::gaudi::launcher> l =
+        ggml::gaudi::get_or_create_launcher_locked(impl->launch_slot, [impl]() {
+            return std::shared_ptr<ggml::gaudi::launcher>(
+                ggml::gaudi::create_launcher(ggml::gaudi::launch_mode::AUTO, impl->fd));
+        });
+    if (l != nullptr) {
+        // The hlthunk launcher registers itself in its constructor; the mock
+        // does not, so register here (idempotent) — one launcher, one entry.
+        ggml::gaudi::launcher_register(l.get());
+        ggml_gaudi_register_load_launcher(impl->fd, l.get());
+    }
+    return l;
+}
+
+static std::shared_ptr<ggml::gaudi::launcher> gaudi_context_make_owned_launcher(int32_t device) {
+    if (gaudi_shared_launcher_enabled()) {
+        return nullptr;  // shared: the device's launch slot owns the launcher
+    }
+    // Opt-out (GGML_GAUDI_SHARED_LAUNCHER=0): the historical private launcher,
+    // registered in the load map as before (and unregistered in free()).
+    const int fd = ggml_gaudi_device_fd(device);
+    std::shared_ptr<ggml::gaudi::launcher> l(
+        ggml::gaudi::create_launcher(ggml::gaudi::launch_mode::AUTO, fd));
+    if (l != nullptr) {
+        ggml_gaudi_register_load_launcher(fd, l.get());
+    }
+    return l;
+}
+
+static ggml::gaudi::launcher * gaudi_context_bind_launcher(int32_t device,
+                                                           const std::shared_ptr<ggml::gaudi::launcher> & owned) {
+    if (owned != nullptr) {
+        return owned.get();
+    }
+    std::shared_ptr<ggml::gaudi::launcher> l =
+        gaudi_shared_launcher_for_device(gaudi_device_impl_for_device(device));
+    return l.get();  // the device slot keeps the launcher alive
+}
+
+static void gaudi_shared_context_add_ref(int32_t device) {
+    ggml_backend_gaudi_device_impl * impl = gaudi_device_impl_for_device(device);
+    if (impl == nullptr) {
+        return;
+    }
+    std::lock_guard<std::recursive_mutex> lock(impl->launch_slot.mu);
+    impl->launch_slot.active_contexts++;
+}
+
+// Called from free() with launch_slot.mu held. The last live context drops the
+// shared launcher after draining it (still under the slot mutex, and with all
+// contexts' arena claims already released) so a subsequent non-overlapping
+// context builds a fresh launcher/arena/L10 table like pre-patch. Overlapping
+// contexts (e.g. DFlash target + draft) never drop the count to zero.
+static void gaudi_shared_context_release_ref(ggml_backend_gaudi_device_impl * impl, int fd,
+                                             ggml::gaudi::launcher * l) {
+    if (impl == nullptr || impl->launch_slot.active_contexts == 0) {
+        return;
+    }
+    if (--impl->launch_slot.active_contexts == 0 &&
+        l != nullptr && impl->launch_slot.l.get() == l) {
+        l->synchronize();
+        ggml_gaudi_unregister_load_launcher(fd, l);
+        ggml::gaudi::launcher_unregister(l);
+        impl->launch_slot.l.reset();
+    }
+}
+
+// S20 drain under the device's launch-slot mutex (see gaudi-launch.h
+// launcher_drain_for_range). A host buffer has fd < 0 and may be touched by
+// any device's launcher, so drain under every device slot in index order.
+static void gaudi_drain_for_range_locked(int fd, uint64_t addr, uint64_t bytes) {
+    if (fd >= 0) {
+        ggml_backend_gaudi_device_impl * impl = gaudi_device_for_fd(fd);
+        if (impl != nullptr) {
+            std::lock_guard<std::recursive_mutex> lock(impl->launch_slot.mu);
+            ggml::gaudi::launcher_drain_for_range(addr, bytes);
+            return;
+        }
+        ggml::gaudi::launcher_drain_for_range(addr, bytes);
+        return;
+    }
+    ggml_backend_reg_t reg = ggml_backend_gaudi_reg();
+    const size_t       n   = reg != nullptr ? ggml_backend_reg_dev_count(reg) : 0;
+    std::vector<std::unique_lock<std::recursive_mutex>> locks;
+    locks.reserve(n);
+    for (size_t i = 0; i < n; ++i) {
+        ggml_backend_dev_t dev = ggml_backend_reg_dev_get(reg, i);
+        if (dev != nullptr && dev->context != nullptr) {
+            locks.emplace_back(ggml_backend_gaudi_device_impl::from_dev(dev)->launch_slot.mu);
+        }
+    }
+    ggml::gaudi::launcher_drain_for_range(addr, bytes);
+}
+
+// Device destructor hook: drop the one shared launcher while the fd and the
+// session are still alive. Erases the load-map entry (only if it still points
+// at this slot's launcher) and the launcher registry entry, then resets the
+// slot; ~hlthunk_launcher drains every pending pass inside reset().
+static void gaudi_device_release_shared_launcher(ggml_backend_gaudi_device_impl * impl) {
+    if (impl == nullptr) {
+        return;
+    }
+    std::lock_guard<std::recursive_mutex> lock(impl->launch_slot.mu);
+    ggml::gaudi::launcher * l = impl->launch_slot.l.get();
+    if (l == nullptr) {
+        return;
+    }
+    ggml_gaudi_unregister_load_launcher(impl->fd, l);
+    ggml::gaudi::launcher_unregister(l);
+    impl->launch_slot.l.reset();
 }
 
 // h1363: free/total device memory for the load hook. Mirrors
@@ -4001,6 +4330,21 @@ bool ggml_backend_is_gaudi(ggml_backend_t backend) {
 
 int32_t ggml_backend_gaudi_get_device_count() {
     return ggml_gaudi_info().device_count;
+}
+
+// Design S test accessors (declared in ggml-gaudi.h). They let the host test
+// prove that two contexts on one device share a single launcher and that a
+// context free leaves it registered; the unpatched library lacks them, so the
+// test resolves them through dlsym and fails cleanly there.
+void * ggml_backend_gaudi_test_launcher_ptr(ggml_backend_t backend) {
+    if (backend == nullptr || !ggml_backend_is_gaudi(backend)) {
+        return nullptr;
+    }
+    return (void *) ggml_backend_gaudi_context::from_backend(backend)->launcher;
+}
+
+size_t ggml_backend_gaudi_test_registered_launcher_count(void) {
+    return ggml::gaudi::launcher_registry().size();
 }
 
 GGML_BACKEND_DL_IMPL(ggml_backend_gaudi_reg)
